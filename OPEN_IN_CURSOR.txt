@@ -1,0 +1,11 @@
+Unzip this folder to:
+  /Users/sandeepsmac/Documents/agents/ops-console-ui
+
+Then:
+  cd /Users/sandeepsmac/Documents/agents/ops-console-ui
+  cp .env.example .env
+  npm install
+  npm run dev
+
+.env already points at the agents backend:
+  OPS_AGENT_API_URL=http://127.0.0.1:8847

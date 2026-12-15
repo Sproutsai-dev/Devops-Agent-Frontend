@@ -1,0 +1,97 @@
+"use client";
+
+import { PlanCard } from "@/components/cards/plan-card";
+import { isMachineDump } from "@/lib/report-text";
+
+type Run = {
+  run_id: string;
+  workflow: string;
+  state: string;
+  gate?: string;
+  report?: string;
+  services?: string[];
+  plan?: {
+    hash: string;
+    max_tier: string;
+    typed_target?: string;
+    steps: { id: number; tool: string; tier: string; job?: string; status?: string; summary?: string }[];
+  };
+};
+
+export function AssistantCard({
+  content,
+  payload,
+  run,
+  chatId,
+  onApproved,
+}: {
+  content: string;
+  payload: Record<string, unknown> | null;
+  run: Run | null;
+  chatId?: string;
+  onApproved: () => void;
+}) {
+  const chips = (payload?.chips as string[]) || [];
+  const workflow = String(payload?.workflow || run?.workflow || "investigation");
+  const service = String(payload?.service || run?.services?.[0] || "sptsbackend");
+  const state = String(run?.state || payload?.state || "");
+  const followUps = [
+    { title: "Shorten the plan", prompt: `Shorten the ${workflow.replaceAll("_", " ")} plan for ${service}` },
+    { title: "Make the tone more senior", prompt: `Explain the ${workflow.replaceAll("_", " ")} plan for ${service} for a senior operator` },
+    { title: "Show investigation report", prompt: `Give me the investigation report for ${service}` },
+  ];
+
+  async function continueChat(prompt: string) {
+    await fetch("/api/v1/chats", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ content: prompt, chat_id: chatId }),
+    });
+    onApproved();
+  }
+
+  return (
+    <article className="rounded-2xl border border-[#E8ECF4] bg-white p-5 shadow-[0_8px_30px_rgba(31,99,255,0.06)]">
+      <p className="mb-1 text-xs font-medium text-[#6D5EF6]">
+        {workflow.includes("investig") ? "Investigation" : "Release plan"}
+      </p>
+      <p className="mb-3 text-sm whitespace-pre-wrap text-[#1F2937]">
+        {isMachineDump(content)
+          ? "I checked this request. The investigation report below explains each step in plain language."
+          : content}
+      </p>
+      <div className="mb-2 flex items-start justify-between gap-2">
+        <div>
+          <h2 className="text-base font-semibold capitalize">{workflow.replaceAll("_", " ")}</h2>
+          <p className="text-xs text-[#6B7280]">SproutsAI</p>
+        </div>
+        <span className="text-xs text-[#9CA3AF]">
+          {state === "awaiting_approval" ? "Awaiting confirmation" : state === "succeeded" ? "Done" : state === "failed" ? "Incomplete" : state === "cancelled" ? "Cancelled" : state}
+        </span>
+      </div>
+      {chips.length > 0 && (
+        <div className="mb-3 flex flex-wrap gap-2">
+          {chips.map((c) => (
+            <span key={c} className="rounded-full bg-[#ECFDF3] px-2 py-0.5 text-xs text-[#15803D]">
+              {c}
+            </span>
+          ))}
+        </div>
+      )}
+      {run?.plan && <PlanCard run={run} onApproved={onApproved} />}
+      <p className="mt-4 mb-2 text-[11px] tracking-wide text-[#9CA3AF]">TRY A PROMPT</p>
+      <div className="flex flex-wrap gap-2">
+        {followUps.map((p) => (
+          <button
+            key={p.title}
+            type="button"
+            className="rounded-full border border-[#D6DEF0] px-3 py-1 text-xs text-[#6D5EF6] hover:bg-[#F3F0FF]"
+            onClick={() => void continueChat(p.prompt)}
+          >
+            {p.title}
+          </button>
+        ))}
+      </div>
+    </article>
+  );
+}

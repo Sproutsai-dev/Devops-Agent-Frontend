@@ -1,0 +1,855 @@
+import { refuseCrossSite, principalFrom, isPrincipal } from "../../../../lib/auth";
+import {
+  approve,
+  approveByToken,
+  canAccessRun,
+  capabilities,
+  ensureReady,
+  getLlmSettings,
+  globalStore,
+  healthServices,
+  listConnectors,
+  listInbox,
+  listPrompts,
+  listRuns,
+  markNotificationRead,
+  packFor,
+  persistKillSwitch,
+  reject,
+  reportDownload,
+  setConnectorStatus,
+  setLiveWrites,
+  setPromptEnabled,
+  startPrompt,
+  testConnector,
+  updateLlmSettings,
+  upsertPrompt,
+} from "../../../../lib/engine/runtime";
+import { llmComplete } from "../../../../lib/llm/hosted";
+import { putSecret, vaultConfigured } from "../../../../lib/secrets/vault";
+import {
+  decideOperatorRequest,
+  deleteOperator,
+  listOperatorRequests,
+  listOperators,
+  requestOperatorChange,
+  setPassword,
+  upsertOperator,
+} from "../../../../lib/operators";
+import { listDocuments, readDocument } from "../../../../lib/documents";
+import { listEmails, peekApprovalToken } from "../../../../lib/mail";
+import {
+  createProject,
+  deleteChat,
+  deleteProject,
+  getChat,
+  getChatByRun,
+  listChats,
+  listProjects,
+  renameProject,
+  startChatTurn,
+} from "../../../../lib/workspace";
+
+const NO_STORE = { "cache-control": "private, no-store" };
+const PATH_SEGMENT = /^[a-zA-Z0-9._-]+$/;
+
+/**
+ * Build an upstream URL under {OPS_AGENT_API_URL}/api/v1/ from allow-listed
+ * path segments. Rejects ".." and any character that could rewrite the URL.
+ */
+function safeUpstreamUrl(upstream: string, segments: string[], search: string): URL | null {
+  if (!segments.length || segments.length > 16) return null;
+  for (const segment of segments) {
+    if (!PATH_SEGMENT.test(segment) || segment === "." || segment === "..") return null;
+  }
+
+  let root: URL;
+  try {
+    root = new URL(upstream);
+  } catch {
+    return null;
+  }
+  if (root.protocol !== "http:" && root.protocol !== "https:") return null;
+
+  const prefix = root.pathname.endsWith("/") ? root.pathname : `${root.pathname}/`;
+  const target = new URL(root.origin);
+  target.pathname = `${prefix}api/v1/${segments.join("/")}`;
+
+  if (search.startsWith("?")) {
+    target.search = new URLSearchParams(search.slice(1)).toString();
+  }
+
+  const expectedPrefix = `${prefix}api/v1/`;
+  if (!target.pathname.startsWith(expectedPrefix)) return null;
+  return target;
+}
+
+function jsonError(detail: string, status: number) {
+  return Response.json({ detail }, { status, headers: NO_STORE });
+}
+
+function adminOnly(principal: { role: string }) {
+  if (principal.role !== "admin") return jsonError("admin only", 403);
+  return null;
+}
+
+/** An investigation opens its chat. A service item opens that service. Everything else keeps its own link. */
+function destinationFor(
+  event: { id: string; kind: string; title: string; detail: string; href?: string },
+  chats: { id: string; title: string; run_id: string | null }[],
+  mentionedService: (text: string) => string | null,
+) {
+  if (event.kind !== "run") return event;
+  const runId = event.id.replace(/^run-/, "");
+  const detail = (event.detail || "").toLowerCase();
+  const byRun = chats.find((chat) => chat.run_id === runId);
+  const byTitle = chats.find((chat) => {
+    const title = chat.title.trim().toLowerCase();
+    return title.length > 8 && detail.includes(title.slice(0, 48));
+  });
+  const chat = byRun || byTitle;
+  if (chat) return { ...event, href: `/chats/${chat.id}` };
+  const service = mentionedService(event.detail || "");
+  if (service) return { ...event, href: `/health?service=${encodeURIComponent(service)}` };
+  return { ...event, href: event.href || "/inbox" };
+}
+
+/** Prefer the browser Origin (public app URL). Never use Host — proxies rewrite it. */
+function publicOrigin(request: Request) {
+  const origin = request.headers.get("origin") || "";
+  if (/^https?:\/\//i.test(origin)) return origin.replace(/\/$/, "");
+  const configured = (process.env.APP_PUBLIC_URL || "").replace(/\/$/, "");
+  if (configured) return configured;
+  try {
+    return new URL(request.url).origin;
+  } catch {
+    return "";
+  }
+}
+
+async function handle(request: Request, ctx: { params: Promise<{ path: string[] }> }) {
+  const blocked = refuseCrossSite(request);
+  if (blocked) return blocked;
+
+  const { path } = await ctx.params;
+  const joined = path.join("/");
+  // A deployed sub-agent calls these two paths with its own token. It has no browser session.
+  if (request.method === "POST" && (joined === "edge/poll" || joined === "edge/report")) {
+    const { handleEdge } = await import("../../../../lib/edge-agent");
+    return handleEdge(request, joined);
+  }
+
+  // Sign-in has no session yet. The cookie is what later requests use.
+  if (request.method === "POST" && (joined === "login" || joined === "logout")) {
+    const { closeSession, openSession, readSessionCookie } = await import("../../../../lib/operators");
+    if (joined === "logout") {
+      await closeSession(readSessionCookie(request));
+      return Response.json(
+        { ok: true },
+        { headers: { "cache-control": "private, no-store", "set-cookie": "ops-session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0" } },
+      );
+    }
+    const body = (await request.json().catch(() => ({}))) as { username?: string; password?: string };
+    const opened = await openSession(String(body.username || ""), String(body.password || ""));
+    if (!opened) return jsonError("Username or password is wrong.", 401);
+    const cookie = `ops-session=${encodeURIComponent(opened.token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=1209600`;
+    return Response.json(
+      { operator: opened.operator },
+      { headers: { "cache-control": "private, no-store", "set-cookie": cookie } },
+    );
+  }
+
+  const principalOrError = await principalFrom(request);
+  if (!isPrincipal(principalOrError)) return principalOrError;
+  const principal = principalOrError;
+  await ensureReady();
+
+  const url = new URL(request.url);
+  const upstream = process.env.OPS_AGENT_API_URL?.trim();
+  const upstreamGate = globalThis as unknown as { __opsUpstreamDownUntil?: number };
+
+  // Prefer the FastAPI process when it is actually listening. Docker was down in local
+  // setup, so a refused connection must not turn into an empty 500 — the console runtime
+  // below already implements chats, projects, operators, and inbox.
+  // After one refusal, skip the dead port for 30s so every tile does not wait on it.
+  const upstreamSkipped = Boolean(upstreamGate.__opsUpstreamDownUntil && upstreamGate.__opsUpstreamDownUntil > Date.now());
+  if (upstream && !upstreamSkipped) {
+    const target = safeUpstreamUrl(upstream, path, url.search);
+    if (!target) return jsonError("invalid path", 400);
+    try {
+      // Clone so a refused upstream does not consume the body the local handler still needs.
+      const outbound =
+        request.method === "GET" || request.method === "HEAD" ? undefined : await request.clone().text();
+      const res = await fetch(target, {
+        method: request.method,
+        headers: {
+          "content-type": request.headers.get("content-type") || "application/json",
+          "x-ops-role": principal.role,
+          "x-ops-user": principal.userId,
+          "x-ops-email": principal.email,
+          "x-ops-name": principal.name,
+        },
+        body: outbound,
+        signal: AbortSignal.timeout(2500),
+      });
+      const text = await res.text();
+      // 404 means this build of the agents API does not own the route (chats, projects, operators).
+      if (res.status !== 404) {
+        return new Response(text || JSON.stringify({ detail: "upstream empty" }), {
+          status: res.status,
+          headers: { "content-type": res.headers.get("content-type") || "application/json" },
+        });
+      }
+    } catch {
+      // Connection refused or timeout: keep going with the in-process runtime.
+      upstreamGate.__opsUpstreamDownUntil = Date.now() + 30_000;
+    }
+  }
+
+  // Workspace rows (projects) are created once so Home and Projects are not blank.
+  const { ensureWorkspace } = await import("../../../../lib/workspace");
+  await ensureWorkspace(principal).catch(() => undefined);
+
+  if (joined === "me" && request.method === "GET") {
+    const pending = listRuns(principal).filter((r) => r.state === "awaiting_approval").length;
+    const { mongoReady } = await import("../../../../lib/mongo");
+    const { operatorFromSession, readSessionCookie } = await import("../../../../lib/operators");
+    const session = Boolean(await operatorFromSession(readSessionCookie(request)));
+    return Response.json({
+      user: { id: principal.userId, role: principal.role, name: principal.name, email: principal.email },
+      session,
+      capabilities: capabilities(principal.role),
+      kill_switch: globalStore.killSwitch,
+      live_writes: globalStore.liveWrites,
+      llm_mode: globalStore.llm.mode,
+      vault: vaultConfigured(),
+      mongo: await mongoReady(),
+      sample_data: false,
+      pending_approvals: pending,
+    });
+  }
+
+  if (joined === "conversations" && request.method === "POST") {
+    const body = await request.json();
+    const origin = publicOrigin(request);
+    const content = String(body.content || "");
+    if (body.chat_id || body.as_chat) {
+      try {
+        return Response.json(await startChatTurn(principal, content, { origin, chatId: body.chat_id, projectId: body.project_id }));
+      } catch (err) {
+        return jsonError(err instanceof Error ? err.message : "refused", 400);
+      }
+    }
+    return Response.json(await startPrompt(content, principal, origin));
+  }
+
+  if (joined === "projects" && request.method === "GET") {
+    return Response.json({ projects: await listProjects(principal) });
+  }
+
+  if (joined === "projects" && request.method === "POST") {
+    const body = await request.json();
+    return Response.json({ project: await createProject(principal, String(body.name || "")) });
+  }
+
+  const projectMatch = joined.match(/^projects\/([^/]+)$/);
+  if (projectMatch && (request.method === "PATCH" || request.method === "POST")) {
+    const body = await request.json().catch(() => ({}));
+    try {
+      const project = await renameProject(principal, projectMatch[1], String(body.name || ""));
+      if (!project) return jsonError("not found", 404);
+      return Response.json({ project });
+    } catch (err) {
+      return jsonError(err instanceof Error ? err.message : "refused", 400);
+    }
+  }
+
+  if (projectMatch && request.method === "DELETE") {
+    const removed = await deleteProject(principal, projectMatch[1]);
+    if (!removed) return jsonError("not found", 404);
+    return Response.json({ ok: true });
+  }
+
+  if (joined === "chats" && request.method === "GET") {
+    const runId = url.searchParams.get("run_id") || "";
+    if (runId) {
+      const chat = await getChatByRun(principal, runId);
+      return Response.json({ chat, chats: chat ? [chat] : [] });
+    }
+    return Response.json({ chats: await listChats(principal, url.searchParams.get("project_id") || undefined) });
+  }
+
+  if (joined === "chats" && request.method === "POST") {
+    const body = await request.json();
+    try {
+      return Response.json(
+        await startChatTurn(principal, String(body.content || ""), {
+          origin: publicOrigin(request),
+          chatId: body.chat_id,
+          projectId: body.project_id,
+        }),
+      );
+    } catch (err) {
+      return jsonError(err instanceof Error ? err.message : "refused", 400);
+    }
+  }
+
+  const chatMatch = joined.match(/^chats\/([^/]+)$/);
+  if (chatMatch && request.method === "DELETE") {
+    const removed = await deleteChat(principal, chatMatch[1]);
+    if (!removed) return jsonError("not found", 404);
+    return Response.json({ ok: true });
+  }
+
+  if (chatMatch && request.method === "GET") {
+    const { chatAccess } = await import("../../../../lib/workspace");
+    const access = await chatAccess(principal, chatMatch[1]);
+    if (access === "missing") return jsonError("missing", 404);
+    if (access === "forbidden") return jsonError("forbidden", 403);
+    const found = await getChat(principal, chatMatch[1]);
+    if (!found) return jsonError("missing", 404);
+    return Response.json(found);
+  }
+
+  if (joined === "documents" && request.method === "GET") {
+    return Response.json({ folders: await listDocuments() });
+  }
+
+  const docMatch = joined.match(/^documents\/([^/]+)\/([^/]+)$/);
+  if (docMatch && request.method === "GET") {
+    const content = await readDocument(docMatch[1], docMatch[2]);
+    if (content === null) return jsonError("not found", 404);
+    return Response.json({ folder: docMatch[1], name: docMatch[2], content });
+  }
+
+  if (joined === "operators" && request.method === "GET") {
+    const ops = await listOperators();
+    if (principal.role !== "admin") {
+      return Response.json({ operators: ops.map((o) => ({ email: o.email, name: o.name, role: o.role })) });
+    }
+    return Response.json({ operators: ops });
+  }
+
+  if (joined === "operators" && request.method === "POST") {
+    const body = await request.json();
+    const email = String(body.email || "").trim().toLowerCase();
+    const name = String(body.name || "").trim();
+    const username = String(body.username || "").trim().toLowerCase();
+    const role = body.role === "admin" ? "admin" : "member";
+    if (!email || !name || !username) return jsonError("name, username, and email required", 400);
+    // Admins apply immediately. Members queue a one-shot approval with email.
+    if (principal.role !== "admin") {
+      const req = await requestOperatorChange({ email, name, role, requested_by: principal.email || principal.userId });
+      const { notifyAdminsOfUserChange } = await import("../../../../lib/mail");
+      await notifyAdminsOfUserChange(publicOrigin(request), {
+        request_id: req.id,
+        email,
+        name,
+        role,
+        requester: principal.email || principal.name,
+      }).catch(() => undefined);
+      return Response.json({ request: req, pending: true });
+    }
+    try {
+      const operator = await upsertOperator({
+        id: body.id,
+        email,
+        name,
+        username,
+        role,
+        password: body.password ? String(body.password) : undefined,
+      });
+      return Response.json({ operator });
+    } catch (err) {
+      return jsonError(err instanceof Error ? err.message : "Could not save user", 400);
+    }
+  }
+
+  if (joined === "operators/password" && request.method === "POST") {
+    const body = await request.json();
+    const password = String(body.password || "");
+    try {
+      await setPassword(principal.userId, password);
+      return Response.json({ ok: true });
+    } catch (err) {
+      return jsonError(err instanceof Error ? err.message : "refused", 400);
+    }
+  }
+
+  const opMatch = joined.match(/^operators\/([^/]+)$/);
+  if (opMatch && request.method === "POST") {
+    const denied = adminOnly(principal);
+    if (denied) return denied;
+    const body = await request.json();
+    const existing = (await listOperators()).find((o) => o.id === opMatch[1]);
+    if (!existing) return jsonError("not found", 404);
+    let operator;
+    try {
+      operator = await upsertOperator({
+        id: existing.id,
+        email: String(body.email || existing.email),
+        name: String(body.name || existing.name),
+        username: String(body.username || existing.username || ""),
+        role: body.role === "admin" ? "admin" : body.role === "member" ? "member" : existing.role,
+        password: body.password ? String(body.password) : undefined,
+      });
+    } catch (err) {
+      return jsonError(err instanceof Error ? err.message : "Could not update user", 400);
+    }
+    return Response.json({ operator });
+  }
+
+  if (opMatch && request.method === "DELETE") {
+    const denied = adminOnly(principal);
+    if (denied) return denied;
+    if (opMatch[1] === principal.userId) return jsonError("cannot delete yourself", 400);
+    await deleteOperator(opMatch[1]);
+    return Response.json({ ok: true });
+  }
+
+  if (joined === "operator-requests" && request.method === "GET") {
+    const denied = adminOnly(principal);
+    if (denied) return denied;
+    return Response.json({ requests: await listOperatorRequests() });
+  }
+
+  const reqDecide = joined.match(/^operator-requests\/([^/]+)\/(approve|reject)$/);
+  if (reqDecide && request.method === "POST") {
+    const denied = adminOnly(principal);
+    if (denied) return denied;
+    try {
+      const decided = await decideOperatorRequest(
+        reqDecide[1],
+        reqDecide[2] === "approve" ? "approved" : "rejected",
+        principal.userId,
+      );
+      return Response.json({ request: decided });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "refused";
+      return jsonError(msg, msg === "already decided" ? 409 : 400);
+    }
+  }
+
+  if (joined === "integrations" && request.method === "GET") {
+    const denied = adminOnly(principal);
+    if (denied) return denied;
+    const { visibleIntegrations, integrationStatus } = await import("../../../../lib/integrations");
+    const { mongoConfigured } = await import("../../../../lib/mongo");
+    return Response.json({
+      integrations: await visibleIntegrations(),
+      status: await integrationStatus(),
+      mongo: await mongoConfigured(),
+    });
+  }
+
+  if (joined === "integrations" && request.method === "POST") {
+    const denied = adminOnly(principal);
+    if (denied) return denied;
+    const body = await request.json();
+    const { saveIntegrations, integrationStatus } = await import("../../../../lib/integrations");
+    const integrations = await saveIntegrations({
+      jenkinsUrl: body.jenkinsUrl,
+      prometheusUrl: body.prometheusUrl,
+      grafanaMetricsUrl: body.grafanaMetricsUrl,
+      grafanaLogsUrl: body.grafanaLogsUrl,
+      vmHost: body.vmHost,
+      acrName: body.acrName,
+    });
+    const { recordHistory } = await import("../../../../lib/engine/runtime");
+    recordHistory({ kind: "key", title: "Integration URLs updated", detail: "Jenkins, Prometheus, Grafana, VM, or registry URL was saved.", href: "/settings?tab=integration" });
+    return Response.json({ integrations, status: await integrationStatus() });
+  }
+
+  if (joined === "emails" && request.method === "GET") {
+    const denied = adminOnly(principal);
+    if (denied) return denied;
+    return Response.json({ emails: await listEmails() });
+  }
+
+  // Email and console share one token. GET is peek-only; POST consumes then starts the run.
+  const emailTok = joined.match(/^approvals\/email\/([^/]+)$/);
+  if (emailTok && request.method === "GET") {
+    const denied = adminOnly(principal);
+    if (denied) return denied;
+    const peek = await peekApprovalToken(emailTok[1]);
+    if (!peek) return jsonError("not found", 404);
+    const packed = packFor(peek.run_id, principal);
+    const already = Boolean(peek.used_at) || packed?.run?.state !== "awaiting_approval";
+    const chat = await getChatByRun(principal, peek.run_id);
+    return Response.json({
+      already,
+      related: packed?.run
+        ? {
+            workflow: packed.run.workflow,
+            service: packed.run.services[0],
+            requester: packed.run.requested_by_name || packed.run.requested_by,
+            jobs: (packed.run.plan?.steps || []).map((s) => s.job).filter(Boolean).join(", "),
+            prompt: packed.run.prompt,
+          }
+        : {},
+      chat_id: chat?.id,
+      run: packed?.run,
+    });
+  }
+
+  if (emailTok && request.method === "POST") {
+    const denied = adminOnly(principal);
+    if (denied) return denied;
+    const body = await request.json().catch(() => ({}));
+    try {
+      const result = await approveByToken(emailTok[1], principal, body.decision === "reject" ? "reject" : "approve");
+      const chat = await getChatByRun(principal, result.run?.run_id || "");
+      return Response.json({ ...result, chat_id: chat?.id });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg === "missing token" || msg === "missing run") return jsonError(msg, 404);
+      if (msg === "already decided") return jsonError(msg, 409);
+      return jsonError(msg, 403);
+    }
+  }
+
+  if (joined === "runs" && request.method === "GET") {
+    return Response.json({ runs: listRuns(principal), capabilities: capabilities(principal.role) });
+  }
+
+  const runMatch = joined.match(/^runs\/([^/]+)$/);
+  if (runMatch && request.method === "GET") {
+    const packed = packFor(runMatch[1], principal);
+    if (!packed) return jsonError("not found", 404);
+    return Response.json({ ...packed, capabilities: capabilities(principal.role), kill_switch: globalStore.killSwitch });
+  }
+
+  const eventsMatch = joined.match(/^runs\/([^/]+)\/events$/);
+  if (eventsMatch && request.method === "GET") {
+    const run = globalStore.runs[eventsMatch[1]];
+    if (!canAccessRun(run, principal)) return jsonError("not found", 404);
+    const after = Number(url.searchParams.get("after") || 0);
+    const events = (globalStore.events[eventsMatch[1]] || []).filter((e) => e.seq > after);
+    return Response.json({ events });
+  }
+
+  const approveMatch = joined.match(/^runs\/([^/]+)\/approve$/);
+  if (approveMatch && request.method === "POST") {
+    const body = await request.json();
+    try {
+      return Response.json(await approve(approveMatch[1], principal, body.plan_hash, body.typed_name));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg === "missing run") return jsonError(msg, 404);
+      if (msg === "already decided") return jsonError(msg, 409);
+      return jsonError(msg, 403);
+    }
+  }
+
+  const cancelMatch = joined.match(/^runs\/([^/]+)\/cancel$/);
+  if (cancelMatch && request.method === "POST") {
+    try {
+      return Response.json(await reject(cancelMatch[1], principal));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg === "missing run") return jsonError(msg, 404);
+      if (msg === "already decided") return jsonError(msg, 409);
+      return jsonError(msg, 403);
+    }
+  }
+
+  const reportMatch = joined.match(/^reports\/([^/]+)\/download$/);
+  if (reportMatch && request.method === "GET") {
+    const file = reportDownload(reportMatch[1], principal);
+    if (!file) return jsonError("not found", 404);
+    return Response.json(file);
+  }
+
+  if (joined === "health/services") {
+    // instance is one Grafana host, or sprouts-test / sprouts-prod / metantz for that environment's logs.
+    const instance = new URL(request.url).searchParams.get("instance") || "";
+    return Response.json(await healthServices(instance));
+  }
+
+  if (joined === "azure/resources" && request.method === "GET") {
+    const { listAzureInventory } = await import("../../../../lib/azure/inventory");
+    return Response.json(await listAzureInventory());
+  }
+
+  if (joined === "data/mongo" && request.method === "GET") {
+    const { backendMongoStatus } = await import("../../../../lib/data-mongo");
+    return Response.json(await backendMongoStatus());
+  }
+
+  if (joined === "fleet" && request.method === "GET") {
+    const { listMachines, pemFolder } = await import("../../../../lib/fleet");
+    const fleet = await listMachines();
+    const pem = pemFolder();
+    return Response.json({ ...fleet, pemCount: pem.files.length, pemDir: Boolean(pem.dir), user: process.env.VM_SSH_USER || "azureuser" });
+  }
+
+  if (joined === "fleet/task" && request.method === "POST") {
+    const body = await request.json();
+    const { instructMachine } = await import("../../../../lib/fleet");
+    const result = await instructMachine(String(body.name || ""), String(body.action || "ping"), String(body.unit || ""));
+    return Response.json(result, { status: result.ok ? 200 : 400 });
+  }
+
+  if (joined === "grafana/servers" && request.method === "GET") {
+    const { listGrafanaServers } = await import("../../../../lib/connectors/live");
+    return Response.json(await listGrafanaServers());
+  }
+
+  if (joined === "prompts" && request.method === "GET") {
+    return Response.json({ prompts: listPrompts(principal) });
+  }
+
+  if (joined === "prompts" && request.method === "POST") {
+    const denied = adminOnly(principal);
+    if (denied) return denied;
+    const body = await request.json();
+    try {
+      return Response.json({ prompt: upsertPrompt(principal, body) });
+    } catch (err) {
+      return jsonError(err instanceof Error ? err.message : "refused", 403);
+    }
+  }
+
+  const promptEnable = joined.match(/^prompts\/([^/]+)\/enabled$/);
+  if (promptEnable && request.method === "POST") {
+    const denied = adminOnly(principal);
+    if (denied) return denied;
+    const body = await request.json();
+    try {
+      return Response.json({ prompt: setPromptEnabled(promptEnable[1], Boolean(body.enabled), principal) });
+    } catch (err) {
+      return jsonError(err instanceof Error ? err.message : "refused", 404);
+    }
+  }
+
+  if (joined === "notifications" && request.method === "GET") {
+    const inbox = listInbox(principal);
+    const chats = await listChats(principal);
+    const { mentionedService } = await import("../../../../lib/connectors/live");
+    // An investigation opens its chat. A service alert opens that service.
+    inbox.history = inbox.history.map((event) => destinationFor(event, chats, mentionedService));
+    inbox.notifications = inbox.notifications.map((note) => {
+      if (note.run_id) {
+        const chat = chats.find((item) => item.run_id === note.run_id);
+        if (chat) return { ...note, href: `/chats/${chat.id}` };
+      }
+      const service = note.related?.service || mentionedService(`${note.title} ${note.body}`);
+      if (service && /health|degraded|down|slow/i.test(`${note.title} ${note.kind || ""}`)) {
+        return { ...note, href: `/health?service=${encodeURIComponent(service)}` };
+      }
+      return note;
+    });
+    return Response.json(inbox, { headers: NO_STORE });
+  }
+
+  if (joined === "oauth/github/start" && request.method === "GET") {
+    const clientId = process.env.GITHUB_CLIENT_ID || "";
+    if (!clientId) return jsonError("Set GITHUB_CLIENT_ID to connect with GitHub.", 400);
+    const redirectUri = `${publicOrigin(request)}/api/v1/oauth/github/callback`;
+    const target = new URL("https://github.com/login/oauth/authorize");
+    target.searchParams.set("client_id", clientId);
+    target.searchParams.set("redirect_uri", redirectUri);
+    target.searchParams.set("scope", "read:user repo");
+    return Response.redirect(target);
+  }
+
+  if (joined === "oauth/github/callback" && request.method === "GET") {
+    const code = url.searchParams.get("code") || "";
+    const clientId = process.env.GITHUB_CLIENT_ID || "";
+    const clientSecret = process.env.GITHUB_CLIENT_SECRET || "";
+    if (!code || !clientId || !clientSecret) return Response.redirect(`${publicOrigin(request)}/settings?tab=integration&oauth=github`);
+    const exchanged = await fetch("https://github.com/login/oauth/access_token", {
+      method: "POST",
+      headers: { accept: "application/json", "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        client_id: clientId,
+        client_secret: clientSecret,
+        code,
+        redirect_uri: `${publicOrigin(request)}/api/v1/oauth/github/callback`,
+      }),
+    });
+    const token = (await exchanged.json().catch(() => ({}))) as { access_token?: string };
+    if (!token.access_token) return Response.redirect(`${publicOrigin(request)}/settings?tab=integration&oauth=github`);
+    await putSecret("GITHUB_TOKEN", token.access_token);
+    const { recordHistory } = await import("../../../../lib/engine/runtime");
+    recordHistory({ kind: "key", title: "GitHub connected", detail: "Signed in with GitHub. The token stays in Key Vault.", href: "/settings?tab=integration" });
+    return Response.redirect(`${publicOrigin(request)}/settings?tab=integration`);
+  }
+
+  if (joined === "oauth/azure/start" && request.method === "GET") {
+    const tenant = process.env.AZURE_TENANT_ID || "";
+    const clientId = process.env.AZURE_CLIENT_ID || "";
+    if (!tenant || !clientId) return jsonError("Set AZURE_TENANT_ID and AZURE_CLIENT_ID to connect with Microsoft.", 400);
+    const target = new URL(`https://login.microsoftonline.com/${tenant}/oauth2/v2.0/authorize`);
+    target.searchParams.set("client_id", clientId);
+    target.searchParams.set("response_type", "code");
+    target.searchParams.set("redirect_uri", `${publicOrigin(request)}/api/v1/oauth/azure/callback`);
+    target.searchParams.set("scope", "https://management.azure.com/user_impersonation offline_access");
+    return Response.redirect(target);
+  }
+
+  if (joined === "oauth/azure/callback" && request.method === "GET") {
+    const code = url.searchParams.get("code") || "";
+    const tenant = process.env.AZURE_TENANT_ID || "";
+    const clientId = process.env.AZURE_CLIENT_ID || "";
+    const clientSecret = process.env.AZURE_CLIENT_SECRET || "";
+    if (!code || !tenant || !clientId || !clientSecret) return Response.redirect(`${publicOrigin(request)}/settings?tab=integration&oauth=azure`);
+    const exchanged = await fetch(`https://login.microsoftonline.com/${tenant}/oauth2/v2.0/token`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        client_id: clientId,
+        client_secret: clientSecret,
+        code,
+        redirect_uri: `${publicOrigin(request)}/api/v1/oauth/azure/callback`,
+        grant_type: "authorization_code",
+        scope: "https://management.azure.com/user_impersonation offline_access",
+      }),
+    });
+    const token = (await exchanged.json().catch(() => ({}))) as { access_token?: string };
+    if (!token.access_token) return Response.redirect(`${publicOrigin(request)}/settings?tab=integration&oauth=azure`);
+    await putSecret("AZURE_OAUTH_TOKEN", token.access_token);
+    const { recordHistory } = await import("../../../../lib/engine/runtime");
+    recordHistory({ kind: "key", title: "Microsoft connected", detail: "Signed in with Microsoft. The token stays in Key Vault.", href: "/settings?tab=integration" });
+    return Response.redirect(`${publicOrigin(request)}/settings?tab=integration`);
+  }
+
+  if (joined === "secrets/github" && request.method === "POST") {
+    const denied = adminOnly(principal);
+    if (denied) return denied;
+    const body = await request.json();
+    const token = String(body.token || "").trim();
+    if (!token) return jsonError("token required", 400);
+    await putSecret("GITHUB_TOKEN", token);
+    return Response.json({ ok: true });
+  }
+
+  if (joined === "secrets/azure" && request.method === "POST") {
+    const denied = adminOnly(principal);
+    if (denied) return denied;
+    const body = await request.json();
+    const token = String(body.token || "").trim();
+    if (!token) return jsonError("token required", 400);
+    await putSecret("AZURE_OAUTH_TOKEN", token);
+    return Response.json({ ok: true });
+  }
+
+  const notifRead = joined.match(/^notifications\/([^/]+)\/read$/);
+  if (notifRead && request.method === "POST") {
+    const notification = markNotificationRead(notifRead[1], principal);
+    if (!notification) return jsonError("not found", 404);
+    return Response.json({ notification });
+  }
+
+  if (joined === "connectors") {
+    const denied = adminOnly(principal);
+    if (denied) return denied;
+    return Response.json({ connectors: listConnectors() });
+  }
+
+  const connectorTest = joined.match(/^connectors\/([^/]+)\/test$/);
+  if (connectorTest && request.method === "POST") {
+    const denied = adminOnly(principal);
+    if (denied) return denied;
+    const result = await testConnector(connectorTest[1]);
+    if (!result) return jsonError("not found", 404);
+    return Response.json(result);
+  }
+
+  const connectorConnect = joined.match(/^connectors\/([^/]+)\/connect$/);
+  if (connectorConnect && request.method === "POST") {
+    const denied = adminOnly(principal);
+    if (denied) return denied;
+    const result = await testConnector(connectorConnect[1]);
+    if (!result) return jsonError("not found", 404);
+    return Response.json({ connector: listConnectors().find((c) => c.id === connectorConnect[1]), ...result });
+  }
+
+  const connectorDisc = joined.match(/^connectors\/([^/]+)\/disconnect$/);
+  if (connectorDisc && request.method === "POST") {
+    const denied = adminOnly(principal);
+    if (denied) return denied;
+    const updated = setConnectorStatus(connectorDisc[1], "disconnected");
+    if (!updated) return jsonError("not found", 404);
+    return Response.json({ connector: updated });
+  }
+
+  if (joined === "settings/llm" && request.method === "GET") {
+    const denied = adminOnly(principal);
+    if (denied) return denied;
+    const llm = getLlmSettings();
+    return Response.json({ llm: { ...llm, apiKeySet: llm.apiKeySet }, vault: vaultConfigured() });
+  }
+
+  if (joined === "settings/llm" && request.method === "POST") {
+    const denied = adminOnly(principal);
+    if (denied) return denied;
+    const body = await request.json();
+    const llm = await updateLlmSettings(body);
+    return Response.json({ llm });
+  }
+
+  if (joined === "settings/llm/test" && request.method === "POST") {
+    const denied = adminOnly(principal);
+    if (denied) return denied;
+    const result = await llmComplete(getLlmSettings(), "Reply with the single word pong.");
+    if ("error" in result) return jsonError(result.error, 502);
+    return Response.json({ ok: true, preview: result.content.slice(0, 200) });
+  }
+
+  if (joined === "settings/llm/detect" && request.method === "POST") {
+    const denied = adminOnly(principal);
+    if (denied) return denied;
+    if (getLlmSettings().mode === "hosted") {
+      return jsonError("Hosted LLM is on. Direct API keys are disabled. Switch to Direct API key to store a vendor key.", 409);
+    }
+    const body = await request.json();
+    const key = String(body.key || "");
+    if (!key) return jsonError("key required", 400);
+    await putSecret("llm-primary", key);
+    const { recordHistory } = await import("../../../../lib/engine/runtime");
+    recordHistory({ kind: "key", title: "Model key updated", detail: "A direct model key was stored. The value is not shown.", href: "/settings?tab=control" });
+    await updateLlmSettings({ apiKeySet: true, apiBaseUrl: String(body.base_url || "") });
+    let provider = "unknown";
+    if (key.startsWith("sk-ant-")) provider = "anthropic";
+    else if (key.startsWith("sk-")) provider = "openai";
+    else if (key.startsWith("xai-")) provider = "xai";
+    else if (key.startsWith("AIza")) provider = "gemini";
+    else if (body.base_url) provider = "openai_compatible";
+    return Response.json({ detection: { provider, adapter: provider === "unknown" ? "openai_compatible" : provider }, key: "••••" });
+  }
+
+  if (joined === "system/pause-writes" && request.method === "POST") {
+    const denied = adminOnly(principal);
+    if (denied) return denied;
+    globalStore.killSwitch = !globalStore.killSwitch;
+    await persistKillSwitch();
+    return Response.json({ kill_switch: globalStore.killSwitch });
+  }
+
+  if (joined === "system/live-writes" && request.method === "POST") {
+    const denied = adminOnly(principal);
+    if (denied) return denied;
+    const body = await request.json().catch(() => ({}));
+    const on = typeof body.enabled === "boolean" ? body.enabled : !globalStore.liveWrites;
+    return Response.json({ live_writes: await setLiveWrites(on) });
+  }
+
+  if (joined === "services") {
+    const denied = adminOnly(principal);
+    if (denied) return denied;
+    const board = await healthServices();
+    return Response.json({
+      services: board.services.map((s) => ({ name: s.name, full_release: s.full_release, confirm: "confirm" in s })),
+      source: board.source,
+    });
+  }
+
+  return jsonError("not found", 404);
+}
+
+export const GET = handle;
+export const POST = handle;
+export const PUT = handle;
+export const PATCH = handle;
+export const DELETE = handle;
