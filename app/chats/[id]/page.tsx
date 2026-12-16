@@ -1,15 +1,17 @@
 "use client";
 
 import { useParams } from "next/navigation";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { AttachedFile, storedFile } from "@/components/chat/attached-file";
 import { Composer } from "@/components/chat/composer";
+import { ProcessingCard } from "@/components/chat/processing";
 import { Recents } from "@/components/chat/recents";
 import { AssistantCard } from "@/components/chat/assistant-card";
 import { SproutsBars } from "@/components/sprouts/bars";
 import { InvestigationTrace } from "@/components/chat/investigation-trace";
 import { ServiceReport } from "@/components/chat/service-report";
-import { investigationWriteup, parseRunningServices, plainSignInReport, writeupFromStored, type Writeup } from "@/lib/report-text";
+import { ApiFindingView } from "@/components/chat/api-finding";
+import { investigationWriteup, parseApiFinding, parseRunningServices, plainSignInReport, stripReportMarkup, writeupFromStored, type Writeup } from "@/lib/report-text";
 import { api } from "@/lib/core";
 
 type Chat = { id: string; title: string; project_id: string; report: string | null; run_id: string | null; owner_id: string };
@@ -58,14 +60,21 @@ function ReportCard({ writeup, fallback }: { writeup: Writeup | null; fallback: 
       <p className="mb-2 text-xs font-medium text-[#6D5EF6]">Investigation report</p>
       <p className="mb-4 leading-6">{writeup.lead}</p>
       <ol className="space-y-4">
-        {writeup.steps.map((step, index) => (
-          <li key={step.title} className="leading-6">
-            <p className="font-medium">
-              {index + 1}. {step.title}
-            </p>
-            <p className="mt-1 text-[#4B5563]">{step.detail}</p>
-          </li>
-        ))}
+        {writeup.steps.map((step, index) => {
+          const finding = parseApiFinding(step.detail);
+          return (
+            <li key={step.title} className="leading-6">
+              <p className="font-medium">
+                {index + 1}. {step.title}
+              </p>
+              {finding ? (
+                <ApiFindingView finding={finding} />
+              ) : (
+                <p className="mt-1 whitespace-pre-wrap leading-6 text-[#4B5563]">{stripReportMarkup(step.detail)}</p>
+              )}
+            </li>
+          );
+        })}
       </ol>
       <p className="mt-4 border-t border-[#E3E7EE] pt-3 leading-6 text-[#374151]">{writeup.conclusion}</p>
     </article>
@@ -82,6 +91,9 @@ export default function ChatPage() {
   const [hidden, setHidden] = useState<"missing" | "forbidden" | null>(null);
   const [liveHealth, setLiveHealth] = useState<{ name: string; status: string } | null>(null);
   const [watch, setWatch] = useState(0);
+  const [pending, setPending] = useState("");
+  const [pendingFrom, setPendingFrom] = useState(0);
+  const thread = useRef<HTMLDivElement>(null);
 
   async function load(onlyLatest = false) {
     const one = await api(`chats/${params.id}`);
@@ -133,6 +145,20 @@ export default function ChatPage() {
     };
   }, [run?.run_id, run?.workflow, run?.services, run?.state]);
 
+  // Count only messages that arrived after Send. An older copy of the same sentence does not hide this one.
+  const asked = pending.trim();
+  const arrived = Math.max(0, messages.length - pendingFrom);
+  const pendingLive = Boolean(asked) && arrived < 2;
+
+  useEffect(() => {
+    if (pending && !pendingLive) setPending("");
+  }, [pending, pendingLive]);
+
+  useEffect(() => {
+    if (!pendingLive || !thread.current) return;
+    thread.current.scrollTop = thread.current.scrollHeight;
+  }, [pendingLive]);
+
   useEffect(() => {
     let timer: ReturnType<typeof setInterval> | undefined;
     let cancelled = false;
@@ -172,12 +198,19 @@ export default function ChatPage() {
         )}
         {chat && (
           <>
-            <div className="flex-1 overflow-auto px-4 py-6">
+            <div ref={thread} className="flex-1 overflow-auto px-4 py-6">
               <div className="mx-auto max-w-2xl space-y-4">
                 {messages.map((m) => {
                   const own = runs[String(m.payload?.run_id || "")];
                   const ssh = own?.workflow === "ssh" || m.payload?.workflow === "ssh";
-                  const text = ssh && own?.report ? plainSignInReport(own.report) : m.content;
+                  const commandText = own?.plan?.steps?.map((step) => step.command).filter(Boolean).join("\n") || "";
+                  const containerList = commandText.split("\n").some((line) => /^docker ps\b/.test(line.trim())) && !/\binspect\b/.test(commandText);
+                  // An inspect script mentions docker ps. That is not an empty container list.
+                  const text = ssh && own?.report
+                    ? !containerList && /^No (services|containers) are running on /.test(own.report)
+                      ? "The command finished. The full output is in the terminal."
+                      : plainSignInReport(own.report)
+                    : m.content;
                   // An empty sign-in bubble stays hidden. The terminal below still shows once the run exists.
                   if (m.role !== "user" && ssh && !text && !own) return null;
                   if (m.role === "user") {
@@ -213,6 +246,12 @@ export default function ChatPage() {
                     </div>
                   );
                 })}
+                {pendingLive && arrived < 1 && (
+                  <div className="flex justify-end">
+                    <div className="max-w-[80%] rounded-2xl bg-[#6D5EF6] px-4 py-2 text-sm text-white">{asked}</div>
+                  </div>
+                )}
+                {pendingLive && <ProcessingCard />}
                 {liveHealth && (
                   <p className="rounded-xl border border-[#E3E7EE] bg-white px-4 py-3 text-sm">
                     Health endpoint just now: <span className="font-medium">{liveHealth.name}</span> is {liveHealth.status}.
@@ -222,7 +261,16 @@ export default function ChatPage() {
               </div>
             </div>
             <div className="border-t border-[#E3E7EE] bg-[#F7F8FB] px-4 py-3">
-              <Composer chatId={chat.id} projectId={chat.project_id} onDone={() => setWatch((value) => value + 1)} />
+              <Composer
+                chatId={chat.id}
+                projectId={chat.project_id}
+                onSending={(text) => {
+                  setPendingFrom(messages.length);
+                  setPending(text);
+                }}
+                onStop={() => setPending("")}
+                onDone={() => setWatch((value) => value + 1)}
+              />
             </div>
           </>
         )}

@@ -17,6 +17,7 @@ import {
 } from "../deploy-repair";
 import { matchContainer } from "../container-request";
 import { machinePhrase } from "../labels";
+import { clockRange } from "../log-window";
 import { ensureTailscale, fleetTailscaleHost, isAllowedSshCommand, isWriteSshCommand, loadMachines, machineDirectory, openMachine, readMachinePem, signIn } from "../machines";
 import { canonicalServerName, displayServerName } from "../server-name";
 import { catalogServices, matchCatalog, pickStagingJob } from "../service-catalog";
@@ -1612,14 +1613,28 @@ export async function executeStep(
       const named = (step.args?.container || step.args?.service || "").trim();
       if (!named) return { ok: false, summary: "No service in that question matched the registry, so nothing was read." };
       const name = safeName(named);
-      const found = await searchGrafanaLogs(name);
-      const sample = found.lines.slice(0, 3).filter(Boolean).join(" | ");
-      return {
-        ok: true,
-        summary: found.lines.length
-          ? `Grafana logs for ${found.containers.join(", ")}: ${found.lines.length} lines. ${sample}`
-          : `Grafana logs answered for ${found.containers.join(", ")} and returned no lines in the last 3 hours.`,
-      };
+      // A clock range in the question replaces the default last-3-hours sample.
+      const window = clockRange([step.args?.question, step.args?.from, step.args?.to, step.args?.find].filter(Boolean).join(" "));
+      const found = await searchGrafanaLogs(name, step.args?.query || "", window);
+      const span = window ? window.label : "the last 3 hours";
+      if (!found.lines.length) {
+        const filter = found.query ? ` matching ${found.query}` : "";
+        return { ok: true, summary: `Grafana logs for ${found.containers.join(", ")} returned no lines${filter} during ${span}.` };
+      }
+      const asked = `${step.args?.find || ""} ${step.args?.question || ""}`;
+      const aboutApis = /\b(api|apis|endpoint|endpoints|route|routes)\b/i.test(asked);
+      const ranked = aboutApis ? countApis(found.lines) : [];
+      if (ranked.length) {
+        const [top, ...rest] = ranked;
+        const others = rest.slice(0, 8).map((hit) => `${hit.method} ${hit.path} | ${hit.count}`).join("\n");
+        const capped = found.truncated ? " More lines were still in that window." : "";
+        return {
+          ok: true,
+          summary: `Most: ${top.method} ${top.path}\nCount: ${top.count}\nLines: ${found.lines.length}\nOthers:\n${others}\nNote: Counted every API line during ${span}.${capped}`,
+        };
+      }
+      const identified = await identifyInLogs(step.args?.find || "what these logs show", found.containers, found.lines, span);
+      return { ok: true, summary: identified };
     }
     if (step.tool === "obs.service_health") {
       // Same reading the Service health tab uses. Nothing is loaded from a stored report.
@@ -1728,7 +1743,12 @@ export async function executeStep(
     }
     if (step.tool === "vm.ssh") {
       const machineId = step.args?.machine || "";
-      const command = step.args?.command || "";
+      // Docker errors on .State.Health when a container has no health check, and then that container prints nothing.
+      const command = (step.args?.command || "").replace(
+        /\{\{(?:if|with) \.State\.Health\}\}[\s\S]*?\{\{end\}\}/g,
+        "{{json .State}}",
+      );
+      if (step.args && command !== step.args.command) step.args.command = command;
       const located = await addressForMachine(machineId);
       if (!located.host && !located.name) {
         const role = loadMachines().find((item) => item.id === machineId)?.role || "";
@@ -1743,7 +1763,8 @@ export async function executeStep(
       if (isWriteSshCommand(command) && !liveWrites) {
         return { ok: true, summary: `Would run ${command} on ${machineId}. Live writes are off, so the server was not changed.` };
       }
-      const permitWrite = write && isWriteSshCommand(command);
+      // The role check already happened. An admin is running it, or an admin already approved it.
+      const permitWrite = step.tier === "T1" && !isAllowedSshCommand(command);
       const opened = located.host
         ? await signIn(machineId, step.args?.service || "", located.host, command, located.user, permitWrite, (line) => {
             onProgress?.({ summary: line, percent: 60 });
@@ -1886,8 +1907,13 @@ export function commandFor(step: { tool: string; job?: string; args?: Record<str
       return "read the patch release branch from the registry. No build is started.";
     case "obs.service_health":
       return `prometheus query up{job="${service}"}`;
-    case "logs.search":
-      return `grafana logs query {container matching ${service}} for the last 3 hours`;
+    case "logs.search": {
+      const query = step.args?.query ? ` matching ${step.args.query}` : "";
+      const find = step.args?.find ? `. Identify: ${step.args.find}` : "";
+      const named = clockRange([step.args?.question, step.args?.from, step.args?.to].filter(Boolean).join(" "));
+      const span = named ? named.label : "the last 3 hours";
+      return `grafana logs for ${service}${query} during ${span}${find}`;
+    }
     case "prom.query":
       return `prometheus query container cpu, memory, network, and host cpu, memory, disk for ${service}`;
     case "grafana.query":
@@ -1961,7 +1987,7 @@ const SKIP_SOURCE = /amaara|amara/i;
 type SeriesBody = { data?: { result?: { metric: Record<string, string>; value?: [number, string] }[] } };
 
 /** Loki is a datasource inside Grafana logs. The Grafana host does not serve /loki itself. */
-async function lokiProxy(path: string) {
+async function lokiProxy(path: string, timeoutMs = 8000) {
   const url = (await envOrVault("GRAFANA_LOGS_URL")).replace(/\/$/, "");
   const user = await envOrVault("GRAFANA_LOGS_USER");
   const password = await envOrVault("GRAFANA_LOGS_PASSWORD");
@@ -1978,7 +2004,7 @@ async function lokiProxy(path: string) {
   if (!lokiUidCache.uid) return null;
   return fetch(`${url}/api/datasources/proxy/uid/${encodeURIComponent(lokiUidCache.uid)}${path}`, {
     headers,
-    signal: AbortSignal.timeout(8000),
+    signal: AbortSignal.timeout(timeoutMs),
   }).catch(() => null);
 }
 
@@ -2006,27 +2032,121 @@ function containerCandidates(asked: string, known: string[]) {
   return known.filter((item) => item.toLowerCase().includes(token)).slice(0, 6);
 }
 
-/** Recent lines from the Grafana logs datasource, using the container label that dashboard uses. */
-async function searchGrafanaLogs(container: string) {
+/** A short literal for a Loki line filter. Braces and pipes cannot change the query. */
+function logNeedle(query: string) {
+  return query.replace(/["\\]/g, "").replace(/[{}|`]/g, " ").replace(/\s+/g, " ").trim().slice(0, 80);
+}
+
+type LogLine = { ts: string; text: string };
+type LogStream = { data?: { result?: { stream?: { container?: string }; values?: string[][] }[] } };
+
+/** One Loki page. Timestamps stay strings so a later page can start just before the oldest line. */
+async function lokiPage(selector: string, startNs: string, endNs: string, limit: number) {
+  const res = await lokiProxy(
+    `/loki/api/v1/query_range?query=${encodeURIComponent(selector)}&limit=${limit}&start=${startNs}&end=${endNs}&direction=backward`,
+    20000,
+  );
+  if (!res) throw new Error("Grafana logs are not connected");
+  if (res.status === 401 || res.status === 403) throw new Error("Grafana logs did not accept the console sign-in, so no log lines came back.");
+  if (!res.ok) throw new Error("Grafana logs did not return lines for that service.");
+  const data = (await res.json()) as LogStream;
+  const rows: LogLine[] = [];
+  for (const stream of data.data?.result || []) {
+    const label = stream.stream?.container || "";
+    for (const value of stream.values || []) {
+      const text = redactSecrets(`${label ? `[${label}] ` : ""}${value[1] || ""}`).trim();
+      if (text && value[0]) rows.push({ ts: value[0], text });
+    }
+  }
+  return rows;
+}
+
+/** HTTP routes in the scraped lines, with ids folded so the same API is one count. */
+function countApis(lines: string[]) {
+  const counts = new Map<string, { method: string; path: string; count: number }>();
+  const pattern = /\b(GET|POST|PUT|PATCH|DELETE|HEAD)\s+(\/[a-zA-Z0-9_./{}-]{2,})/g;
+  for (const line of lines) {
+    for (const match of line.matchAll(pattern)) {
+      const path = match[2]
+        .split("?")[0]
+        .replace(/\/+$/, "")
+        .replace(/\/[a-f0-9]{12,}/gi, "/{id}")
+        .replace(/\/\d{2,}(?=\/|$)/g, "/{id}");
+      const method = match[1].toUpperCase();
+      const key = `${method} ${path}`;
+      const hit = counts.get(key) || { method, path, count: 0 };
+      hit.count += 1;
+      counts.set(key, hit);
+    }
+  }
+  return [...counts.values()].sort((a, b) => b.count - a.count);
+}
+
+/** Recent lines from the Grafana logs datasource. A named clock range keeps every line in that range. */
+async function searchGrafanaLogs(container: string, query = "", window: { start: number; end: number } | null = null) {
   const known = await knownContainers();
   const containers = containerCandidates(safeName(container), known);
   if (!containers.length) throw new Error(`Grafana logs has no container matching ${container}.`);
-  const selector = containers.length === 1 ? `{container="${containers[0]}"}` : `{container=~"${containers.join("|")}"}`;
-  const end = Date.now() * 1_000_000;
-  const start = (Date.now() - 3 * 60 * 60 * 1000) * 1_000_000;
-  const res = await lokiProxy(`/loki/api/v1/query_range?query=${encodeURIComponent(selector)}&limit=50&start=${start}&end=${end}`);
-  if (!res) throw new Error("Grafana logs are not connected");
-  if (res.status === 401 || res.status === 403) throw new Error("Grafana logs did not accept the console sign-in, so no error lines came back.");
-  if (!res.ok) throw new Error("Grafana logs did not return lines for that service.");
-  const data = (await res.json()) as { data?: { result?: { stream?: { container?: string }; values?: string[][] }[] } };
-  const lines = (data.data?.result || [])
-    .flatMap((stream) => {
-      const label = stream.stream?.container || "";
-      return (stream.values || []).map((value) => redact(`${label ? `[${label}] ` : ""}${value[1] || ""}`));
-    })
-    .filter(Boolean)
-    .slice(0, 8);
-  return { containers, lines };
+  const needle = logNeedle(query);
+  const filter = needle ? ` |~ "${needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}"` : "";
+  const selector = (containers.length === 1 ? `{container="${containers[0]}"}` : `{container=~"${containers.join("|")}"}`) + filter;
+  // No clock range stays a short recent sample. A range pages until the window is covered.
+  if (!window) {
+    const end = String(Date.now() * 1_000_000);
+    const start = String((Date.now() - 3 * 60 * 60 * 1000) * 1_000_000);
+    const rows = await lokiPage(selector, start, end, 400);
+    return { containers, lines: rows.map((row) => row.text).slice(0, 400), query: needle, truncated: false };
+  }
+  let endNs = String(BigInt(window.end) * 1_000_000n);
+  const startNs = String(BigInt(window.start) * 1_000_000n);
+  const lines: string[] = [];
+  let truncated = false;
+  for (let page = 0; page < 40; page += 1) {
+    const rows = await lokiPage(selector, startNs, endNs, 1000);
+    if (!rows.length) break;
+    let oldest = endNs;
+    for (const row of rows) {
+      lines.push(row.text);
+      if (BigInt(row.ts) < BigInt(oldest)) oldest = row.ts;
+    }
+    if (rows.length < 1000 || BigInt(oldest) <= BigInt(startNs)) break;
+    if (page === 39) {
+      truncated = true;
+      break;
+    }
+    endNs = (BigInt(oldest) - 1n).toString();
+  }
+  return { containers, lines, query: needle, truncated };
+}
+
+/** Claude reads the scraped lines and names what the plan asked to identify. */
+async function identifyInLogs(find: string, containers: string[], lines: string[], span = "the last 3 hours") {
+  const { llmComplete } = await import("../llm/hosted");
+  const { globalStore } = await import("../engine/runtime");
+  const body = lines.join("\n").slice(0, 14000);
+  const asked = await llmComplete(
+    globalStore.llm,
+    [
+      "You are reading Grafana log lines that were just scraped.",
+      "Answer only from these lines. Name counts only when the lines support them.",
+      "If the lines do not show the answer, say what is missing. Do not call the lines errors unless they are errors.",
+      "When the answer is an API, use this shape and no markdown, asterisks, backticks, or tables:",
+      "Most: GET /path",
+      "Count: 3",
+      "Lines: 400",
+      "Others:",
+      "GET /other | 1",
+      "Note: one or two plain sentences.",
+      `Identify: ${find}`,
+      `Containers: ${containers.join(", ")}. Lines: ${lines.length}. These lines are from ${span}.`,
+      body,
+    ].join("\n"),
+    800,
+  );
+  if ("error" in asked || !asked.content.trim()) {
+    return `I read ${lines.length} log lines from ${containers.join(", ")}, but I could not identify an answer from them.`;
+  }
+  return asked.content.trim();
 }
 
 /** The Prometheus datasource inside Grafana metrics. A source named Amara is not used. */

@@ -127,13 +127,7 @@ export function InvestigationTrace({ run }: { run: Run }) {
         {lines.length === 0 && <p className="text-[#93C5FD]">Waiting for the first source…</p>}
         {lines.map((line, index) => (
           <p key={`${line.kind}-${index}`} className={line.kind === "cmd" ? "whitespace-pre-wrap text-[#93C5FD]" : "whitespace-pre-wrap text-[#D1D5DB]"}>
-            {line.kind === "cmd"
-              ? line.text.split("\n").map((part, partIndex) => (
-                  <span key={`${index}-${partIndex}`} className="block">
-                    $ {part}
-                  </span>
-                ))
-              : line.text}
+            {line.kind === "cmd" ? `$ ${line.text}` : line.text}
             {running && index === lines.length - 1 ? <span className="ops-terminal-cursor" /> : null}
           </p>
         ))}

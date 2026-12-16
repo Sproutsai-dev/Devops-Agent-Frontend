@@ -69,6 +69,24 @@ export function sshCommand(prompt: string) {
   return "";
 }
 
+/** Staging, patch, production, and single-service Jenkins deploys. Other questions are not deploys. */
+export function jenkinsDeployWorkflow(prompt: string) {
+  const text = userSentence(prompt).toLowerCase();
+  // Asking which branch or pipeline is in use is not a deploy.
+  if (isQuestion(text)) return "";
+  const kind = releaseWorkflow(text);
+  if (
+    kind === "staging" ||
+    kind === "patch_release" ||
+    kind === "full_production_release" ||
+    kind === "single_service_release" ||
+    kind === "individual_prod_deploy"
+  ) {
+    return kind;
+  }
+  return "";
+}
+
 function releaseWorkflow(text: string) {
   // "Do not deploy" and "without starting a build" are reads. They are not a release.
   if (/\b(do not|don't|without)\b[\s\S]{0,40}\b(deploy|build|start)\b/.test(text)) return "";
@@ -384,7 +402,8 @@ function plainSignIn(label: string, command: string, ok: boolean, summary: strin
   if (clean.startsWith("I ")) return clean.endsWith(".") ? clean : `${clean}.`;
   // A finished read is the result only. The sign-in path stays out of a successful answer.
   if (clean.startsWith("AZURE_ACCOUNT")) {
-    if (/docker ps/.test(command)) return serviceList(where, prompt, runningContainerNames(clean));
+    const azureListing = command.split("\n").some((line) => /^docker ps\b/.test(line.trim())) && !/\binspect\b/.test(command);
+    if (azureListing) return serviceList(where, prompt, runningContainerNames(clean));
     const body = clean.replace(/^AZURE_ACCOUNT\n?/, "").trim();
     return body ? `${where}\n${body}` : `The check on ${where} finished.`;
   }
@@ -408,12 +427,14 @@ function plainSignIn(label: string, command: string, ok: boolean, summary: strin
     return `I could not complete that on ${where}. ${summary}`;
   }
   if (!command) return `I signed in to ${where}. The session is ready. What should I run?`;
-  if (/docker ps/.test(command)) return serviceList(where, prompt, runningContainerNames(summary));
+  // docker ps inside another script, such as inspect $(docker ps -q), is not a container list.
+  const listing = command.split("\n").some((line) => /^docker ps\b/.test(line.trim())) && !/\binspect\b/.test(command);
+  if (listing) return serviceList(where, prompt, runningContainerNames(summary));
   if (/df -h/.test(command)) return `I signed in to ${where} and checked the free disk space.`;
   if (/free -m|loadavg/.test(command)) return `I signed in to ${where} and checked the memory and load.`;
   if (command === "uptime") return `I signed in to ${where} and checked how long it has been up.`;
   if (/docker\s+system\s+prune/i.test(command)) return pruneReport(where, clean);
-  return `I connected to ${where} and finished ${command}.`;
+  return `I connected to ${where} and finished the command. The full output is in the terminal.`;
 }
 
 /** Report text in plain sentences. It does not add a tool that did not run. */

@@ -17,6 +17,72 @@ export function parseRunningServices(text: string): ServiceList | null {
   return { where, noun: older[2], names };
 }
 
+export type ApiHit = { method: string; path: string; count: number };
+
+export type ApiFinding = { lead: string; top: ApiHit; others: ApiHit[]; note: string };
+
+/** Drop markdown marks so a report reads as sentences. */
+export function stripReportMarkup(text: string) {
+  return text
+    .replace(/\*\*/g, "")
+    .replace(/`/g, "")
+    .replace(/^#{1,6}\s*/gm, "")
+    .replace(/^\|?\s*:?-{3,}:?\s*\|?/gm, "")
+    .replace(/\|/g, " ")
+    .replace(/[ \t]+\n/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+function templatePath(path: string) {
+  return path.replace(/\/[a-f0-9]{12,}/gi, "/{id}");
+}
+
+function remember(hits: ApiHit[], hit: ApiHit) {
+  const key = `${hit.method} ${hit.path}`;
+  const existing = hits.find((item) => `${item.method} ${item.path}` === key);
+  if (!existing) hits.push(hit);
+  else if (hit.count > existing.count) existing.count = hit.count;
+}
+
+/** Endpoints named in a log answer, whether Claude used a list or markdown. */
+export function parseApiFinding(text: string): ApiFinding | null {
+  const raw = text.replace(/\r/g, "");
+  if (!/\/[a-z0-9_./{}-]{3,}/i.test(raw)) return null;
+  const hits: ApiHit[] = [];
+  // A later answer uses plain lines: Most: GET /path and GET /path | 2
+  const most = raw.match(/^Most:\s*(GET|POST|PUT|PATCH|DELETE)\s+(\/\S+)/im);
+  const mostCount = raw.match(/^Count:\s*(\d+)/im);
+  if (most) remember(hits, { method: most[1].toUpperCase(), path: templatePath(most[2]), count: Number(mostCount?.[1] || 1) });
+  const listed = /^(GET|POST|PUT|PATCH|DELETE)\s+(\/\S+)\s+\|\s+(\d+)\s*$/gim;
+  let listedHit: RegExpExecArray | null;
+  while ((listedHit = listed.exec(raw))) {
+    remember(hits, { method: listedHit[1].toUpperCase(), path: templatePath(listedHit[2]), count: Number(listedHit[3]) });
+  }
+  // An older answer put the same endpoints in a markdown table.
+  const row = /\|\s*`?(\/[a-zA-Z0-9_{}./-]+)`?(?:\s*\((GET|POST|PUT|PATCH|DELETE)\))?\s*\|[^|\n]*?(\d+)/gi;
+  let tableHit: RegExpExecArray | null;
+  while ((tableHit = row.exec(raw))) {
+    remember(hits, { method: (tableHit[2] || "GET").toUpperCase(), path: templatePath(tableHit[1]), count: Number(tableHit[3]) });
+  }
+  if (!hits.length) {
+    const named = raw.match(/`(\/[a-zA-Z0-9_{}./-]+)`\s*[—-]\s*`(GET|POST|PUT|PATCH|DELETE)`/i);
+    const times = raw.match(/(\d+)\s+times/i);
+    if (named) remember(hits, { method: named[2].toUpperCase(), path: templatePath(named[1]), count: Number(times?.[1] || 1) });
+  }
+  if (!hits.length) return null;
+  hits.sort((a, b) => b.count - a.count);
+  const [top, ...others] = hits;
+  const lines = raw.match(/(\d+)\s+log lines/i)?.[1] || raw.match(/^Lines:\s*(\d+)/im)?.[1];
+  const noteBody = raw.split(/\*\*Note:\*\*|^Note:/im)[1] || raw.match(/^Note:\s*([\s\S]+)/im)?.[1] || "";
+  return {
+    lead: lines ? `From ${lines} recent log lines, this API appears most often.` : "This API appears most often in the logs that were read.",
+    top,
+    others,
+    note: stripReportMarkup(noteBody),
+  };
+}
+
 /** The remote command, without the ssh prefix the trace adds. */
 export function remoteCommand(command: string) {
   const lines = command.split("\n").map((line) => line.trim()).filter(Boolean);
@@ -128,10 +194,8 @@ function explain(step: ReportStep, service: string): { title: string; detail: st
   }
   if (step.tool === "logs.search") {
     return {
-      title: `Read recent errors from ${name}`,
-      detail: down
-        ? `This step searches Grafana for error lines from ${name}, which is where a slowdown usually shows up as timeouts or exceptions. ${why} We cannot see what changed around the time you asked about.`
-        : `Grafana returned log lines for ${name}. ${summary} Those lines are the errors operators would read first.`,
+      title: `Read the logs for ${name}`,
+      detail: down ? `The log read for ${name} did not finish. ${why}` : summary || `No log lines came back for ${name}.`,
     };
   }
   if (step.tool === "prom.query") {

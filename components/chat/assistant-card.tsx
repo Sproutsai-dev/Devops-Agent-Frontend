@@ -1,7 +1,7 @@
 "use client";
 
 import { PlanCard } from "@/components/cards/plan-card";
-import { isMachineDump } from "@/lib/report-text";
+import { isMachineDump, parseApiFinding, stripReportMarkup } from "@/lib/report-text";
 import { consumerUseChip } from "@/lib/labels";
 import { api } from "@/lib/core";
 
@@ -54,6 +54,7 @@ export function AssistantCard({
   const shellWrite = steps.some((step) => step.tool === "vm.ssh" && step.tier === "T1");
   const conversational = (workflow === "reply" || workflow === "ssh" || !steps.length) && !shellWrite;
   const state = String(run?.state || payload?.state || "");
+  const finding = parseApiFinding(content);
   // Release plan is only a deploy. A health check is an investigation. Every other plan is an execution.
   const planTitle = /^(staging|patch_release|full_production_release|individual_prod_deploy|single_service_release|production_deploy|full_release)$/.test(workflow)
     ? "Release plan"
@@ -85,7 +86,9 @@ export function AssistantCard({
       <p className="mb-3 text-sm whitespace-pre-wrap text-[#1F2937]">
         {isMachineDump(content)
           ? "I checked this request. The investigation report below explains each step in plain language."
-          : content}
+          : finding
+            ? `The most repeated API is ${finding.top.method} ${finding.top.path}. The report below lists it with the others.`
+            : stripReportMarkup(content)}
       </p>
       {!conversational && (
       <div className="mb-2 flex items-start justify-between gap-2">

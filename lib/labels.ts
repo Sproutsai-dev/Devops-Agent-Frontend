@@ -7,7 +7,7 @@ export const STEP_LABELS: Record<string, string> = {
   "jenkins.create_job": "Create the Jenkins job",
   "obs.verify_release": "Check the service after the deploy",
   "obs.service_health": "Read live service health",
-  "logs.search": "Search recent error logs",
+  "logs.search": "Read the logs for this question",
   "prom.query": "Query Prometheus metrics",
   "acr.list_tags": "List image tags in Azure Container Registry",
   "acr.get_digest": "Read the image digest",
@@ -37,7 +37,12 @@ export const STEP_LABELS: Record<string, string> = {
   "report.render": "Render the cost report",
 };
 
-export function stepLabel(tool: string) {
+export function stepLabel(tool: string, args?: { find?: string }) {
+  // The log step is named by what Claude said to identify, not by a fixed error search.
+  if (tool === "logs.search" && args?.find?.trim()) {
+    const find = args.find.trim();
+    return find.length > 90 ? `${find.slice(0, 87)}…` : find;
+  }
   return STEP_LABELS[tool] || tool.replaceAll(".", " · ").replaceAll("_", " ");
 }
 

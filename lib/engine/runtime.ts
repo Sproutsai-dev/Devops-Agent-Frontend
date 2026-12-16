@@ -1,17 +1,16 @@
 /**
  * In-process runtime used when the Python API is not configured.
- * Plans still classify in code. Steps call live Jenkins, Prometheus, Grafana, Azure and GitHub.
+ * Jenkins deploys use the deployment plan. Every other question is planned by Claude.
  */
 import { createHash } from "node:crypto";
 import { sql } from "../db";
-import { acrTagNames, commandFor, executeStep, jenkinsCatalog, jenkinsConsumerCommands, jenkinsJobNames, jobForService, liveHealth, namedService, probeConnector } from "../connectors/live";
+import { acrTagNames, commandFor, executeStep, jenkinsJobNames, liveHealth, namedService, probeConnector } from "../connectors/live";
 import { catalogServices, matchCatalog, pickStagingJob } from "../service-catalog";
-import { configuredModel, defaultLlmSettings, llmComplete, type LlmSettings } from "../llm/hosted";
+import { defaultLlmSettings, type LlmSettings } from "../llm/hosted";
 import { containerQueries } from "../container-request";
+import { jenkinsDeployWorkflow } from "../intent";
 import { planPrompt } from "../planner";
 import { applyStandards, getStandards, patchReleaseBranch, type Standards } from "../standards";
-import { loadMachines, selectMachine } from "../machines";
-
 export type Role = "admin" | "member";
 export type Principal = {
   userId: string;
@@ -406,6 +405,22 @@ async function releaseParameterSteps(workflow: string, prompt: string): Promise<
     steps.push({ tool: "obs.verify_release", tier: "T1", args: { service: catalog.name } });
     return numberReleaseSteps(steps);
   }
+  // One named service. A full production release is the branch below this, and it covers every production job.
+  if (workflow === "single_service_release" || workflow === "individual_prod_deploy") {
+    const catalog = matchCatalog(prompt);
+    if (!catalog?.prodJobs.length) return [holdStep("No production pipeline is registered for that service, so nothing was queued.")];
+    const namedRelease = prompt.match(/\b(\d+\.\d+\.\d+)\b/)?.[1] || "";
+    const passed = namedRelease
+      ? { service: catalog.name, TAG: `release-${namedRelease}`, BRANCH: `release/${namedRelease}` }
+      : { service: catalog.name };
+    const one: Omit<Step, "id">[] = [];
+    for (const job of catalog.prodJobs) {
+      if (namedRelease) one.push({ tool: "jenkins.set_tag", tier: "T1", job, args: { ...passed, tag: `release-${namedRelease}` } });
+      one.push({ tool: "jenkins.build", tier: "T1", job, args: passed });
+    }
+    one.push({ tool: "obs.verify_release", tier: "T1", args: { service: catalog.name } });
+    return numberReleaseSteps(one);
+  }
   const release = prompt.match(/\b(\d+\.\d+\.\d+)\b/)?.[1] || "";
   if (!release) return [holdStep("Name the production release, for example 0.01.29. Nothing was queued.")];
   const tag = `release-${release}`;
@@ -441,66 +456,19 @@ const ADMIN_ONLY = new Set([
   "action",
 ]);
 
-async function modelMachine(prompt: string) {
-  const ruled = selectMachine(prompt);
-  const explicit = /\b(prod|production|test|staging|metantz|database|mongo|postgres|redis)\b/.test(prompt.toLowerCase()) || /\bdb\b/.test(prompt.toLowerCase());
-  if (explicit) return ruled;
-  try {
-    const result = await Promise.race([
-      llmComplete(
-        globalStore.llm,
-        `Reply with one machine id and nothing else. Ids: ${loadMachines().map((item) => item.id).join(", ")}. A consumer that does not name prod, a database, or metantz uses sprouts-test-app. Request: ${prompt}`,
-      ),
-      new Promise<{ error: string }>((resolve) => setTimeout(() => resolve({ error: "The hosted model did not answer in time." }), 6000)),
-    ]);
-    if ("error" in result) return ruled;
-    const id = result.content.trim().split(/\s+/)[0] || "";
-    return loadMachines().find((item) => item.id === id) || ruled;
-  } catch {
-    return ruled;
-  }
-}
-
-async function consumerSteps(prompt: string, service: string): Promise<Step[]> {
-  const machine = await modelMachine(prompt);
-  // A spin-up needs a service name. Logs, Loki, and Grafana are not part of this plan.
-  if (!service) {
-    return [
-      {
-        id: 1,
-        tool: "plan.hold",
-        tier: "T0",
-        args: {
-          service: "",
-          machine: machine.id,
-          message: "We couldn't find any service with the name in Jenkins. Please provide the correct service name.",
-        },
-      },
-    ];
-  }
-  const catalog = await jenkinsCatalog();
-  if (catalog.refusal) {
-    return [{ id: 1, tool: "plan.hold", tier: "T0", args: { service, machine: machine.id, message: catalog.refusal } }];
-  }
-  const job = jobForService(service, catalog.names);
-  // A matching job with a docker run is the source. The running container is not read.
-  if (job) {
-    const commands = await jenkinsConsumerCommands(job);
-    if (commands.length) {
-      return commands.map((command, index) => ({
-        id: index + 1,
-        tool: "vm.replay",
-        tier: "T1" as const,
-        job,
-        args: { service, machine: machine.id, command },
-      }));
-    }
-  }
-  // No pipeline run command. Copy the container that is already running on this VM.
-  return [
-    { id: 1, tool: "vm.inspect", tier: "T0", job: job || undefined, args: { service, machine: machine.id } },
-    { id: 2, tool: "vm.clone", tier: "T1", job: job || undefined, args: { service, machine: machine.id } },
-  ];
+/** Jenkins deploys keep this plan. Every other question is planned by Claude. */
+async function jenkinsDeployPlan(prompt: string, workflow: string) {
+  const service = namedService(prompt);
+  const steps = workflow === "staging" ? await stagingSteps(prompt, service) : await releaseParameterSteps(workflow, prompt);
+  return {
+    workflow,
+    agent: "release",
+    mode: "workflow",
+    service: service || steps.find((item) => item.args?.service)?.args?.service || "",
+    steps,
+    reply: "",
+    modelNote: "Jenkins deployment plan.",
+  };
 }
 
 export function capabilities(role: Role) {
@@ -525,8 +493,9 @@ export function capabilities(role: Role) {
 }
 
 export async function startPrompt(prompt: string, principal: Principal, origin = "") {
-  // Claude designs the plan from the question. A code sequence is not substituted.
-  const planned = await planPrompt(prompt, globalStore.llm);
+  // A Jenkins deploy uses the deployment plan. Every other question is sent to Claude, and only that plan runs.
+  const jenkins = jenkinsDeployWorkflow(prompt);
+  const planned = jenkins ? await jenkinsDeployPlan(prompt, jenkins) : await planPrompt(prompt, globalStore.llm);
   if (planned.workflow === "reply") {
     const run_id = nextId("R");
     const run: Run = {
@@ -596,8 +565,8 @@ export async function startPrompt(prompt: string, principal: Principal, origin =
     !/\bdb\b/.test(asked);
   // A named container stop runs now. Prod releases still wait for approval.
   // An admin running a shell write does not wait. A member's write waits for an admin.
-  const shellWrite = steps.length > 0 && steps.every((item) => item.tool === "vm.ssh" && item.tier === "T1");
-  const adminRunsWrite = principal.role === "admin" && shellWrite;
+  const elevated = steps.filter((item) => item.tier !== "T0");
+  const adminRunsWrite = principal.role === "admin" && elevated.length > 0 && elevated.every((item) => item.tool === "vm.ssh");
   const needsAdmin = !adminRunsWrite && max !== "T0" && !RUNS_WITHOUT_ADMIN.has(intent.workflow) && intent.workflow !== "container_control" && !onTestApp;
   const needsConfirm = false;
   const run: Run = {
@@ -733,7 +702,7 @@ async function finish(runId: string) {
       const approved = (globalStore.approvals[runId] || []).some((item) => item.status === "decided");
       if (!approved) {
         step.status = "failed";
-        step.summary = "This write needs an admin. It was not run.";
+        step.summary = "This command needs an admin. It was not run.";
         failed += 1;
         emit(runId, "step.finished", { id: step.id, status: "failed", summary: step.summary });
         continue;

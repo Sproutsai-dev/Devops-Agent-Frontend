@@ -4,6 +4,7 @@ import { useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { Paperclip, ArrowUp, X } from "lucide-react";
 import { toast } from "sonner";
+import { ProcessingCard } from "@/components/chat/processing";
 import { SproutsBars } from "@/components/sprouts/bars";
 import { api } from "@/lib/core";
 
@@ -27,14 +28,19 @@ export function Composer({
   projectId,
   chatId,
   onDone,
+  onSending,
+  onStop,
 }: {
   projectId?: string;
   chatId?: string;
   onDone?: () => void;
+  onSending?: (text: string) => void;
+  onStop?: () => void;
 }) {
   const [text, setText] = useState("");
   const [file, setFile] = useState<{ name: string; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
+  const [sent, setSent] = useState("");
   const router = useRouter();
   const picker = useRef<HTMLInputElement>(null);
 
@@ -90,21 +96,33 @@ export function Composer({
   // New chats get a project; existing chats append a turn and keep the investigation report.
   async function send(value: string) {
     const prompt = value.trim();
-    if (!prompt && !file) return;
+    const kept = file;
+    if (!prompt && !kept) return;
+    const shown = prompt || `Explain ${kept?.name || "the file"}.`;
+    // The sentence leaves the box immediately and shows in the thread.
+    setText("");
+    setFile(null);
+    setSent(shown);
+    if (picker.current) picker.current.value = "";
     setBusy(true);
+    onSending?.(shown);
     try {
       const res = await api("chats", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
-          content: prompt || `Explain ${file?.name || "the file"}.`,
+          content: prompt || `Explain ${kept?.name || "the file"}.`,
           project_id: projectId,
           chat_id: chatId,
-          attachment: file ? { name: file.name, text: file.text } : undefined,
+          attachment: kept ? { name: kept.name, text: kept.text } : undefined,
         }),
       });
       const data = await res.json();
       if (!res.ok) {
+        setText(prompt);
+        setFile(kept);
+        setSent("");
+        onStop?.();
         toast.error(data.detail || "Could not start this chat.");
         return;
       }
@@ -114,12 +132,13 @@ export function Composer({
       if (data.run?.state === "failed" || held) toast.error(held?.args?.message || "That request did not run.");
       else if (waiting) toast.success("Plan is waiting for approval.");
       else if (staging) toast.success("Staging deploy started.");
-      setText("");
-      setFile(null);
-      if (picker.current) picker.current.value = "";
       onDone?.();
       if (data.chat?.id) router.push(`/chats/${data.chat.id}`);
     } catch {
+      setText(prompt);
+      setFile(kept);
+      setSent("");
+      onStop?.();
       toast.error("Could not reach the operations API.");
     } finally {
       setBusy(false);
@@ -128,6 +147,14 @@ export function Composer({
 
   return (
     <div className="mx-auto w-full max-w-2xl">
+      {busy && !onSending && sent ? (
+        <div className="mb-3 space-y-3">
+          <div className="flex justify-end">
+            <div className="max-w-[80%] rounded-2xl bg-[#6D5EF6] px-4 py-2 text-sm text-white">{sent}</div>
+          </div>
+          <ProcessingCard />
+        </div>
+      ) : null}
       <div className="rounded-2xl border border-[#E4E0D6] bg-white px-4 py-3 shadow-[0_8px_30px_rgba(31,36,48,0.06)]">
         <textarea
           value={text}

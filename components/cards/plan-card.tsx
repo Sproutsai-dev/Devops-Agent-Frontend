@@ -26,7 +26,7 @@ export function PlanCard({
     state: string;
     workflow: string;
     gate?: string;
-    plan?: { hash: string; max_tier: string; typed_target?: string; steps: { id: number; tool: string; tier: string; job?: string; summary?: string; status?: string; args?: { command?: string } }[] };
+    plan?: { hash: string; max_tier: string; typed_target?: string; steps: { id: number; tool: string; tier: string; job?: string; summary?: string; status?: string; args?: { command?: string; find?: string } }[] };
   };
   onApproved?: () => void;
   paused?: boolean;
@@ -70,7 +70,7 @@ export function PlanCard({
           <li key={step.id} className="flex items-start gap-2 text-sm">
             <span className={`mt-0.5 rounded px-1.5 py-0.5 text-[10px] font-medium ${TIER[step.tier]}`}>{step.tier}</span>
             <div>
-              <div className="font-medium">{stepLabel(step.tool)}</div>
+              <div className="font-medium">{stepLabel(step.tool, step.args)}</div>
               {step.job && <div className="font-mono text-xs text-[#6B7280]">{step.job}</div>}
               {step.args?.command && <div className="font-mono text-xs text-[#6B7280]">{step.args.command}</div>}
               {step.summary && step.summary.length < 220 && !/untagged:|Deleted Images|Total reclaimed/i.test(step.summary) && (

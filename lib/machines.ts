@@ -467,13 +467,15 @@ export async function signIn(
   opened.user = user;
   if (!opened.pem && opened.machine.pem) return { ok: false as const, summary: opened.summary, machine: opened.machine, user: opened.user, host };
   if (!host) return { ok: false as const, summary: opened.ok ? `No address was found for ${where}.` : opened.summary, machine: opened.machine, user: opened.user, host: "" };
-  // Reads stay on the fixed list. A write is a separate command and needs the role check to have passed.
-  const writing = Boolean(command) && isWriteSshCommand(command);
-  if (command && !SSH_COMMANDS.has(command) && !(writing && permitWrite)) {
-    const summary = writing
-      ? `This command changes ${where}. It was not approved, so nothing was changed.`
-      : `The command is outside the request, so ${where} was not changed.`;
-    return { ok: false as const, summary, machine: opened.machine, user: opened.user, host };
+  // A short read runs as itself. Any other command runs only after the caller has checked the operator role.
+  if (command && !isAllowedSshCommand(command) && !permitWrite) {
+    return {
+      ok: false as const,
+      summary: `This command on ${where} was not approved, so it was not run.`,
+      machine: opened.machine,
+      user: opened.user,
+      host,
+    };
   }
   // A saved key, or a Windows password, confirms the session without a diagnostic command.
   if (opened.pem || (opened.machine.role === "windows" && !opened.pem)) {

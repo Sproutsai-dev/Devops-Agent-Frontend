@@ -372,9 +372,9 @@ export async function startChatTurn(
         ? `A new consumer on the ${machinePhrase(consumerMachine)} uses the container already running there. Logs are not part of this plan.`
         : `A new consumer on the ${machinePhrase(consumerMachine)} uses the run commands from its Jenkins pipeline.`
       : writeCommand && run.state === "awaiting_approval"
-      ? `${writeCommand} on ${machinePhrase(writeWhere)} changes that server. An email and a notification were sent to an admin. Nothing runs until an admin approves it.`
+      ? `The command on ${machinePhrase(writeWhere)} needs an admin. An email and a notification were sent. Nothing runs until an admin approves it.`
       : writeCommand && principal.role === "admin"
-      ? `Running ${writeCommand} on ${machinePhrase(writeWhere)}.`
+      ? `Running the command on ${machinePhrase(writeWhere)}.`
       : run.state === "awaiting_approval"
       ? `Here's a draft plan for ${run.workflow.replaceAll("_", " ")} on ${run.services.join(", ")}. Nothing runs until you approve it.`
       : run.workflow === "ssh"

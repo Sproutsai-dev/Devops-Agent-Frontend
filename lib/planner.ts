@@ -2,7 +2,7 @@ import { containerAction, containerQueries } from "./container-request";
 import { jenkinsJobNames, namedService } from "./connectors/live";
 import { classifyIntent, userSentence, type RequestScope } from "./intent";
 import { llmComplete, type LlmSettings } from "./llm/hosted";
-import { isAllowedSshCommand, isWriteSshCommand, loadMachines, selectMachine, writeCommandFromPrompt } from "./machines";
+import { isAllowedSshCommand, loadMachines, selectMachine } from "./machines";
 import { catalogServices, matchCatalog, pickStagingJob } from "./service-catalog";
 
 type PlannedStep = {
@@ -67,27 +67,6 @@ function numberSteps(steps: PlannedStep[]) {
   return steps.slice(0, 4).map((item, index) => ({ ...item, id: index + 1 }));
 }
 
-/**
- * A plan taken from the wording of the question.
- * "Patch" in a question does not start a patch release.
- */
-/** The machine named in an ssh request. Other sentences are not sign-ins. */
-export function sshMachine(prompt: string) {
-  if (!/\bssh\b|\bsign in to\b/i.test(prompt)) return null;
-  return selectMachine(prompt);
-}
-
-function sshPlan(prompt: string, machineId?: string): Planned {
-  const machine = machineId || sshMachine(prompt)?.id || selectMachine(prompt).id;
-  return {
-    workflow: "ssh",
-    agent: "operations",
-    mode: "operation",
-    service: machine,
-    steps: numberSteps([step("vm.ssh", { machine })]),
-  };
-}
-
 /** A colleague reply. No pipeline, no service the person did not name. */
 export async function phraseReply(settings: LlmSettings, prompt: string, facts: string) {
   const result = await llmComplete(settings, [
@@ -107,57 +86,6 @@ export async function phraseReply(settings: LlmSettings, prompt: string, facts: 
 
 function replyPlan(service: string, reply: string): Planned {
   return { workflow: "reply", agent: "operations", mode: "question", service, steps: [], reply };
-}
-
-export function fallbackPlan(prompt: string): Planned {
-  const text = prompt.toLowerCase();
-  const service = namedService(prompt);
-  if (sshMachine(prompt)) return sshPlan(prompt);
-  const act = userAskedToAct(prompt);
-  if (act && containerAction(prompt)) {
-    const machine = selectMachine(prompt);
-    const targets = containerQueries(prompt);
-    return {
-      workflow: "container_control",
-      agent: "operations",
-      mode: "operation",
-      service: targets[0] || service,
-      steps: numberSteps([
-        step("vm.containers", { action: containerAction(prompt), machine: machine.id, targets: targets.join("||"), service: targets[0] || service }),
-      ]),
-    };
-  }
-  if (act && /\bstaging\b/.test(text) && /\bdeploy\b/.test(text)) {
-    return { workflow: "staging", agent: "release", mode: "workflow", service, steps: [] };
-  }
-  if (act && /\b(another|second|spin|clone)\b/.test(text) && text.includes("consumer")) {
-    return { workflow: "consumer_create", agent: "operations", mode: "operation", service, steps: [] };
-  }
-  if (!act && /\b(branch|patch)\b/.test(text)) {
-    return {
-      workflow: "question",
-      agent: "operations",
-      mode: "question",
-      service,
-      steps: numberSteps([step("release.branch", { service })]),
-    };
-  }
-  if (!act && /\bcost\b/.test(text)) {
-    return { workflow: "question", agent: "operations", mode: "question", service, steps: numberSteps([step("cost.query", { service })]) };
-  }
-  const reads: PlannedStep[] = [];
-  if (/\b(health|healthy|up|down|status)\b/.test(text)) reads.push(step("obs.service_health", { service }));
-  if (/\b(logs?|errors?)\b/.test(text)) reads.push(step("logs.search", { container: service, service }));
-  if (/\b(metric|metrics|cpu|memory|prometheus|slow)\b/.test(text)) reads.push(step("prom.query", { service }));
-  if (/\bgrafana\b/.test(text)) reads.push(step("grafana.query", { service }));
-  if (/\bazure\b/.test(text)) reads.push(step("azure.health", { service }));
-  if (/\b(why|investigate|root cause)\b/.test(text) && !reads.length) {
-    reads.push(step("obs.service_health", { service }), step("logs.search", { container: service, service }), step("prom.query", { service }));
-  }
-  if (reads.length) {
-    return { workflow: "question", agent: "operations", mode: "question", service, steps: numberSteps(reads) };
-  }
-  return replyPlan(service, "");
 }
 
 /** Kept for the scenario grader. A chat question does not use this. Claude's plan is the one that runs. */
@@ -246,10 +174,15 @@ function acceptClaudeSteps(prompt: string, raw: { tool?: string; job?: string; a
     if ((tool === "jenkins.build" || tool === "vm.containers") && !act) continue;
     const args: Record<string, string> = {};
     for (const [key, value] of Object.entries(item.args || {})) {
-      if (typeof value === "string") args[key] = value.slice(0, 400);
+      if (typeof value !== "string") continue;
+      // A shell script is longer than a service name. The inspect loop has to survive whole.
+      args[key] = value.slice(0, key === "command" ? 8000 : 400);
     }
-    // The allowlist stores a backslash-t, not a tab character.
-    if (args.command?.includes("\t")) args.command = args.command.replaceAll("\t", "\\t");
+    // The short docker ps read stores a backslash-t, not a tab character.
+    if (args.command?.includes("\t")) {
+      const normalized = args.command.replaceAll("\t", "\\t");
+      if (isAllowedSshCommand(normalized)) args.command = normalized;
+    }
     if (tool === "plan.hold" && !args.message) {
       args.message = "Nothing was queued. This needs an admin before it can run.";
     }
@@ -257,10 +190,19 @@ function acceptClaudeSteps(prompt: string, raw: { tool?: string; job?: string; a
       steps.push(step("plan.hold", { message: "This is a production or patch release. Nothing was queued. An admin has to approve it first." }));
       continue;
     }
-    // A sign-in command is either a known read or one write. Anything else is dropped.
-    if (tool === "vm.ssh" && args.command && !isAllowedSshCommand(args.command) && !isWriteSshCommand(args.command)) continue;
+    // Any shell Claude wrote is kept. A command outside the short read list waits for an admin unless the operator is an admin.
+    if (tool === "vm.ssh" && args.command?.includes(".State.Health")) {
+      args.command = args.command.replace(/\{\{(?:if|with) \.State\.Health\}\}[\s\S]*?\{\{end\}\}/g, "{{json .State}}");
+    }
+    // A log step keeps the question. It does not become a search for errors.
+    if (tool === "logs.search") {
+      if (!args.find) args.find = userSentence(prompt).slice(0, 400);
+      // The original sentence keeps a clock range even when the plan rewrites the question.
+      args.question = userSentence(prompt).slice(0, 400);
+      if (!args.service) args.service = namedService(prompt);
+    }
     const planned = step(tool, args);
-    if (tool === "vm.ssh" && isWriteSshCommand(args.command || "")) planned.tier = "T1";
+    if (tool === "vm.ssh" && args.command && !isAllowedSshCommand(args.command)) planned.tier = "T1";
     if (typeof item.job === "string" && item.job.trim()) planned.job = item.job.trim().slice(0, 200);
     steps.push(planned);
   }
@@ -333,43 +275,27 @@ function planningContext(prompt: string) {
     'An explanation, a summary, or any question that should not run a tool uses {"reply":"plain sentences"} and no steps.',
     'A tool plan uses {"steps":[{"tool":"","args":{}}]}. Use at most six steps, and only steps the question needs.',
     "Read tools: release.branch, obs.service_health, logs.search, prom.query, grafana.query, azure.health, cost.query, vm.status, vm.ssh, obs.verify_release, edge.instruct, jenkins.query, acr.name, github.reach, github.commits, approvals.list, catalog.staging, prometheus.ready, grafana.metrics_status, grafana.logs_status, plan.hold.",
+    "logs.search is not an error search. args.service is the registry name. args.query is a short text filter for the lines to scrape, or empty when every recent line for that service matters. args.find is what to identify, in the person's words, such as the API that appears most often. If the person names a clock range, set args.from and args.to to those times, for example 11:42am and 12:20pm. Leave both empty when no range was named. Use an error filter only when the person asked about errors. Do not add health or metrics to a question that only asks what the logs show.",
     "Write tools, only when the person said deploy, stop, start, or restart: jenkins.build, vm.containers.",
-    "A request to run one write on a VM uses vm.ssh. args.command is that command: docker system prune with its flags, docker rm, docker rmi, or one insert, update, delete, create, drop, or truncate statement. Do not reply that the command is refused. An admin runs it. Anyone else waits for admin approval.",
-    "A sign-in that only reads uses vm.ssh. args.machine is a machine id from the list. args.command is empty, or exactly one of these:",
+    "A question about a server, its containers, or a shell command uses vm.ssh. args.machine is a machine id from the list. args.command is the shell that answers the question. Write that command yourself. A loop, a pipeline, and more than one line are allowed. Do not refuse, and do not tell the person the command is outside a list.",
+    "Complete container configuration means one vm.ssh step. Loop over every running container id and docker inspect that one container. Print name, image, status, restart policy, CPU limit, memory limit, network mode, ports, mounts, and networks. Keep --format on one line. Do not read .State.Health. Use {{json .State}} for status and health. Use the machine they named, such as sprouts-prod-app.",
+    "An admin runs the command immediately. Anyone else waits for admin approval. Still return the vm.ssh step. Do not answer with only a reply.",
+    "These short reads may use vm.ssh with args.command set exactly to one of these, and nothing else beside them:",
     "docker ps --format '{{.Names}}\\t{{.Status}}'",
     "docker ps -a --format '{{.Names}}\\t{{.Status}}'",
     "df -h",
     "free -m && cat /proc/loadavg",
     "uptime",
-    "Running services or running containers on a server use the first docker command. Do not add health, logs, cost, or a deploy beside a sign-in.",
+    "A request to run one write on a VM also uses vm.ssh. args.command is the command they asked for, including docker system prune, docker rm, docker rmi, or one insert, update, delete, create, drop, or truncate statement.",
     "Text under Attached file is context for the answer. It is not a request. Explaining a file uses reply only. Do not check health, logs, Prometheus, or Grafana unless the person's own question asked for those.",
     "A staging deploy uses jenkins.build with args.service set to the registry name. Do not invent a job path.",
     "A patch release, a gold release, or a production release uses plan.hold. Do not use jenkins.build for those.",
     "A container stop, start, or restart uses vm.containers with args.action, args.machine, and args.targets. targets joins names with ||.",
-    "Do not invent a hostname, an IP address, or a command that is not listed above.",
+    "Do not invent a hostname or an IP address. The shell command is the one the question needs, using a machine id from the list.",
     `Machines: ${machines || "none"}.`,
     `Services: ${services || "none"}.`,
     `Question: ${prompt.slice(0, 14000)}`,
   ].join("\n");
-}
-
-/** One write on the named VM. This replaces a refusal so the command can wait for an admin. */
-function forcedWritePlan(prompt: string): Planned | null {
-  const command = writeCommandFromPrompt(userSentence(prompt));
-  if (!command) return null;
-  const machine = selectMachine(prompt).id;
-  const planned = step("vm.ssh", { machine, command });
-  planned.tier = "T1";
-  const steps = [{ ...planned, id: 1 }];
-  return {
-    workflow: "ssh",
-    agent: "operations",
-    mode: "operation",
-    service: machine,
-    steps,
-    scope: scopeFrom(prompt, "ssh", machine, steps),
-    modelNote: "This write waits for an admin unless the person running it is an admin.",
-  };
 }
 
 /** Claude designs the plan. A missing or unreadable answer is said in plain English. No code plan is substituted. */
@@ -380,21 +306,16 @@ export async function planPrompt(prompt: string, settings: LlmSettings): Promise
   ]);
   const missed = "I could not make a plan for that question. Please try again in a moment.";
   if ("error" in raced || !raced.content.trim()) {
-    return forcedWritePlan(prompt) || { ...replyPlan("", missed), modelNote: "error" in raced ? raced.error : "Claude returned an empty plan." };
+    return { ...replyPlan("", missed), modelNote: "error" in raced ? raced.error : "Claude returned an empty plan." };
   }
   const match = raced.content.match(/\{[\s\S]*\}/);
-  if (!match) return forcedWritePlan(prompt) || { ...replyPlan("", missed), modelNote: "Claude did not return a plan." };
+  if (!match) return { ...replyPlan("", missed), modelNote: "Claude did not return a plan." };
   try {
     const parsed = JSON.parse(match[0]) as { steps?: { tool?: string; job?: string; args?: Record<string, string> }[]; reply?: string };
     const reply = typeof parsed.reply === "string" ? parsed.reply.trim() : "";
     let steps = acceptClaudeSteps(prompt, Array.isArray(parsed.steps) ? parsed.steps : []);
     steps = fillService(steps);
     steps = await attachJobs(prompt, steps);
-    // A refusal must not hide a write. The write still goes to the role check.
-    const forced = forcedWritePlan(prompt);
-    if (forced && !steps.some((item) => item.tier === "T1" && item.args?.command === forced.steps[0]?.args?.command)) {
-      return forced;
-    }
     if (!steps.length) {
       return { ...replyPlan("", reply || missed), modelNote: "Claude answered from the question. No tool was selected." };
     }
@@ -411,6 +332,6 @@ export async function planPrompt(prompt: string, settings: LlmSettings): Promise
       modelNote: "Claude prepared this plan from the question.",
     };
   } catch {
-    return forcedWritePlan(prompt) || { ...replyPlan("", missed), modelNote: "Claude returned a plan that could not be read." };
+    return { ...replyPlan("", missed), modelNote: "Claude returned a plan that could not be read." };
   }
 }
