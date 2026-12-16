@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { Folder, FileCode } from "lucide-react";
+import { api } from "@/lib/core";
 
 type FolderInfo = { id: string; title: string; files: string[] };
 
@@ -11,13 +12,13 @@ export default function DocumentsPage() {
   const [file, setFile] = useState<{ folder: string; name: string; body: string } | null>(null);
 
   useEffect(() => {
-    fetch("/api/v1/documents")
+    api("documents")
       .then((r) => r.json())
       .then((d) => setFolders(d.folders || []));
   }, []);
 
   async function openFile(folder: string, name: string) {
-    const res = await fetch(`/api/v1/documents/${folder}/${name}`);
+    const res = await api(`documents/${folder}/${name}`);
     if (!res.ok) return;
     const data = await res.json();
     setFile({ folder, name, body: data.content });

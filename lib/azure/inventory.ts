@@ -1,6 +1,26 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { azureArmToken } from "../secrets/vault";
+/** ARM token from the service principal in the environment. Key Vault is not called. */
+async function azureArmToken(): Promise<string | null> {
+  const tenant = process.env.AZURE_TENANT_ID;
+  const clientId = process.env.AZURE_CLIENT_ID;
+  const clientSecret = process.env.AZURE_CLIENT_SECRET;
+  if (!tenant || !clientId || !clientSecret) return null;
+  const body = new URLSearchParams({
+    grant_type: "client_credentials",
+    client_id: clientId,
+    client_secret: clientSecret,
+    scope: "https://management.azure.com/.default",
+  });
+  const res = await fetch(`https://login.microsoftonline.com/${tenant}/oauth2/v2.0/token`, {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body,
+  });
+  if (!res.ok) return null;
+  const data = (await res.json()) as { access_token: string };
+  return data.access_token;
+}
 
 const exec = promisify(execFile);
 

@@ -1,13 +1,14 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { api } from "@/lib/core";
 
 type Step = { id: number; tool: string; command?: string; status?: string; summary?: string };
 type Run = { run_id: string; state: string; workflow?: string; plan?: { steps: Step[] } };
 type TraceEvent = {
   seq: number;
   type: string;
-  payload: { command?: string; summary?: string; ok?: boolean; tool?: string };
+  payload: { command?: string; summary?: string; ok?: boolean; tool?: string; percent?: number };
 };
 
 /** Live percent and the commands the investigation is running, then the same trace after it finishes. */
@@ -18,14 +19,15 @@ export function InvestigationTrace({ run }: { run: Run }) {
   const fromEvents = events.filter((event) => event.type === "step.finished").length;
   const done = Math.max(fromPlan, fromEvents);
   const running = run.state === "running";
-  const pct = running ? Math.min(99, Math.round((done / total) * 100)) : 100;
+  const livePercent = [...events].reverse().find((event) => event.type === "step.progress")?.payload.percent;
+  const pct = !running ? 100 : typeof livePercent === "number" ? Math.min(99, Math.max(livePercent, Math.round((done / total) * 100))) : Math.min(99, Math.round((done / total) * 100));
 
   useEffect(() => {
     let after = 0;
     let stop = false;
     // Pull new events. While the run is open, keep pulling so the terminal moves with the checks.
     async function pull() {
-      const res = await fetch(`/api/v1/runs/${run.run_id}/events?after=${after}`);
+      const res = await api(`runs/${run.run_id}/events?after=${after}`);
       if (!res.ok) return;
       const data = (await res.json()) as { events?: TraceEvent[] };
       const next = data.events || [];
@@ -51,12 +53,16 @@ export function InvestigationTrace({ run }: { run: Run }) {
 
   const lines: { kind: "cmd" | "out"; text: string }[] = [];
   if (events.length) {
+    let progress = "";
     for (const event of events) {
       if (event.type === "step.started" && event.payload.command) lines.push({ kind: "cmd", text: event.payload.command });
+      if (event.type === "step.progress" && event.payload.summary) progress = event.payload.summary;
       if (event.type === "step.finished") {
+        progress = "";
         lines.push({ kind: "out", text: event.payload.summary || (event.payload.ok ? "done" : "failed") });
       }
     }
+    if (progress) lines.push({ kind: "out", text: progress });
   } else {
     for (const step of run.plan?.steps || []) {
       lines.push({ kind: "cmd", text: step.command || step.tool });
@@ -67,7 +73,17 @@ export function InvestigationTrace({ run }: { run: Run }) {
   return (
     <section className="rounded-xl border border-[#E3E7EE] bg-white p-4">
       <div className="mb-2 flex items-center justify-between text-sm">
-        <span className="font-medium">{running ? "Preparing the report" : "Investigation trace"}</span>
+        <span className="font-medium">
+          {running
+            ? run.workflow === "staging"
+              ? "Deploying"
+              : run.workflow === "container_control"
+                ? "Changing containers"
+                : "Preparing the report"
+            : run.workflow === "container_control"
+              ? "Container change"
+              : "Investigation trace"}
+        </span>
         <span className="tabular-nums text-[#6B7280]">{pct}%</span>
       </div>
       <div

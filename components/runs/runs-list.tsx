@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { useEffect, useState } from "react";
+import { api } from "@/lib/core";
 
 export type RunSummary = {
   run_id: string;
@@ -24,7 +25,7 @@ export function RunsList({
   const [filter, setFilter] = useState("All");
 
   useEffect(() => {
-    fetch("/api/v1/runs")
+    api("runs")
       .then((r) => r.json())
       .then((d) => setRuns(d.runs || []));
   }, [selectedId]);

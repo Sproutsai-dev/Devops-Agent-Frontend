@@ -5,6 +5,8 @@ import { useRouter } from "next/navigation";
 import { Textarea } from "@/components/ui/textarea";
 import { Button } from "@/components/ui/button";
 import type { PromptTemplate } from "@/lib/engine/runtime";
+import { toast } from "sonner";
+import { api } from "@/lib/core";
 
 export function PromptBox({
   prompts,
@@ -15,33 +17,32 @@ export function PromptBox({
 }) {
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
   const router = useRouter();
 
   async function run(prompt: string) {
     const value = prompt.trim();
     if (!value) {
-      setError("Type an instruction first.");
+      toast.error("Type an instruction first.");
       return;
     }
     setBusy(true);
-    setError("");
     try {
-      const res = await fetch("/api/v1/conversations", {
+      const res = await api("conversations", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ content: value }),
       });
       const data = await res.json();
       if (!res.ok) {
-        setError(data.detail || "The agent refused this prompt.");
+        toast.error(data.detail || "The agent refused this prompt.");
         return;
       }
+      toast.success(data.run?.state === "awaiting_approval" ? "Plan is waiting for approval." : "Started the check.");
       setText("");
       onRan?.();
       if (data.run?.run_id) router.push(`/releases/${data.run.run_id}`);
     } catch {
-      setError("Could not start a run.");
+      toast.error("Could not start a run.");
     } finally {
       setBusy(false);
     }
@@ -69,7 +70,6 @@ export function PromptBox({
           </Button>
         </div>
       </div>
-      {error && <p className="mt-2 text-sm text-[#E5484D]">{error}</p>}
       <div className="mt-4 flex flex-wrap justify-center gap-2">
         {prompts.filter((p) => p.enabled).map((s) => (
           <button

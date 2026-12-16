@@ -5,6 +5,7 @@ import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sh
 import { PromptBox } from "@/components/chat/prompt-box";
 import type { PromptTemplate } from "@/lib/engine/runtime";
 import { useMe } from "@/lib/me-context";
+import { api } from "@/lib/core";
 
 export function AskDrawer({ open, onOpenChange }: { open: boolean; onOpenChange: (v: boolean) => void }) {
   const [prompts, setPrompts] = useState<PromptTemplate[]>([]);
@@ -12,7 +13,7 @@ export function AskDrawer({ open, onOpenChange }: { open: boolean; onOpenChange:
 
   useEffect(() => {
     if (!open) return;
-    fetch("/api/v1/prompts")
+    api("prompts")
       .then((r) => r.json())
       .then((d) => {
         const list = (d.prompts || []) as PromptTemplate[];

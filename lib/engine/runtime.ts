@@ -4,8 +4,11 @@
  */
 import { createHash } from "node:crypto";
 import { sql } from "../db";
-import { commandFor, executeStep, liveHealth, namedService, probeConnector } from "../connectors/live";
-import { defaultLlmSettings, type LlmSettings } from "../llm/hosted";
+import { commandFor, executeStep, jenkinsCatalog, jenkinsConsumerCommands, jenkinsJobNames, jobForService, liveHealth, namedService, probeConnector } from "../connectors/live";
+import { matchCatalog, pickStagingJob } from "../service-catalog";
+import { configuredModel, defaultLlmSettings, llmComplete, type LlmSettings } from "../llm/hosted";
+import { containerAction, containerQueries } from "../container-request";
+import { loadMachines, selectMachine } from "../machines";
 
 export type Role = "admin" | "member";
 export type Principal = {
@@ -120,9 +123,9 @@ function defaultConnectors(): Connector[] {
   return [
     { id: "jenkins", name: "Jenkins", type: "jenkins", status: "disconnected", note: "Uses JENKINS_URL and JENKINS_ADMIN_TOKEN from Key Vault." },
     { id: "prometheus", name: "Prometheus", type: "prometheus", status: "disconnected", note: "Live /api/v1/query against PROMETHEUS_URL." },
-    { id: "grafana", name: "Grafana metrics", type: "grafana", status: "disconnected", note: "GRAFANA_METRICS_URL plus Cloudflare Access if required." },
-    { id: "grafana_logs", name: "Grafana logs", type: "grafana_logs", status: "disconnected", note: "Loki query_range. Mark the source unencrypted in Settings if it is." },
-    { id: "vm", name: "sprouts-test-db", type: "vm", status: "disconnected", note: "PEM stays in Key Vault (vm-test-pem). Never written to disk." },
+    { id: "grafana", name: "Grafana metrics", type: "grafana", status: "disconnected", note: "GRAFANA_METRICS_URL." },
+    { id: "grafana_logs", name: "Grafana logs", type: "grafana_logs", status: "disconnected", note: "Log lines from the Grafana logs datasource." },
+    { id: "vm", name: "sprouts-test-db", type: "vm", status: "disconnected", note: "PEM is a file in the creds folder." },
     { id: "edge", name: "Sub-agent", type: "edge", status: "offline", note: "One sub-agent on each VM calls this console. This console does not open a connection to the VM." },
     { id: "azure", name: "Azure", type: "azure", status: "disconnected", note: "ARM + Cost Management via the Key Vault service principal." },
     { id: "github", name: "GitHub", type: "github", status: "disconnected", note: "GITHUB_TOKEN from Key Vault." },
@@ -253,8 +256,8 @@ async function hydrateNotifications() {
   const gate = globalThis as unknown as { __opsNotesHydrated?: boolean };
   if (gate.__opsNotesHydrated) return;
   gate.__opsNotesHydrated = true;
-  const { docsList } = await import("../mongo");
-  const rows = await docsList<OpsNotification>("notifications").catch(() => [] as OpsNotification[]);
+  const { storeList } = await import("../core.js");
+  const rows = (await storeList("notifications").catch(() => [])) as OpsNotification[];
   const known = new Set(store.notifications.map((note) => note.id));
   for (const row of rows) {
     // The next notice must not reuse an id that is already stored.
@@ -305,7 +308,11 @@ export function routePrompt(prompt: string) {
   const p = prompt.toLowerCase();
   if (p.includes("cost") || (p.includes("pdf") && p.includes("november")))
     return { workflow: "cost_report", agent: "operations", mode: "report" };
-  if (p.includes("why") || p.includes("slow") || p.includes("investigate") || p.includes("errors for") || p.includes("root cause"))
+  if (/\b(another|second|spin|clone)\b/.test(p) && p.includes("consumer"))
+    return { workflow: "consumer_create", agent: "operations", mode: "operation" };
+  // A stop, start, or restart is the whole plan. It does not become an investigation.
+  if (containerAction(prompt)) return { workflow: "container_control", agent: "operations", mode: "operation" };
+  if (p.includes("why") || p.includes("slow") || p.includes("investigate") || p.includes("errors for") || p.includes("root cause") || p.includes("health") || p.includes("logs") || p.includes("metrics") || p.includes("cpu") || p.includes("grafana") || p.includes("azure"))
     return { workflow: "investigate", agent: "operations", mode: "investigation" };
   if (p.includes("rollback")) return { workflow: "rollback", agent: "release", mode: "workflow" };
   if (p.includes("cherry-pick") || p.includes("cherry pick")) return { workflow: "cherry_pick", agent: "release", mode: "workflow" };
@@ -318,11 +325,53 @@ export function routePrompt(prompt: string) {
     return { workflow: "full_production_release", agent: "release", mode: "workflow" };
   if (p.includes("full release") || p.includes("gold")) return { workflow: "single_service_release", agent: "release", mode: "workflow" };
   if (p.includes("delete old images") || p.includes("cleanup")) return { workflow: "acr_cleanup", agent: "operations", mode: "operation" };
-  return { workflow: "investigate", agent: "operations", mode: "investigation" };
+  return { workflow: "unspecified", agent: "operations", mode: "operation" };
 }
 
-function serviceFrom(prompt: string) {
-  return namedService(prompt);
+function serviceFrom(prompt: string, workflow: string) {
+  const named = namedService(prompt);
+  if (named) return named;
+  // A staging deploy with no named service must not fall through to SproutsBackend.
+  if (workflow === "staging" || workflow === "candidate_platform") return "";
+  return "sptsbackend";
+}
+
+/** Staging and the candidate-platform staging deploy run now. Patch, production, VM, and Azure writes still wait. */
+const RUNS_WITHOUT_ADMIN = new Set(["staging", "candidate_platform"]);
+
+async function stagingSteps(prompt: string, service: string): Promise<Step[]> {
+  const catalog = matchCatalog(prompt);
+  const name = catalog?.name || service;
+  if (!catalog) {
+    return [
+      {
+        id: 1,
+        tool: "plan.hold",
+        tier: "T0",
+        args: { message: "No service in that question matched the registry, so nothing was deployed.", service: name },
+      },
+    ];
+  }
+  // Staging pipelines are named Service-Dev-Deploy in software-stack-pipelines.
+  const jobs = await jenkinsJobNames();
+  const job = pickStagingJob(catalog, prompt, jobs);
+  if (!job) {
+    return [
+      {
+        id: 1,
+        tool: "plan.hold",
+        tier: "T0",
+        args: {
+          service: name,
+          message: `We cannot deploy ${name}. The staging view has no pipeline whose name matches it, so nothing was queued.`,
+        },
+      },
+    ];
+  }
+  return [
+    { id: 1, tool: "jenkins.build", tier: "T1", job, args: { service: name } },
+    { id: 2, tool: "obs.verify_release", tier: "T0", args: { service: name } },
+  ];
 }
 
 const ADMIN_ONLY = new Set([
@@ -337,14 +386,119 @@ const ADMIN_ONLY = new Set([
   "acr_cleanup",
 ]);
 
-function stepsFor(workflow: string, service: string): Step[] {
+async function modelMachine(prompt: string) {
+  const ruled = selectMachine(prompt);
+  const explicit = /\b(prod|production|test|staging|metantz|database|mongo|postgres|redis)\b/.test(prompt.toLowerCase()) || /\bdb\b/.test(prompt.toLowerCase());
+  if (explicit) return ruled;
+  try {
+    const result = await Promise.race([
+      llmComplete(
+        globalStore.llm,
+        `Reply with one machine id and nothing else. Ids: ${loadMachines().map((item) => item.id).join(", ")}. A consumer that does not name prod, a database, or metantz uses sprouts-test-app. Request: ${prompt}`,
+      ),
+      new Promise<{ error: string }>((resolve) => setTimeout(() => resolve({ error: "The hosted model did not answer in time." }), 6000)),
+    ]);
+    if ("error" in result) return ruled;
+    const id = result.content.trim().split(/\s+/)[0] || "";
+    return loadMachines().find((item) => item.id === id) || ruled;
+  } catch {
+    return ruled;
+  }
+}
+
+async function consumerSteps(prompt: string, service: string): Promise<Step[]> {
+  const machine = await modelMachine(prompt);
+  // A spin-up needs a service name. Logs, Loki, and Grafana are not part of this plan.
+  if (!service) {
+    return [
+      {
+        id: 1,
+        tool: "plan.hold",
+        tier: "T0",
+        args: {
+          service: "",
+          machine: machine.id,
+          message: "We couldn't find any service with the name in Jenkins. Please provide the correct service name.",
+        },
+      },
+    ];
+  }
+  const catalog = await jenkinsCatalog();
+  if (catalog.refusal) {
+    return [{ id: 1, tool: "plan.hold", tier: "T0", args: { service, machine: machine.id, message: catalog.refusal } }];
+  }
+  const job = jobForService(service, catalog.names);
+  // A matching job with a docker run is the source. The running container is not read.
+  if (job) {
+    const commands = await jenkinsConsumerCommands(job);
+    if (commands.length) {
+      return commands.map((command, index) => ({
+        id: index + 1,
+        tool: "vm.replay",
+        tier: "T1" as const,
+        job,
+        args: { service, machine: machine.id, command },
+      }));
+    }
+  }
+  // No pipeline run command. Copy the container that is already running on this VM.
+  return [
+    { id: 1, tool: "vm.inspect", tier: "T0", job: job || undefined, args: { service, machine: machine.id } },
+    { id: 2, tool: "vm.clone", tier: "T1", job: job || undefined, args: { service, machine: machine.id } },
+  ];
+}
+
+/** Only the readings the question asked for. Azure and a second metrics host are not added to every question. */
+function investigationSteps(prompt: string, service: string): Step[] {
+  const text = prompt.toLowerCase();
+  const broad = /\b(why|slow|investigate|root cause)\b/.test(text);
+  const steps: Step[] = [];
+  const add = (tool: string, args: Record<string, string>) => {
+    steps.push({ id: steps.length + 1, tool, tier: "T0", args });
+  };
+  if (broad || /\b(health|healthy|up|down|status)\b/.test(text)) add("obs.service_health", { service });
+  if (broad || /\b(logs?|errors?)\b/.test(text)) add("logs.search", { container: service, service });
+  if (broad || /\b(metric|metrics|cpu|memory|prometheus|slow)\b/.test(text)) add("prom.query", { service });
+  if (/\bgrafana\b/.test(text)) add("grafana.query", { service });
+  if (/\bazure\b/.test(text)) add("azure.health", { service });
+  if (broad || /\b(vm|server|ssh|machine|container)\b/.test(text)) {
+    add("vm.status", { service, machine: selectMachine(prompt).id });
+  }
+  if (!steps.length) add("obs.service_health", { service });
+  return steps;
+}
+
+/** Stop, start, or restart only the containers named in the prompt, on the server named in the prompt. */
+function containerSteps(prompt: string): Step[] {
+  const action = containerAction(prompt);
+  const targets = containerQueries(prompt);
+  const machine = selectMachine(prompt);
+  if (!action || !targets.length) {
+    return [
+      {
+        id: 1,
+        tool: "plan.hold",
+        tier: "T0",
+        args: { message: "Name the container to stop, start, or restart, and which server it is on.", machine: machine.id },
+      },
+    ];
+  }
+  return [
+    {
+      id: 1,
+      tool: "vm.containers",
+      tier: "T1",
+      args: { action, machine: machine.id, targets: targets.join("||"), service: targets[0] },
+    },
+  ];
+}
+
+function stepsFor(workflow: string, service: string, prompt = ""): Step[] {
   switch (workflow) {
+    case "consumer_create":
+      return [];
     case "staging":
-      return [
-        { id: 1, tool: "jenkins.build", tier: "T1", job: "software-stack-pipelines/SproutsBackend-Build" },
-        { id: 2, tool: "jenkins.build", tier: "T1", job: "software-stack-pipelines/SproutsBackend-Deploy" },
-        { id: 3, tool: "obs.verify_release", tier: "T0" },
-      ];
+      return [];
     case "candidate_platform":
       return [
         { id: 1, tool: "jenkins.build", tier: "T1", job: "candidate-platform/FraudDetectionCV-CP-Staging-Build" },
@@ -408,14 +562,20 @@ function stepsFor(workflow: string, service: string): Step[] {
         { id: 1, tool: "cost.query", tier: "T0" },
         { id: 2, tool: "report.render", tier: "T0" },
       ];
+    case "container_control":
+      return containerSteps(prompt);
+    case "investigate":
+      return investigationSteps(prompt, service);
     default:
       return [
-        { id: 1, tool: "obs.service_health", tier: "T0", args: { service } },
-        { id: 2, tool: "logs.search", tier: "T0", args: { container: service, service } },
-        { id: 3, tool: "prom.query", tier: "T0", args: { service } },
-        { id: 4, tool: "grafana.query", tier: "T0", args: { service } },
-        { id: 5, tool: "azure.health", tier: "T0", args: { service } },
-        { id: 6, tool: "vm.status", tier: "T0", args: { service } },
+        {
+          id: 1,
+          tool: "plan.hold",
+          tier: "T0",
+          args: {
+            message: "That request did not match a deploy, a container change, or a question about health, logs, or why a service is slow. Nothing was checked.",
+          },
+        },
       ];
   }
 }
@@ -443,7 +603,7 @@ export function capabilities(role: Role) {
 
 export async function startPrompt(prompt: string, principal: Principal, origin = "") {
   const intent = routePrompt(prompt);
-  const service = serviceFrom(prompt);
+  const service = serviceFrom(prompt, intent.workflow);
   if (principal.role === "member" && ADMIN_ONLY.has(intent.workflow)) {
     const run_id = nextId("R");
     const run: Run = {
@@ -465,7 +625,14 @@ export async function startPrompt(prompt: string, principal: Principal, origin =
     emit(run_id, "run.finished", { state: "failed", reason: "member refused" });
     return pack(run_id);
   }
-  const steps = stepsFor(intent.workflow, service);
+  const named = intent.workflow === "consumer_create" ? namedService(prompt) : service;
+  const targets = intent.workflow === "container_control" ? containerQueries(prompt) : [];
+  const steps =
+    intent.workflow === "staging"
+      ? await stagingSteps(prompt, service)
+      : intent.workflow === "consumer_create"
+        ? await consumerSteps(prompt, named)
+        : stepsFor(intent.workflow, service || "sptsbackend", prompt);
   const max = steps.reduce((m, s) => (s.tier > m ? s.tier : m), "T0" as Step["tier"]);
   const plan = {
     steps,
@@ -475,8 +642,15 @@ export async function startPrompt(prompt: string, principal: Principal, origin =
   };
   plan.hash = hashPlan(plan);
   const run_id = nextId("R");
-  // A create, update, or insert on any source waits for an admin. A read does not.
-  const needsAdmin = max !== "T0";
+  // Staging deploys and the test app VM run now. Prod, patch, database VMs, and Azure still wait.
+  const asked = prompt.toLowerCase();
+  // sprouts-test-app is the staging app VM. Prod, database, and Metantz VMs still wait.
+  const onTestApp =
+    intent.workflow === "consumer_create" &&
+    !/\b(prod|production|metantz|database|mongo|postgres|redis)\b/.test(asked) &&
+    !/\bdb\b/.test(asked);
+  // A named container stop runs now. Prod releases still wait for approval.
+  const needsAdmin = max !== "T0" && !RUNS_WITHOUT_ADMIN.has(intent.workflow) && intent.workflow !== "container_control" && !onTestApp;
   const needsConfirm = false;
   const run: Run = {
     run_id,
@@ -488,7 +662,7 @@ export async function startPrompt(prompt: string, principal: Principal, origin =
     requested_by_name: principal.name || principal.email,
     requester_role: principal.role,
     state: needsAdmin || needsConfirm ? "awaiting_approval" : "running",
-    services: [service],
+    services: (intent.workflow === "container_control" ? targets : [intent.workflow === "consumer_create" ? named : service]).filter(Boolean),
     plan,
     gate: needsConfirm ? "requester" : needsAdmin ? "admin" : undefined,
     shadow: principal.stage === "preview" ? true : !globalStore.liveWrites,
@@ -497,6 +671,28 @@ export async function startPrompt(prompt: string, principal: Principal, origin =
   emit(run_id, "run.created", { workflow: intent.workflow });
   emit(run_id, "plan.proposed", { plan, max_tier: max });
   if (needsAdmin || needsConfirm) {
+    // Read steps run first. A failed check does not ask an admin to approve a write.
+    const reads = steps.filter((step) => step.tier === "T0");
+    for (const step of reads) {
+      step.command = commandFor(step);
+      const result = await executeStep(step, globalStore.liveWrites);
+      step.status = result.ok ? "succeeded" : "failed";
+      step.summary = result.summary;
+      if (!result.ok) {
+        run.state = "failed";
+        const { investigationWriteup } = await import("../report-text");
+        run.report = investigationWriteup({
+          service: service || "the service",
+          prompt,
+          steps: steps
+            .filter((item) => item.status && item.status !== "skipped")
+            .map((item) => ({ tool: item.tool, status: item.status, summary: item.summary })),
+        }).text;
+        emit(run_id, "run.finished", { state: "failed" });
+        await persistRun(run_id);
+        return pack(run_id);
+      }
+    }
     globalStore.approvals[run_id] = [{ status: "pending", plan_hash: plan.hash, gate: run.gate || "admin" }];
     emit(run_id, "approval.requested", { gate: run.gate, plan });
     const jobs = steps.map((s) => s.job).filter(Boolean) as string[];
@@ -518,8 +714,8 @@ export async function startPrompt(prompt: string, principal: Principal, origin =
     });
     // Approval stays on the admin account. Service-down notes stay visible to everyone.
     notify(rendered.title, rendered.body, run_id, related, { audience: "admin" });
-    const { docsUpsert } = await import("../mongo");
-    await docsUpsert("approvals", run_id, { id: run_id, status: "pending", related, template: rendered }).catch(() => undefined);
+    const { storeUpsert } = await import("../core.js");
+    await storeUpsert("approvals", run_id, { id: run_id, status: "pending", related, template: rendered }).catch(() => undefined);
     // Email + in-app share the same related payload so either channel can approve once.
     if (principal.stage !== "preview") {
       const { notifyAdminsOfApproval } = await import("../mail");
@@ -534,6 +730,11 @@ export async function startPrompt(prompt: string, principal: Principal, origin =
       }).catch(() => undefined);
     }
     await persistRun(run_id);
+    return pack(run_id);
+  }
+  // A held plan has the reason already. Wait so the chat can show it immediately.
+  if (steps.every((step) => step.tool === "plan.hold")) {
+    await finish(run_id);
     return pack(run_id);
   }
   // Return while the checks are still running so the chat can show progress.
@@ -563,11 +764,26 @@ async function finish(runId: string) {
     step.command = commandFor(step);
     emit(runId, "step.started", { id: step.id, tool: step.tool, tier: step.tier, command: step.command });
     emit(runId, "tool.called", { tool: step.tool, tier: step.tier, job: step.job, command: step.command });
-    const result = await executeStep(step, globalStore.liveWrites);
+    const result = await executeStep(step, globalStore.liveWrites, async (update) => {
+      // The chat polls this summary, so the bar can move while Jenkins is still building.
+      step.summary = update.summary;
+      emit(runId, "step.progress", { id: step.id, summary: update.summary, percent: update.percent });
+      await persistRun(runId);
+    });
     step.status = result.ok ? "succeeded" : "failed";
     step.summary = result.summary;
     if (!result.ok) failed += 1;
     emit(runId, "step.finished", { id: step.id, ok: result.ok, summary: step.summary });
+    // A failed deploy must not be followed by a "release is healthy" check.
+    if (!result.ok && (step.tool === "jenkins.build" || step.tool === "plan.hold")) {
+      for (const later of run.plan.steps) {
+        if (!later.status) {
+          later.status = "skipped";
+          later.summary = "Not run, because the deploy did not finish.";
+        }
+      }
+      break;
+    }
   }
   run.state = failed ? "failed" : "succeeded";
   // Plain language only. The writeup uses the step summaries and does not invent metrics.
@@ -575,7 +791,9 @@ async function finish(runId: string) {
   const writeup = investigationWriteup({
     service: run.services[0] || "the service",
     prompt: run.prompt,
-    steps: run.plan.steps.map((step) => ({ tool: step.tool, status: step.status, summary: step.summary })),
+    steps: run.plan.steps
+      .filter((step) => step.status && step.status !== "skipped")
+      .map((step) => ({ tool: step.tool, status: step.status, summary: step.summary })),
   }).text;
   // The VM readings come from the sub-agent. The console cannot collect them itself.
   const { subAgentEvidence } = await import("../fleet");
@@ -626,8 +844,8 @@ export async function approve(runId: string, principal: Principal, planHash: str
   run.state = "running";
   emit(runId, "approval.decided", { decision: "approved", by: principal.name || principal.userId, role_at_time: principal.role });
   notify("Confirmed", `${run.workflow.replaceAll("_", " ")} for ${run.services[0]} was confirmed.`, runId, relatedFromRun(run));
-  const { docsUpsert } = await import("../mongo");
-  await docsUpsert("approvals", runId, { id: runId, status: "confirmed", related: relatedFromRun(run) }).catch(() => undefined);
+  const { storeUpsert } = await import("../core.js");
+  await storeUpsert("approvals", runId, { id: runId, status: "confirmed", related: relatedFromRun(run) }).catch(() => undefined);
   // Burn email tokens so the same plan cannot be approved twice.
   const { markRunTokensUsed } = await import("../mail");
   await markRunTokensUsed(runId).catch(() => undefined);
@@ -734,7 +952,7 @@ function notify(
   };
   globalStore.notifications.unshift(note);
   // Keep the row after it drops off the page. The list hides anything older than three days.
-  void import("../mongo").then((mod) => mod.docsUpsert("notifications", note.id, note)).catch(() => undefined);
+  void import("../core.js").then((mod) => mod.storeUpsert("notifications", note.id, note)).catch(() => undefined);
 }
 
 function isReadBy(note: OpsNotification, userId: string) {
@@ -814,7 +1032,7 @@ export function markNotificationRead(id: string, principal: Principal) {
     item.read = true;
   }
   const saved = items[items.length - 1];
-  void import("../mongo").then((mod) => mod.docsUpsert("notifications", saved.id, { ...saved })).catch(() => undefined);
+  void import("../core.js").then((mod) => mod.storeUpsert("notifications", saved.id, { ...saved })).catch(() => undefined);
   return { ...saved, read: true };
 }
 

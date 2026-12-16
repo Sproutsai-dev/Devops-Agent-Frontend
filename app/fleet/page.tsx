@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { api } from "@/lib/core";
 
 type Resource = { name: string; group: string; location: string };
 type Inventory = {
@@ -15,25 +16,30 @@ type Inventory = {
   other: number;
 };
 type Machine = { name: string; os: string; online: boolean; self: boolean };
+type Tagged = { id: string; pem: string; product: string; env: string; role: string; tags: string[]; pemPresent?: boolean };
 
 export default function FleetPage() {
   const [azure, setAzure] = useState<Inventory | null>(null);
   const [machines, setMachines] = useState<Machine[]>([]);
+  const [tagged, setTagged] = useState<Tagged[]>([]);
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState("");
 
   useEffect(() => {
-    void fetch("/api/v1/azure/resources").then((r) => r.json()).then(setAzure).catch(() => setAzure(null));
-    void fetch("/api/v1/fleet")
+    void api("azure/resources").then((r) => r.json()).then(setAzure).catch(() => setAzure(null));
+    void api("fleet")
       .then((r) => r.json())
-      .then((data) => setMachines(data.machines || []))
+      .then((data) => {
+        setMachines(data.machines || []);
+        setTagged(data.tagged || []);
+      })
       .catch(() => setMachines([]));
   }, []);
 
   async function ping(name: string) {
     setBusy(name);
     setNote("");
-    const res = await fetch("/api/v1/fleet/task", {
+    const res = await api("fleet/task", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ name, action: "ping" }),
@@ -58,6 +64,22 @@ export default function FleetPage() {
           <Count label="Registries" items={azure?.registries || []} />
           <Count label="Storage" items={azure?.storage || []} />
           <Count label="Virtual machines" items={azure?.machines || []} />
+        </div>
+      </section>
+
+      <section className="mb-6 rounded-2xl border border-[#E6E8EF] bg-white p-4">
+        <h2 className="text-sm font-semibold">PEM tags</h2>
+        <p className="mt-1 text-sm text-[#6B7280]">A question is matched to these tags, then SSH uses that PEM.</p>
+        <div className="mt-3 space-y-2">
+          {tagged.map((machine) => (
+            <div key={machine.id} className="rounded-xl border border-[#E6E8EF] px-3 py-2">
+              <div className="text-sm font-medium">{machine.id}</div>
+              <div className="text-xs text-[#6B7280]">
+                {machine.pem} · {machine.pemPresent ? "key on disk" : "key missing"} · {machine.tags.join(", ")}
+              </div>
+            </div>
+          ))}
+          {!tagged.length && <p className="text-sm text-[#6B7280]">No tagged machines loaded.</p>}
         </div>
       </section>
 

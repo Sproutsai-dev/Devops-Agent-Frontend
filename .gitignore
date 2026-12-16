@@ -33,6 +33,7 @@ yarn-error.log*
 # env files (keep the example so a clone can connect to the agents API)
 .env*
 !.env.example
+.ops-jwt-secret
 keyfile.json
 .pglite/
 

@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useEffect, useState } from "react";
 import { PlanCard } from "@/components/cards/plan-card";
+import { api } from "@/lib/core";
 
 type Related = { workflow?: string; service?: string; requester?: string; jobs?: string[]; prompt?: string };
 type Item = { id: string; title: string; body: string; run_id?: string; related?: Related };
@@ -22,7 +23,7 @@ export default function InboxPage() {
   const [chats, setChats] = useState<Record<string, string>>({});
 
   async function load() {
-    const res = await fetch("/api/v1/notifications");
+    const res = await api("notifications");
     const data = await res.json().catch(() => ({ approvals: [], history: [] }));
     const nextApprovals: Item[] = data.approvals || [];
     setApprovals(nextApprovals);
@@ -31,9 +32,9 @@ export default function InboxPage() {
     const nextChats: Record<string, string> = {};
     for (const item of nextApprovals) {
       if (!item.run_id) continue;
-      const packed = await fetch(`/api/v1/runs/${item.run_id}`).then((r) => (r.ok ? r.json() : null));
+      const packed = await api(`runs/${item.run_id}`).then((r) => (r.ok ? r.json() : null));
       if (packed?.run) nextRuns[item.run_id] = packed.run;
-      const chat = await fetch(`/api/v1/chats?run_id=${item.run_id}`).then((r) => (r.ok ? r.json() : null));
+      const chat = await api(`chats?run_id=${item.run_id}`).then((r) => (r.ok ? r.json() : null));
       if (chat?.chat?.id) nextChats[item.run_id] = chat.chat.id;
     }
     setRuns(nextRuns);

@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { consumerUseChip, machinePhrase } from "./labels";
 import { sql } from "./db";
 import type { Principal } from "./engine/runtime";
 
@@ -69,8 +70,8 @@ export async function listProjects(principal: Principal): Promise<Project[]> {
 export async function createProject(principal: Principal, name: string): Promise<Project> {
   const row: Project = { id: id("prj"), name: name.trim() || "Untitled project", owner_id: principal.userId };
   await sql("insert into ops_projects (id, name, owner_id) values ($1,$2,$3)", [row.id, row.name, row.owner_id]);
-  const { docsUpsert } = await import("./mongo");
-  await docsUpsert("projects", row.id, row).catch(() => undefined);
+  const { storeUpsert } = await import("./core.js");
+  await storeUpsert("projects", row.id, row).catch(() => undefined);
   return row;
 }
 
@@ -81,8 +82,8 @@ export async function renameProject(principal: Principal, projectId: string, nam
   if (!next) throw new Error("name required");
   await sql("update ops_projects set name=$2 where id=$1", [projectId, next]);
   const saved = { ...project, name: next };
-  const { docsUpsert } = await import("./mongo");
-  await docsUpsert("projects", projectId, saved).catch(() => undefined);
+  const { storeUpsert } = await import("./core.js");
+  await storeUpsert("projects", projectId, saved).catch(() => undefined);
   return saved;
 }
 
@@ -97,11 +98,11 @@ export async function deleteProject(principal: Principal, projectId: string) {
     await sql("delete from ops_chats where project_id=$1", [projectId]);
   }
   await sql("delete from ops_projects where id=$1", [projectId]);
-  const { docsRemove } = await import("./mongo");
-  await docsRemove("projects", projectId).catch(() => undefined);
+  const { storeRemove } = await import("./core.js");
+  await storeRemove("projects", projectId).catch(() => undefined);
   for (const chatId of chatIds) {
-    await docsRemove("chats", chatId).catch(() => undefined);
-    await docsRemove("reports", chatId).catch(() => undefined);
+    await storeRemove("chats", chatId).catch(() => undefined);
+    await storeRemove("reports", chatId).catch(() => undefined);
   }
   return true;
 }
@@ -111,9 +112,9 @@ export async function deleteChat(principal: Principal, chatId: string) {
   if (!found) return false;
   await sql("delete from ops_messages where chat_id=$1", [chatId]);
   await sql("delete from ops_chats where id=$1", [chatId]);
-  const { docsRemove } = await import("./mongo");
-  await docsRemove("chats", chatId).catch(() => undefined);
-  await docsRemove("reports", chatId).catch(() => undefined);
+  const { storeRemove } = await import("./core.js");
+  await storeRemove("chats", chatId).catch(() => undefined);
+  await storeRemove("reports", chatId).catch(() => undefined);
   return true;
 }
 
@@ -183,8 +184,8 @@ export async function createChat(principal: Principal, title: string, projectId?
     chat.owner_id,
     chat.title,
   ]);
-  const { docsUpsert } = await import("./mongo");
-  await docsUpsert("chats", chat.id, chat).catch(() => undefined);
+  const { storeUpsert } = await import("./core.js");
+  await storeUpsert("chats", chat.id, chat).catch(() => undefined);
   return chat;
 }
 
@@ -202,12 +203,12 @@ export async function addMessage(
     content,
     JSON.stringify(payload || {}),
   ]);
-  const { docsUpsert } = await import("./mongo");
-  await docsUpsert("messages", mid, { id: mid, chat_id: chatId, role, content, payload: payload || {} }).catch(() => undefined);
+  const { storeUpsert } = await import("./core.js");
+  await storeUpsert("messages", mid, { id: mid, chat_id: chatId, role, content, payload: payload || {} }).catch(() => undefined);
   if (role === "assistant") {
-    await docsUpsert("responses", mid, { id: mid, chat_id: chatId, content, payload: payload || {} }).catch(() => undefined);
+    await storeUpsert("responses", mid, { id: mid, chat_id: chatId, content, payload: payload || {} }).catch(() => undefined);
   } else {
-    await docsUpsert("questions", mid, { id: mid, chat_id: chatId, content }).catch(() => undefined);
+    await storeUpsert("questions", mid, { id: mid, chat_id: chatId, content }).catch(() => undefined);
   }
   return mid;
 }
@@ -233,38 +234,91 @@ export async function getChatByRun(principal: Principal, runId: string) {
   return chat;
 }
 
+export type AttachedFile = { name: string; text: string };
+
+/** Turn an uploaded file into the facts the planner is allowed to act on. */
+export function promptFromAttachment(content: string, attachment?: AttachedFile) {
+  const question = content.trim();
+  if (!attachment?.text?.trim()) return { shown: question, prompt: question, note: "" };
+  // Keep the run prompt bounded. The chat bubble shows the file name, not the whole dump.
+  const excerpt = attachment.text.replace(/\u0000/g, "").slice(0, 12000);
+  const lower = excerpt.toLowerCase();
+  const signals: string[] = [];
+  if (/\b(error|exception|fail|failed|down|timeout|unavailable)\b/.test(lower)) signals.push("errors");
+  if (/\b(slow|latency|timeout)\b/.test(lower)) signals.push("slow");
+  if (/\b(prod|production)\b/.test(lower)) signals.push("prod");
+  if (/\b(test|staging)\b/.test(lower)) signals.push("test");
+  const lead = question || `Analyze ${attachment.name} and take the next step from the data in it.`;
+  const note = signals.length
+    ? `I read ${attachment.name}. It shows ${signals.join(", ")}.`
+    : `I read ${attachment.name} and used the text in it.`;
+  const prompt = [
+    lead,
+    `Attached file: ${attachment.name}.`,
+    signals.length ? `Extracted signals: ${signals.join(", ")}.` : "Extracted the file text below.",
+    "Decide the next operation from this file. Investigate a named service when the file shows an error, a failure, or slowness. Do not invent hosts, images, or commands that are not in the file.",
+    excerpt,
+  ].join("\n");
+  return { shown: `${lead}\n\nAttached: ${attachment.name}`, prompt, note };
+}
+
 /** Create or continue a chat, start the run, and store the investigation report on that chat. */
 export async function startChatTurn(
   principal: Principal,
   content: string,
-  opts: { projectId?: string; chatId?: string; origin?: string } = {},
+  opts: { projectId?: string; chatId?: string; origin?: string; attachment?: AttachedFile } = {},
 ) {
   const { startPrompt } = await import("./engine/runtime");
+  const brief = promptFromAttachment(content, opts.attachment);
   let chat: Chat;
   if (opts.chatId) {
     const found = await getChat(principal, opts.chatId);
     if (!found) throw new Error("missing chat");
     chat = found.chat;
   } else {
-    chat = await createChat(principal, content, opts.projectId);
+    chat = await createChat(principal, brief.shown, opts.projectId);
   }
-  await addMessage(chat.id, "user", content);
-  const packed = await startPrompt(content, principal, opts.origin || "");
+  await addMessage(chat.id, "user", brief.shown, opts.attachment ? { file: opts.attachment.name } : undefined);
+  const packed = await startPrompt(brief.prompt, principal, opts.origin || "");
   const run = packed.run;
+  // The running container is mentioned only when the plan actually reads it.
+  const consumerSteps = run.plan?.steps || [];
+  const consumerMachine = consumerSteps.find((step) => step.args?.machine)?.args?.machine || "";
+  const usesContainer = consumerSteps.some((step) => step.tool === "vm.inspect" || step.tool === "vm.clone");
   const chips = [
     `Company: SproutsAI`,
     `Title: ${run.workflow.replaceAll("_", " ")}`,
-    `Service: ${run.services.join(", ")}`,
+    `Service: ${run.services.join(", ") || "not named"}`,
     run.workflow === "investigate"
-      ? "Sources: Prometheus, Loki, Grafana, Azure, VM"
+      ? "Sources: only what the question asked for"
+      : run.workflow === "container_control"
+        ? consumerUseChip(consumerMachine, false)
+      : run.workflow === "consumer_create"
+        ? consumerUseChip(consumerMachine, usesContainer)
       : run.gate
         ? `Gate: ${run.gate}`
         : `State: ${run.state}`,
     run.plan ? `Pipeline: ${run.plan.steps.length} steps` : "",
   ].filter(Boolean);
-  const assistant =
-    run.state === "awaiting_approval"
+  const assistant = brief.note
+    ? `${brief.note} ${
+        run.state === "awaiting_approval"
+          ? `Next step is ${run.workflow.replaceAll("_", " ")} on ${run.services.join(", ")}. Nothing runs until you approve it.`
+          : `Next step is ${run.workflow.replaceAll("_", " ")} on ${run.services.join(", ")}. The report below is that check.`
+      }`
+    : run.plan?.steps.find((step) => step.tool === "plan.hold")
+      ? run.plan.steps.find((step) => step.tool === "plan.hold")?.args?.message ||
+        "That staging deploy did not start."
+      : run.workflow === "staging" && run.state !== "awaiting_approval"
+      ? `Staging deploy for ${run.services[0] || "the named service"} uses only that service's Jenkins jobs.`
+      : run.workflow === "consumer_create"
+      ? usesContainer
+        ? `A new consumer on the ${machinePhrase(consumerMachine)} uses the container already running there. Logs are not part of this plan.`
+        : `A new consumer on the ${machinePhrase(consumerMachine)} uses the run commands from its Jenkins pipeline.`
+      : run.state === "awaiting_approval"
       ? `Here's a draft plan for ${run.workflow.replaceAll("_", " ")} on ${run.services.join(", ")}. Nothing runs until you approve it.`
+      : run.workflow === "container_control"
+        ? `Changing the containers you named on the ${machinePhrase(consumerMachine)}. Health, logs, and metrics are not part of this.`
       : run.state === "running"
         ? `Checking ${run.services[0] || "the service"}. The trace below shows each source and the command it is running. The report appears when those checks finish.`
         : `I checked ${run.services[0] || "the service"}. The investigation report below walks through each step and what it found.`;

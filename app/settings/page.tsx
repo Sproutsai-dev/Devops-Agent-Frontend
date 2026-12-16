@@ -11,6 +11,7 @@ import { useMe } from "@/lib/me-context";
 import { toast } from "sonner";
 import type { LlmSettings } from "@/lib/llm/hosted";
 import { SproutsBars } from "@/components/sprouts/bars";
+import { api } from "@/lib/core";
 
 type Connector = { id: string; name: string; type: string; status: string; lastTest?: string; note?: string };
 type Operator = { id: string; email: string; name: string; username?: string; role: string; passwordSet: boolean; created_at?: string };
@@ -112,7 +113,7 @@ function Field({ label, value }: { label: string; value: string }) {
 function PasswordPanel() {
   const [password, setPassword] = useState("");
   async function save() {
-    const res = await fetch("/api/v1/operators/password", {
+    const res = await api("operators/password", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ password }),
@@ -149,7 +150,7 @@ function UsersPanel() {
   const [editPassword, setEditPassword] = useState("");
 
   async function load() {
-    const res = await fetch("/api/v1/operators");
+    const res = await api("operators");
     if (res.ok) setRows((await res.json()).operators || []);
   }
   useEffect(() => {
@@ -166,7 +167,7 @@ function UsersPanel() {
   }
 
   async function create() {
-    const res = await fetch("/api/v1/operators", {
+    const res = await api("operators", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ name, username, email, role, password }),
@@ -183,7 +184,7 @@ function UsersPanel() {
 
   async function saveEdit() {
     if (!editing) return;
-    const res = await fetch(`/api/v1/operators/${editing.id}`, {
+    const res = await api(`operators/${editing.id}`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
@@ -205,7 +206,7 @@ function UsersPanel() {
   }
 
   async function remove(id: string) {
-    const res = await fetch(`/api/v1/operators/${id}`, { method: "DELETE" });
+    const res = await api(`operators/${id}`, { method: "DELETE" });
     if (!res.ok) {
       const data = await res.json();
       toast.error(data.detail || "Could not delete");
@@ -357,7 +358,7 @@ function IntegrationPanel() {
   const [urls, setUrls] = useState({ jenkinsUrl: "", prometheusUrl: "", grafanaMetricsUrl: "", grafanaLogsUrl: "", vmHost: "", acrName: "" });
   const [status, setStatus] = useState<Record<string, { urlSet?: boolean; tokenSet?: boolean; oauthReady?: boolean }>>({});
   async function load() {
-    const [c, i] = await Promise.all([fetch("/api/v1/connectors"), fetch("/api/v1/integrations")]);
+    const [c, i] = await Promise.all([api("connectors"), api("integrations")]);
     if (c.ok) setConnectors((await c.json()).connectors || []);
     if (i.ok) {
       const data = await i.json();
@@ -376,7 +377,7 @@ function IntegrationPanel() {
     void load();
   }, []);
   async function save() {
-    const res = await fetch("/api/v1/integrations", {
+    const res = await api("integrations", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(urls),
@@ -386,7 +387,7 @@ function IntegrationPanel() {
     await load();
   }
   async function probe(id: string) {
-    const res = await fetch(`/api/v1/connectors/${id}/test`, { method: "POST" });
+    const res = await api(`connectors/${id}/test`, { method: "POST" });
     const data = await res.json();
     if (!res.ok || !data.ok) toast.error(data.detail || "Not reachable");
     else toast.success(data.detail || "Live");
@@ -567,13 +568,13 @@ function ConnectSource({
 function ControlPanel({ refresh }: { kill: boolean; live: boolean; refresh: () => Promise<void> }) {
   const [llm, setLlm] = useState<LlmSettings | null>(null);
   useEffect(() => {
-    fetch("/api/v1/settings/llm")
+    api("settings/llm")
       .then((r) => r.json())
       .then((d) => setLlm(d.llm));
     void refresh();
   }, [refresh]);
   async function saveMode(mode: "hosted" | "api_key") {
-    const res = await fetch("/api/v1/settings/llm", {
+    const res = await api("settings/llm", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ mode }),
@@ -596,7 +597,7 @@ function ControlPanel({ refresh }: { kill: boolean; live: boolean; refresh: () =
         <Button
           variant="outline"
           onClick={async () => {
-            const res = await fetch("/api/v1/settings/llm/test", { method: "POST" });
+            const res = await api("settings/llm/test", { method: "POST" });
             const data = await res.json();
             if (!res.ok) toast.error(data.detail || "Failed");
             else toast.success(data.preview);
@@ -612,7 +613,7 @@ function ControlPanel({ refresh }: { kill: boolean; live: boolean; refresh: () =
 function EmailPanel() {
   const [rows, setRows] = useState<MailRow[]>([]);
   useEffect(() => {
-    fetch("/api/v1/emails")
+    api("emails")
       .then((r) => r.json())
       .then((d) => setRows(d.emails || []));
   }, []);

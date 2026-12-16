@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useEffect, useState } from "react";
 import { useParams } from "next/navigation";
+import { api } from "@/lib/core";
 
 type Note = { id: string; title: string; summary?: string; body: string; href?: string; read?: boolean };
 
@@ -12,7 +13,7 @@ export default function NotificationDetailPage() {
   const [missing, setMissing] = useState(false);
 
   useEffect(() => {
-    void fetch("/api/v1/notifications")
+    void api("notifications")
       .then((res) => res.json())
       .then((data) => {
         const found = (data.notifications || []).find((item: Note) => item.id === params.id);
@@ -24,7 +25,7 @@ export default function NotificationDetailPage() {
 
   async function mark() {
     if (!note) return;
-    await fetch(`/api/v1/notifications/${note.id}/read`, { method: "POST" });
+    await api(`notifications/${note.id}/read`, { method: "POST" });
     setNote({ ...note, read: true });
   }
 

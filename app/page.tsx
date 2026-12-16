@@ -10,6 +10,8 @@ import { SproutsBars } from "@/components/sprouts/bars";
 import { readJson } from "@/lib/api";
 import { useStage } from "@/lib/stage-context";
 import { displayServerName } from "@/lib/server-name";
+import { toast } from "sonner";
+import { api } from "@/lib/core";
 
 type Prompt = { id: string; title: string; prompt: string };
 type Svc = { name: string; status: string };
@@ -25,17 +27,36 @@ function HomeBody() {
   const [services, setServices] = useState<Svc[]>([]);
   const [releases, setReleases] = useState(0);
   const [failed, setFailed] = useState(0);
+  const [booting, setBooting] = useState(true);
 
   useEffect(() => {
-    void readJson<{ prompts?: Prompt[] }>("/api/v1/prompts").then((d) => setPrompts(d?.prompts || []));
-    void readJson<{ chats?: unknown[] }>("/api/v1/chats").then((d) => setOpenRecents((d?.chats || []).length > 0));
-    void readJson<{ approvals?: Note[] }>("/api/v1/notifications").then((d) => setApprovals(d?.approvals || []));
-    void readJson<{ runs?: { state?: string; workflow?: string }[] }>("/api/v1/runs").then((d) => {
-      const runs = d?.runs || [];
-      const releaseRuns = runs.filter((run) => /release|deploy|patch|staging/i.test(run.workflow || ""));
-      setReleases(releaseRuns.length);
-      setFailed(releaseRuns.filter((run) => run.state === "failed").length);
-    });
+    let gone = false;
+    // The dashboard stays on the loader until the first set of tiles has answered.
+    void Promise.all([
+      readJson<{ prompts?: Prompt[] }>("/api/v1/prompts"),
+      readJson<{ chats?: unknown[] }>("/api/v1/chats"),
+      readJson<{ approvals?: Note[] }>("/api/v1/notifications"),
+      readJson<{ runs?: { state?: string; workflow?: string }[] }>("/api/v1/runs"),
+    ])
+      .then(([promptData, chatData, noteData, runData]) => {
+        if (gone) return;
+        setPrompts(promptData?.prompts || []);
+        setOpenRecents((chatData?.chats || []).length > 0);
+        setApprovals(noteData?.approvals || []);
+        const runs = runData?.runs || [];
+        const releaseRuns = runs.filter((run) => /release|deploy|patch|staging/i.test(run.workflow || ""));
+        setReleases(releaseRuns.length);
+        setFailed(releaseRuns.filter((run) => run.state === "failed").length);
+      })
+      .finally(() => {
+        if (!gone) setBooting(false);
+      });
+    return () => {
+      gone = true;
+    };
+  }, []);
+
+  useEffect(() => {
     if (!stage) return;
     void readJson<{ services?: Svc[] }>(`/api/v1/health/services?instance=${encodeURIComponent(stage)}`).then((d) => setServices(d?.services || []));
   }, [stage]);
@@ -45,14 +66,23 @@ function HomeBody() {
   const down = services.filter((service) => service.status === "down").length;
   const attention = services.filter((service) => service.status === "down");
 
+  if (booting) {
+    return (
+      <div className="flex flex-1 flex-col items-center justify-center gap-3">
+        <SproutsBars />
+        <p className="text-sm text-[#6B7280]">Loading the dashboard</p>
+      </div>
+    );
+  }
+
   return (
     <div className="flex h-full min-h-0">
       {openRecents && <Recents />}
       <div className="flex flex-1 flex-col overflow-auto">
         <div className="mx-auto flex w-full max-w-4xl flex-1 flex-col px-6 py-8">
-          <h1 className="mb-2 text-center text-3xl font-semibold tracking-tight">What can I help you with?</h1>
+          <h1 className="mb-2 text-center text-3xl font-semibold tracking-tight text-[#1F2430]">What can I help you with?</h1>
           <p className="mb-6 text-center text-sm text-[#6B7280]">
-            Ask about releases, incidents, costs or health. Reads run now. Changes wait for one admin approval.
+            Ask about releases, incidents, costs or health. Reads and staging run now. Patch, production, VM, and Azure wait for an admin.
           </p>
           <Composer projectId={projectId} />
           <div className="mt-4 flex flex-wrap justify-center gap-2">
@@ -70,7 +100,7 @@ function HomeBody() {
               hint={[degraded ? `${degraded} degraded` : "", down ? `${down} down` : ""].filter(Boolean).join(" · ") || (stage ? displayServerName(stage) : "") || detail || "Grafana"}
             />
             <Stat label="Releases this week" value={String(releases)} href="/inbox" hint={failed ? `${failed} failed` : "0 failed"} />
-            <Stat label="Environment" value={stage ? displayServerName(stage) : "—"} href="/settings" hint={detail || "From the Grafana server list"} />
+            <Stat label="Environment" value={stage ? displayServerName(stage) : "—"} href="/health" hint={detail || "From the Grafana server list"} />
           </div>
 
           <h2 className="mt-8 mb-3 text-xs font-semibold tracking-wide text-[#9CA3AF]">NEEDS YOUR ATTENTION</h2>
@@ -147,13 +177,19 @@ function Chip({ title, prompt, projectId }: { title: string; prompt: string; pro
       className="rounded-full border border-[#E6E8EF] bg-white px-3 py-1.5 text-sm text-[#374151] hover:bg-[#F3F0FF] disabled:opacity-50 dark:border-white/10 dark:bg-[#1C2230]"
       onClick={async () => {
         setBusy(true);
-        const res = await fetch("/api/v1/chats", {
+        const res = await api("chats", {
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({ content: prompt, project_id: projectId }),
         });
         const data = await res.json().catch(() => ({}));
-        if (data.chat?.id) router.push(`/chats/${data.chat.id}`);
+        if (!res.ok || !data.chat?.id) {
+          toast.error(data.detail || "Could not start this chat.");
+          setBusy(false);
+          return;
+        }
+        toast.success(data.run?.state === "awaiting_approval" ? "Plan is waiting for approval." : "Started the check.");
+        router.push(`/chats/${data.chat.id}`);
         setBusy(false);
       }}
     >

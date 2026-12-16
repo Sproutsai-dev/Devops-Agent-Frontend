@@ -1,6 +1,7 @@
 "use client";
 
 import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from "react";
+import { api } from "@/lib/core";
 
 export type Me = {
   user: { id: string; role: "admin" | "member"; name: string; email: string };
@@ -29,8 +30,10 @@ export function MeProvider({ children }: { children: ReactNode }) {
   const [error, setError] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
+    // The shell keeps the dashboard hidden until this request finishes.
+    setLoading(true);
     try {
-      const res = await fetch("/api/v1/me", { cache: "no-store" });
+      const res = await api("me", { cache: "no-store" });
       if (res.status === 401) {
         setMe(null);
         setError("Sign in required");

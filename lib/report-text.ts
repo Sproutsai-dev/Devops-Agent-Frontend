@@ -14,8 +14,11 @@ export type Writeup = {
 };
 
 function failed(step: ReportStep) {
+  // A finished deploy can mention an earlier stop in its notes. The step status is the result.
+  if (step.status === "succeeded") return false;
+  if (step.status === "failed") return true;
   const summary = step.summary || "";
-  return step.status === "failed" || /not connected|not configured|rejected|failed/i.test(summary);
+  return /not connected|not configured|rejected|failed/i.test(summary);
 }
 
 function gap(summary: string) {
@@ -29,8 +32,17 @@ function gap(summary: string) {
   if (/grafana/i.test(text) && /not connected|rejected/i.test(text)) {
     return "Grafana is not connected, so that reading could not be taken.";
   }
+  if (/jenkins did not accept|jenkins did not start|staging pipeline was not found/i.test(text)) {
+    return text;
+  }
+  if (/jenkins/i.test(text) && /\b(401|403)\b/.test(text)) {
+    return "Jenkins did not accept the console sign-in, so the deploy was not started.";
+  }
+  if (/jenkins/i.test(text) && /\b404\b/.test(text)) {
+    return "That staging pipeline was not found, so nothing was deployed.";
+  }
   if (/jenkins/i.test(text) && /not connected|token/i.test(text)) {
-    return "Jenkins is not connected, so the job could not be read.";
+    return "Jenkins is not connected, so the deploy could not be started.";
   }
   if (/github is not connected/i.test(text)) {
     return "GitHub is not connected, so the repository could not be read.";
@@ -41,8 +53,20 @@ function gap(summary: string) {
   if (/grafana metrics are not connected/i.test(text)) {
     return "Grafana metrics are not connected, so that chart could not be read.";
   }
+  if (/loki has no logs|grafana logs did not accept|grafana has no chart|grafana did not accept/i.test(text)) {
+    return text;
+  }
+  if (/loki/i.test(text) && /\b404\b/.test(text)) {
+    return "Loki has no logs for that service, so no error lines came back.";
+  }
+  if (/grafana/i.test(text) && /\b404\b/.test(text)) {
+    return "Grafana has no chart for that service.";
+  }
+  if (/key file|ssh user|no address is set|signed in to/i.test(text)) {
+    return text;
+  }
   if (/vm host|vm connector|ssh timed out|stays unmonitored/i.test(text)) {
-    return "The VM host or key is not configured, so the console could not sign in and check whether the process is running.";
+    return "The VM key is in the creds folder, but no address is set for that machine, so the console could not sign in.";
   }
   return text;
 }
@@ -79,16 +103,22 @@ function explain(step: ReportStep, service: string): { title: string; detail: st
   }
   if (step.tool === "obs.verify_release") {
     return {
-      title: `Confirm the new ${name} release is healthy`,
+      title: `Check whether ${name} is up after the deploy`,
       detail: down
-        ? `After a deploy we re-check that ${name} is still up. ${why}`
-        : `The release check for ${name} completed. ${summary}`,
+        ? `We could not confirm that ${name} came back healthy. ${why}`
+        : `Reading after the pipeline completed. ${summary}`,
     };
   }
   if (step.tool === "jenkins.build" || step.tool === "jenkins.set_tag" || step.tool === "jenkins.create_job") {
     return {
-      title: `Use Jenkins for ${name}`,
-      detail: down ? `Jenkins was supposed to run this job. ${why}` : summary || `Jenkins completed this job for ${name}.`,
+      title: `Deploy ${name}`,
+      detail: summary || (down ? why : "The pipeline finished successfully."),
+    };
+  }
+  if (step.tool === "plan.hold") {
+    return {
+      title: (summary || `We could not continue for ${name}`).split(".")[0],
+      detail: summary || why,
     };
   }
   if (step.tool.startsWith("git.")) {
@@ -111,6 +141,13 @@ function explain(step: ReportStep, service: string): { title: string; detail: st
       detail: down
         ? `This step asks Azure whether resources in the configured subscription are available. ${why}`
         : `Azure answered. ${summary}`,
+    };
+  }
+  if (step.tool === "vm.containers") {
+    const action = /restart/i.test(summary) ? "Restart" : /start/i.test(summary) ? "Start" : "Stop";
+    return {
+      title: `${action} the containers you named`,
+      detail: summary || why,
     };
   }
   if (step.tool === "vm.status") {
@@ -145,22 +182,35 @@ export function investigationWriteup(input: {
   steps: ReportStep[];
 }): Writeup {
   const service = input.service || "the service";
-  const steps = input.steps.map((step) => explain(step, service));
-  const failedCount = input.steps.filter(failed).length;
+  // Skipped steps never ran. They stay off the report so a failed deploy is not followed by a health claim.
+  const recorded = input.steps.filter((step) => step.status && step.status !== "skipped");
+  const steps = recorded.map((step) => explain(step, service));
+  const failedCount = recorded.filter(failed).length;
+  const deployFailed = recorded.find((step) => (step.tool === "jenkins.build" || step.tool === "plan.hold") && failed(step));
   const question = input.prompt?.trim();
   const lead = question
-    ? `You asked: “${question}”. Here is what was checked, in order, and what each check actually found.`
-    : `Here is what was checked for ${service}, in order, and what each check actually found.`;
+    ? `You asked: “${question}”.`
+    : `Here is what happened for ${service}.`;
 
   let conclusion: string;
-  if (!input.steps.length) {
+  if (deployFailed?.tool === "plan.hold") {
+    conclusion = deployFailed.summary || `We could not deploy ${service}. Nothing was queued.`;
+  } else if (deployFailed) {
+    conclusion = "The deploy did not finish.";
+  } else if (recorded.some((step) => step.tool === "jenkins.build" && step.status === "succeeded")) {
+    conclusion = "The deploy finished successfully.";
+  } else if (recorded.some((step) => step.tool === "vm.containers" && !failed(step))) {
+    conclusion = "The containers you named were changed. Nothing else was checked.";
+  } else if (recorded.some((step) => step.tool === "vm.containers")) {
+    conclusion = "Not every container you named was changed.";
+  } else if (!recorded.length) {
     conclusion = `No checks were recorded for ${service}, so there is nothing to conclude yet.`;
-  } else if (failedCount === input.steps.length) {
-    conclusion = `None of the ${input.steps.length} checks could run. This does not mean ${service} is slow or down. It means the console could not reach the systems that would show health, logs, or request rate. Connect those systems in Settings, then ask the same question again. The next report will include the live readings instead of a missing connection.`;
+  } else if (failedCount === recorded.length) {
+    conclusion = `None of the ${recorded.length} checks could run. This does not mean ${service} is slow or down. It means the console could not reach the systems that would show health, logs, or request rate. Connect those systems in Settings, then ask the same question again. The next report will include the live readings instead of a missing connection.`;
   } else if (failedCount > 0) {
-    conclusion = `${input.steps.length - failedCount} of ${input.steps.length} checks returned data, and ${failedCount} could not run. Use the readings above for what we know, and treat the failed checks as gaps, not as proof that ${service} is failing.`;
+    conclusion = `${recorded.length - failedCount} of ${recorded.length} checks returned data, and ${failedCount} could not run. Use the readings above for what we know, and treat the failed checks as gaps, not as proof that ${service} is failing.`;
   } else {
-    conclusion = `All ${input.steps.length} checks completed. The findings above are the evidence for ${service}. Nothing in this report was filled in beyond what those checks returned.`;
+    conclusion = `All ${recorded.length} checks completed. The findings above are the evidence for ${service}. Nothing in this report was filled in beyond what those checks returned.`;
   }
 
   const text = [

@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
+import { api } from "@/lib/core";
 import {
   Bell,
   BellOff,
@@ -44,7 +45,7 @@ export function AppShell({ children }: { children: ReactNode }) {
 
 function ShellFrame({ children }: { children: ReactNode }) {
   const path = usePathname();
-  const { me, loading, error } = useMe();
+  const { me, loading, error, refresh } = useMe();
   const [mobileNav, setMobileNav] = useState(false);
   const [unread, setUnread] = useState(0);
   const [notesOpen, setNotesOpen] = useState(false);
@@ -55,7 +56,7 @@ function ShellFrame({ children }: { children: ReactNode }) {
   useEffect(() => {
     let gone = false;
     // The page stays on the sign-in screen until the username and password cookie is valid.
-    void fetch("/api/v1/me", { cache: "no-store" })
+    void api("me", { cache: "no-store" })
       .then(async (res) => {
         if (gone) return;
         const data = res.ok ? ((await res.json()) as { session?: boolean }) : {};
@@ -91,8 +92,26 @@ function ShellFrame({ children }: { children: ReactNode }) {
   const nameParts = (me?.user.name || "S").split(" ").filter(Boolean);
   const initial = (nameParts.length > 1 ? `${nameParts[0][0]}${nameParts[1][0]}` : nameParts[0]?.slice(0, 2) || "S").toUpperCase();
 
-  if (signedIn === null) return <div className="h-screen bg-[#F6F7FB]" />;
-  if (!signedIn) return <LoginCard onDone={() => setSignedIn(true)} />;
+  // A blank frame is the gap between a valid login and the dashboard data.
+  if (signedIn && !me && !loading) {
+    return (
+      <div className="flex h-screen flex-col items-center justify-center gap-3 bg-[#F6F7FB]">
+        <p className="text-sm text-[#6B7280]">{error || "Could not load the dashboard."}</p>
+        <button type="button" className="rounded-lg bg-[#5B4BDB] px-4 py-2 text-sm text-white" onClick={() => void refresh()}>
+          Try again
+        </button>
+      </div>
+    );
+  }
+  if (signedIn === null || (signedIn && !me)) {
+    return (
+      <div className="flex h-screen flex-col items-center justify-center gap-3 bg-[#F6F7FB]">
+        <SproutsBars />
+        <p className="text-sm text-[#6B7280]">{signedIn ? "Loading the dashboard" : "Loading"}</p>
+      </div>
+    );
+  }
+  if (!signedIn) return <LoginCard onDone={() => { setSignedIn(true); void refresh(); }} />;
 
   return (
     <div className="flex h-screen overflow-hidden bg-[#F6F7FB] text-[#1F2937] dark:bg-[#0F1219] dark:text-[#E5E7EB]">
@@ -182,7 +201,7 @@ function ShellFrame({ children }: { children: ReactNode }) {
         )}
         {profileOpen && <ProfilePopover onClose={() => setProfileOpen(false)} />}
       </div>
-      <Toaster position="top-right" richColors closeButton />
+      <Toaster position="top-right" richColors closeButton duration={6000} offset={{ top: "4.5rem", right: "1rem" }} />
     </div>
   );
 }
@@ -219,7 +238,7 @@ function NotificationsPopover({ onClose, onChanged }: { onClose: () => void; onC
   async function mark(id: string) {
     // Drop the row immediately. A failed save puts it back on the next load.
     setItems((current) => current.filter((note) => note.id !== id));
-    await fetch(`/api/v1/notifications/${id}/read`, { method: "POST", cache: "no-store" });
+    await api(`notifications/${id}/read`, { method: "POST", cache: "no-store" });
     await load();
   }
 
@@ -292,7 +311,7 @@ function ProfilePopover({ onClose }: { onClose: () => void }) {
           type="button"
           className="flex w-full items-center gap-3 rounded-lg px-2 py-2.5 text-sm text-[#E5484D] hover:bg-[#F4F6FA]"
           onClick={() => {
-            void fetch("/api/v1/logout", { method: "POST" }).finally(() => {
+            void api("logout", { method: "POST" }).finally(() => {
               window.localStorage.removeItem("ops-login");
               window.location.href = "/";
             });

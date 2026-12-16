@@ -26,7 +26,7 @@ import {
   upsertPrompt,
 } from "../../../../lib/engine/runtime";
 import { llmComplete } from "../../../../lib/llm/hosted";
-import { putSecret, vaultConfigured } from "../../../../lib/secrets/vault";
+import { putSecret } from "../../../../lib/core.js";
 import {
   decideOperatorRequest,
   deleteOperator,
@@ -150,9 +150,20 @@ async function handle(request: Request, ctx: { params: Promise<{ path: string[] 
       );
     }
     const body = (await request.json().catch(() => ({}))) as { username?: string; password?: string };
+    // Eight sign-in attempts per address in ten minutes. A wrong password does not reveal which part failed.
+    const loginHits = globalThis as unknown as { __loginHits?: Map<string, number[]> };
+    loginHits.__loginHits ??= new Map();
+    const ip = request.headers.get("x-forwarded-for")?.split(",")[0].trim() || "local";
+    const now = Date.now();
+    const recent = (loginHits.__loginHits.get(ip) || []).filter((stamp) => now - stamp < 10 * 60_000);
+    if (recent.length >= 8) return jsonError("Too many sign-in attempts. Wait a few minutes.", 429);
+    recent.push(now);
+    loginHits.__loginHits.set(ip, recent);
     const opened = await openSession(String(body.username || ""), String(body.password || ""));
     if (!opened) return jsonError("Username or password is wrong.", 401);
-    const cookie = `ops-session=${encodeURIComponent(opened.token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=1209600`;
+    const { SESSION_SECONDS } = await import("../../../../lib/jwt");
+    // One week, matching the exp claim inside the JWT.
+    const cookie = `ops-session=${encodeURIComponent(opened.token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${SESSION_SECONDS}`;
     return Response.json(
       { operator: opened.operator },
       { headers: { "cache-control": "private, no-store", "set-cookie": cookie } },
@@ -165,6 +176,11 @@ async function handle(request: Request, ctx: { params: Promise<{ path: string[] 
   await ensureReady();
 
   const url = new URL(request.url);
+  // Mongo, Key Vault, and SES stay on the FastAPI process. The browser cannot call those routes.
+  if (joined.startsWith("internal/") || joined.startsWith("store/")) {
+    return jsonError("not found", 404);
+  }
+
   const upstream = process.env.OPS_AGENT_API_URL?.trim();
   const upstreamGate = globalThis as unknown as { __opsUpstreamDownUntil?: number };
 
@@ -188,6 +204,7 @@ async function handle(request: Request, ctx: { params: Promise<{ path: string[] 
           "x-ops-user": principal.userId,
           "x-ops-email": principal.email,
           "x-ops-name": principal.name,
+          ...(process.env.OPS_INTERNAL_TOKEN ? { "x-ops-token": process.env.OPS_INTERNAL_TOKEN } : {}),
         },
         body: outbound,
         signal: AbortSignal.timeout(2500),
@@ -212,7 +229,6 @@ async function handle(request: Request, ctx: { params: Promise<{ path: string[] 
 
   if (joined === "me" && request.method === "GET") {
     const pending = listRuns(principal).filter((r) => r.state === "awaiting_approval").length;
-    const { mongoReady } = await import("../../../../lib/mongo");
     const { operatorFromSession, readSessionCookie } = await import("../../../../lib/operators");
     const session = Boolean(await operatorFromSession(readSessionCookie(request)));
     return Response.json({
@@ -222,8 +238,8 @@ async function handle(request: Request, ctx: { params: Promise<{ path: string[] 
       kill_switch: globalStore.killSwitch,
       live_writes: globalStore.liveWrites,
       llm_mode: globalStore.llm.mode,
-      vault: vaultConfigured(),
-      mongo: await mongoReady(),
+      vault: false,
+      mongo: false,
       sample_data: false,
       pending_approvals: pending,
     });
@@ -282,11 +298,15 @@ async function handle(request: Request, ctx: { params: Promise<{ path: string[] 
   if (joined === "chats" && request.method === "POST") {
     const body = await request.json();
     try {
+      const attachment = body.attachment && typeof body.attachment.text === "string"
+        ? { name: String(body.attachment.name || "upload.txt").slice(0, 180), text: String(body.attachment.text).slice(0, 12000) }
+        : undefined;
       return Response.json(
         await startChatTurn(principal, String(body.content || ""), {
           origin: publicOrigin(request),
           chatId: body.chat_id,
           projectId: body.project_id,
+          attachment,
         }),
       );
     } catch (err) {
@@ -434,11 +454,10 @@ async function handle(request: Request, ctx: { params: Promise<{ path: string[] 
     const denied = adminOnly(principal);
     if (denied) return denied;
     const { visibleIntegrations, integrationStatus } = await import("../../../../lib/integrations");
-    const { mongoConfigured } = await import("../../../../lib/mongo");
     return Response.json({
       integrations: await visibleIntegrations(),
       status: await integrationStatus(),
-      mongo: await mongoConfigured(),
+      mongo: false,
     });
   }
 
@@ -572,15 +591,33 @@ async function handle(request: Request, ctx: { params: Promise<{ path: string[] 
   }
 
   if (joined === "data/mongo" && request.method === "GET") {
-    const { backendMongoStatus } = await import("../../../../lib/data-mongo");
-    return Response.json(await backendMongoStatus());
+    return Response.json({ connected: false, detail: "Mongo is connected by the backend.", database: "", collections: [] });
   }
 
   if (joined === "fleet" && request.method === "GET") {
     const { listMachines, pemFolder } = await import("../../../../lib/fleet");
+    const { readFileSync } = await import("node:fs");
+    const { resolve } = await import("node:path");
     const fleet = await listMachines();
     const pem = pemFolder();
-    return Response.json({ ...fleet, pemCount: pem.files.length, pemDir: Boolean(pem.dir), user: process.env.VM_SSH_USER || "azureuser" });
+    // The same tag file the backend uses to choose a PEM. File names only.
+    let tagged: { id: string; pem: string; product: string; env: string; role: string; tags: string[]; pemPresent?: boolean }[] = [];
+    try {
+      const file = resolve(process.cwd(), "../Devops-Agent-Backend/config/machines.json");
+      const data = JSON.parse(readFileSync(file, "utf8")) as { machines?: typeof tagged };
+      tagged = (data.machines || []).map((machine) => ({
+        id: machine.id,
+        pem: machine.pem,
+        product: machine.product,
+        env: machine.env,
+        role: machine.role,
+        tags: machine.tags,
+        pemPresent: pem.files.includes(machine.pem),
+      }));
+    } catch {
+      tagged = [];
+    }
+    return Response.json({ ...fleet, pemCount: pem.files.length, pemDir: Boolean(pem.dir), user: process.env.VM_SSH_USER || "azureuser", tagged });
   }
 
   if (joined === "fleet/task" && request.method === "POST") {
@@ -778,7 +815,7 @@ async function handle(request: Request, ctx: { params: Promise<{ path: string[] 
     const denied = adminOnly(principal);
     if (denied) return denied;
     const llm = getLlmSettings();
-    return Response.json({ llm: { ...llm, apiKeySet: llm.apiKeySet }, vault: vaultConfigured() });
+    return Response.json({ llm: { ...llm, apiKeySet: llm.apiKeySet }, vault: false });
   }
 
   if (joined === "settings/llm" && request.method === "POST") {

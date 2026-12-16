@@ -9,6 +9,7 @@ import { RunsList } from "@/components/runs/runs-list";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Button } from "@/components/ui/button";
 import { useMe } from "@/lib/me-context";
+import { api } from "@/lib/core";
 
 type EventRow = { seq: number; type: string; payload?: Record<string, unknown>; ts?: number };
 
@@ -40,7 +41,7 @@ export default function RunPage() {
     async function tick() {
       // A missing run must not keep polling; one 404 is enough.
       if (gone || cancelled) return;
-      const res = await fetch(`/api/v1/runs/${params.id}`);
+      const res = await api(`runs/${params.id}`);
       if (cancelled) return;
       if (res.status === 404) {
         gone = true;
@@ -148,7 +149,7 @@ export default function RunPage() {
                 className="mt-3"
                 variant="outline"
                 onClick={async () => {
-                  const res = await fetch(`/api/v1/reports/${run.run_id}/download`);
+                  const res = await api(`reports/${run.run_id}/download`);
                   const file = await res.json();
                   const blob = new Blob([file.content], { type: "text/markdown" });
                   const a = document.createElement("a");

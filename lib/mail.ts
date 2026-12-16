@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { sql } from "./db";
 import { adminEmails, operatorEmails } from "./operators";
-import { getVaultSecret } from "./secrets/vault";
+import { sendMail } from "./core.js";
 import { renderEmail } from "./templates";
 
 export type MailRelated = {
@@ -58,27 +58,9 @@ function relatedBlock(related: MailRelated) {
     .join("\n");
 }
 
-/** Amazon SES. The user and password come only from Key Vault. Values are never logged. */
-async function sesMail() {
-  const host = (await getVaultSecret("SMTP_HOST")) || "email-smtp.us-east-1.amazonaws.com";
-  const port = Number((await getVaultSecret("SMTP_PORT")) || 587);
-  const user = (await getVaultSecret("SMTP_USER")) || "";
-  const pass = (await getVaultSecret("SMTP_PASSWORD")) || "";
-  const from = (await getVaultSecret("SMTP_FROM")) || "no-reply@sproutsai.com";
-  return { host, port, user, pass, from };
-}
-
+/** Amazon SES. The backend reads Key Vault and sends. This process never sees the password. */
 async function sendSes(to: string, subject: string, text: string) {
-  const mail = await sesMail();
-  if (!mail.user || !mail.pass || !mail.from) throw new Error("Amazon SES is not configured");
-  const nodemailer = await import("nodemailer");
-  const transport = nodemailer.createTransport({
-    host: mail.host,
-    port: mail.port,
-    secure: mail.port === 465,
-    auth: { user: mail.user, pass: mail.pass },
-  });
-  await transport.sendMail({ from: mail.from, to, subject, text });
+  await sendMail(to, subject, text);
 }
 
 async function deliver(recipients: string[], subject: string, body: string, relatedId: string) {

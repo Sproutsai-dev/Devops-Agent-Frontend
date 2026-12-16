@@ -2,10 +2,13 @@
 
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
+import { ChevronDown } from "lucide-react";
+import { toast } from "sonner";
 import { readJson } from "@/lib/api";
 import { useStage } from "@/lib/stage-context";
 import { displayServerName } from "@/lib/server-name";
 import { formatIst } from "@/lib/time";
+import { api } from "@/lib/core";
 
 type Svc = { name: string; status: string; error_rate: number; tag: string; full_release: boolean };
 type HealthBoard = { services?: Svc[]; source?: "prometheus" | "registry"; checked_at?: string; detail?: string };
@@ -25,7 +28,6 @@ export default function HealthPage() {
   const [checkedAt, setCheckedAt] = useState("");
   const [busy, setBusy] = useState("");
   const [focus, setFocus] = useState("");
-  const [menuOpen, setMenuOpen] = useState(false);
   const router = useRouter();
   const { stage, servers, setStage } = useStage();
 
@@ -66,13 +68,19 @@ export default function HealthPage() {
     const status = services.find((service) => service.name === name)?.status;
     const how = status === "degraded" || status === "down" ? status : "slow";
     setBusy(name);
-    const res = await fetch("/api/v1/chats", {
+    const res = await api("chats", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ content: `Why is ${name} ${how} since 3 pm?` }),
     });
     const data = await res.json().catch(() => ({}));
-    if (data.chat?.id) router.push(`/chats/${data.chat.id}`);
+    if (!res.ok || !data.chat?.id) {
+      toast.error(data.detail || "Could not start this check.");
+      setBusy("");
+      return;
+    }
+    toast.success(data.run?.state === "awaiting_approval" ? "Plan is waiting for approval." : "Started the check.");
+    router.push(`/chats/${data.chat.id}`);
     setBusy("");
   }
 
@@ -83,37 +91,26 @@ export default function HealthPage() {
     <div className="flex-1 overflow-auto px-6 py-6">
       <div className="mb-1 flex flex-wrap items-center justify-between gap-3">
         <h1 className="text-2xl font-semibold tracking-tight">Service health</h1>
-        <div className="relative">
-          <button
-            type="button"
-            className="max-w-56 truncate rounded-full bg-[#F3F0FF] px-3 py-1 text-sm font-medium text-[#6D5EF6]"
-            aria-expanded={menuOpen}
-            aria-haspopup="listbox"
-            onClick={() => setMenuOpen((open) => !open)}
-          >
-            {stage ? displayServerName(stage) : "Choose a host"}
-          </button>
-          {menuOpen && (
-            <ul role="listbox" className="absolute right-0 z-50 mt-2 max-h-80 min-w-48 overflow-auto rounded-xl border border-[#E6E8EF] bg-white p-1 shadow-lg">
+        <label className="block text-xs font-medium text-[#6B7280]">
+          Environment
+          <span className="relative mt-1 block">
+            <select
+              aria-label="Environment"
+              value={stage}
+              disabled={!servers.length}
+              onChange={(event) => setStage(event.target.value)}
+              className="h-10 w-56 appearance-none rounded-lg border border-[#D0D5DD] bg-white pl-3 pr-9 text-sm font-semibold text-[#1F2430] shadow-sm outline-none focus:border-[#6D5EF6] focus:ring-2 focus:ring-[#6D5EF6]/20 disabled:bg-[#F4F6FA]"
+            >
+              {!servers.length && <option value="">No hosts</option>}
               {servers.map((option) => (
-                <li key={option.toLowerCase()}>
-                  <button
-                    type="button"
-                    role="option"
-                    aria-selected={stage === option}
-                    className={`w-full truncate rounded-lg px-3 py-2 text-left text-sm ${stage === option ? "bg-[#F3F0FF] text-[#6D5EF6]" : "hover:bg-[#F4F6FA]"}`}
-                    onClick={() => {
-                      setStage(option);
-                      setMenuOpen(false);
-                    }}
-                  >
-                    {displayServerName(option)}
-                  </button>
-                </li>
+                <option key={option.toLowerCase()} value={option}>
+                  {displayServerName(option)}
+                </option>
               ))}
-            </ul>
-          )}
-        </div>
+            </select>
+            <ChevronDown className="pointer-events-none absolute top-1/2 right-3 h-4 w-4 -translate-y-1/2 text-[#6B7280]" />
+          </span>
+        </label>
       </div>
       {loading && <p className="mb-5 text-sm text-[#6B7280]">Loading service health…</p>}
       {checked && (

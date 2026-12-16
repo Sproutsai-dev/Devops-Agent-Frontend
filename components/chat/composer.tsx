@@ -1,9 +1,26 @@
 "use client";
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { Paperclip, Link2, ArrowUp } from "lucide-react";
+import { Paperclip, ArrowUp, X } from "lucide-react";
+import { toast } from "sonner";
 import { SproutsBars } from "@/components/sprouts/bars";
+import { api } from "@/lib/core";
+
+const MAX_FILE_BYTES = 1_000_000;
+
+/** Text the planner can read. Binary uploads are refused instead of being guessed. */
+function readableText(raw: string) {
+  const sample = raw.slice(0, 4000);
+  if (!sample.trim()) return false;
+  let bad = 0;
+  for (const ch of sample) {
+    const code = ch.charCodeAt(0);
+    if (code === 9 || code === 10 || code === 13) continue;
+    if (code < 32) bad += 1;
+  }
+  return bad / sample.length < 0.02;
+}
 
 export function Composer({
   projectId,
@@ -15,32 +32,63 @@ export function Composer({
   onDone?: () => void;
 }) {
   const [text, setText] = useState("");
+  const [file, setFile] = useState<{ name: string; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
   const router = useRouter();
+  const picker = useRef<HTMLInputElement>(null);
+
+  async function chooseFile(list: FileList | null) {
+    const picked = list?.[0];
+    if (!picked) return;
+    // A log, JSON, CSV, or note. Larger files and binaries stay off the prompt.
+    if (picked.size > MAX_FILE_BYTES) {
+      setFile(null);
+      toast.error("That file is larger than 1 MB.");
+      return;
+    }
+    const raw = await picked.text();
+    if (!readableText(raw)) {
+      setFile(null);
+      toast.error("Attach a text file, such as a log, JSON, CSV, or markdown note.");
+      return;
+    }
+    setFile({ name: picked.name, text: raw.slice(0, 12000) });
+    toast.success(`Attached ${picked.name}`);
+  }
 
   // New chats get a project; existing chats append a turn and keep the investigation report.
   async function send(value: string) {
     const prompt = value.trim();
-    if (!prompt) return;
+    if (!prompt && !file) return;
     setBusy(true);
-    setError("");
     try {
-      const res = await fetch("/api/v1/chats", {
+      const res = await api("chats", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ content: prompt, project_id: projectId, chat_id: chatId }),
+        body: JSON.stringify({
+          content: prompt || `Analyze ${file?.name || "the file"} and take the next step from the data in it.`,
+          project_id: projectId,
+          chat_id: chatId,
+          attachment: file ? { name: file.name, text: file.text } : undefined,
+        }),
       });
       const data = await res.json();
       if (!res.ok) {
-        setError(data.detail || "Could not start this chat.");
+        toast.error(data.detail || "Could not start this chat.");
         return;
       }
+      const waiting = data.run?.state === "awaiting_approval";
+      const held = data.run?.plan?.steps?.find((step: { tool?: string; args?: { message?: string } }) => step.tool === "plan.hold");
+      const staging = data.run?.workflow === "staging" || data.run?.workflow === "candidate_platform";
+      if (data.run?.state === "failed" || held) toast.error(held?.args?.message || "That request did not run.");
+      else toast.success(waiting ? "Plan is waiting for approval." : staging ? "Staging deploy started." : "Started the check.");
       setText("");
+      setFile(null);
+      if (picker.current) picker.current.value = "";
       onDone?.();
       if (data.chat?.id) router.push(`/chats/${data.chat.id}`);
     } catch {
-      setError("Could not reach the operations API.");
+      toast.error("Could not reach the operations API.");
     } finally {
       setBusy(false);
     }
@@ -48,7 +96,7 @@ export function Composer({
 
   return (
     <div className="mx-auto w-full max-w-2xl">
-      <div className="rounded-2xl border border-[#E3E7EE] bg-white px-4 py-3 shadow-sm">
+      <div className="rounded-2xl border border-[#E4E0D6] bg-white px-4 py-3 shadow-[0_8px_30px_rgba(31,36,48,0.06)]">
         <textarea
           value={text}
           onChange={(e) => setText(e.target.value)}
@@ -61,18 +109,31 @@ export function Composer({
             }
           }}
         />
+        {file && (
+          <div className="mb-2 inline-flex items-center gap-2 rounded-full bg-[#F3F0FF] px-3 py-1 text-xs text-[#6D5EF6]">
+            <Paperclip className="h-3.5 w-3.5" />
+            <span className="max-w-56 truncate">{file.name}</span>
+            <button type="button" aria-label="Remove file" onClick={() => setFile(null)} className="text-[#6B7280]">
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
         <div className="mt-2 flex items-center justify-between text-xs text-[#6B7280]">
-          <div className="flex gap-3">
-            <span className="inline-flex items-center gap-1">
+          <div>
+            <input
+              ref={picker}
+              type="file"
+              accept=".txt,.log,.json,.csv,.yml,.yaml,.md,.xml,.conf,text/plain"
+              className="hidden"
+              onChange={(event) => void chooseFile(event.target.files)}
+            />
+            <button type="button" className="inline-flex items-center gap-1 hover:text-[#6D5EF6]" onClick={() => picker.current?.click()}>
               <Paperclip className="h-3.5 w-3.5" /> Attach file
-            </span>
-            <span className="inline-flex items-center gap-1">
-              <Link2 className="h-3.5 w-3.5" /> Add a link
-            </span>
+            </button>
           </div>
           <button
             type="button"
-            disabled={busy || !text.trim()}
+            disabled={busy || (!text.trim() && !file)}
             onClick={() => void send(text)}
             className="flex h-8 w-8 items-center justify-center rounded-full bg-[#6D5EF6] text-white disabled:opacity-40"
             aria-label="Send"
@@ -81,7 +142,6 @@ export function Composer({
           </button>
         </div>
       </div>
-      {error && <p className="mt-2 text-sm text-[#E5484D]">{error}</p>}
     </div>
   );
 }

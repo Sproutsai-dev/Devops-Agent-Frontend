@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { Background, Controls, MarkerType, Position, ReactFlow, type Edge, type Node } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
+import { api } from "@/lib/core";
 
 type Connector = { id: string; name: string; status: string };
 
@@ -14,7 +15,7 @@ export default function AgentMapPage() {
   const [connectors, setConnectors] = useState<Connector[]>([]);
 
   useEffect(() => {
-    fetch("/api/v1/connectors")
+    api("connectors")
       .then((r) => (r.ok ? r.json() : { connectors: [] }))
       .then((d) => setConnectors(d.connectors || []));
   }, []);

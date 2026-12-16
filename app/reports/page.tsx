@@ -3,19 +3,20 @@
 import Link from "next/link";
 import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
+import { api } from "@/lib/core";
 
 type Run = { run_id: string; workflow: string; state: string; prompt: string; report?: string };
 
 export default function ReportsPage() {
   const [runs, setRuns] = useState<Run[]>([]);
   useEffect(() => {
-    fetch("/api/v1/runs")
+    api("runs")
       .then((r) => r.json())
       .then((d) => setRuns((d.runs || []).filter((r: Run) => r.state === "succeeded")));
   }, []);
 
   async function download(runId: string) {
-    const res = await fetch(`/api/v1/reports/${runId}/download`);
+    const res = await api(`reports/${runId}/download`);
     const file = await res.json();
     const blob = new Blob([file.content], { type: "text/markdown" });
     const a = document.createElement("a");

@@ -1,8 +1,7 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { docsGet, docsUpsert } from "./mongo";
 import { registryNames } from "./azure/inventory";
-import { getExactVaultSecret, secretPresent } from "./secrets/vault";
+import { secretPresent, storeGet, storeUpsert } from "./core.js";
 
 let siblingEnvFile: Record<string, string> | null = null;
 
@@ -59,7 +58,7 @@ const KEYS = [
 ] as const;
 
 export async function getIntegrations(): Promise<IntegrationConfig> {
-  return (await docsGet<IntegrationConfig>("integrations", "default")) || { id: "default" };
+  return ((await storeGet("integrations", "default")) as IntegrationConfig | null) || { id: "default" };
 }
 
 /** Stored URL, or the URL already set in the environment. Passwords are not included. */
@@ -79,7 +78,7 @@ export async function visibleIntegrations(): Promise<IntegrationConfig> {
 export async function saveIntegrations(patch: Partial<IntegrationConfig>) {
   const current = await getIntegrations();
   const next: IntegrationConfig = { ...current, ...patch, id: "default" };
-  await docsUpsert("integrations", "default", next);
+  await storeUpsert("integrations", "default", next);
   return next;
 }
 
@@ -108,15 +107,15 @@ export async function integrationStatus() {
     grafana_logs: { url: stored.grafanaLogsUrl || "", urlSet: Boolean(connectedUrl(stored.grafanaLogsUrl, ["GRAFANA_LOGS_URL"])), tokenSet: secretSet(["GRAFANA_LOGS_PASSWORD"]) },
     github: {
       url: stored.githubUrl || "https://api.github.com",
-      urlSet: Boolean(stored.githubUrl || secretPresent("GITHUB_TOKEN")),
-      tokenSet: secretPresent("GITHUB_TOKEN") || Boolean(await getExactVaultSecret("GITHUB_TOKEN")),
+      urlSet: Boolean(stored.githubUrl || (await secretPresent("GITHUB_TOKEN"))),
+      tokenSet: await secretPresent("GITHUB_TOKEN"),
       oauthReady: secretSet(["GITHUB_CLIENT_ID"]) && secretSet(["GITHUB_CLIENT_SECRET"]),
     },
-    vm: { url: stored.vmHost || "", urlSet: Boolean(stored.vmHost || process.env.VM_TEST_HOST), tokenSet: secretSet(["VM_TEST_PEM", "VM_TEST_HOST"]) },
+    vm: { url: stored.vmHost || "", urlSet: Boolean(stored.vmHost || process.env.VM_TEST_HOST), tokenSet: secretSet(["VM_TEST_HOST"]) },
     azure: {
       url: stored.acrName || "",
       urlSet: Boolean(stored.acrName?.trim() || (await registryNames()).length),
-      tokenSet: secretPresent("AZURE_CLIENT_SECRET") || secretPresent("AZURE_OAUTH_TOKEN"),
+      tokenSet: (await secretPresent("AZURE_CLIENT_SECRET")) || (await secretPresent("AZURE_OAUTH_TOKEN")),
       oauthReady: secretSet(["AZURE_TENANT_ID"]) && secretSet(["AZURE_CLIENT_ID"]) && secretSet(["AZURE_CLIENT_SECRET"]),
     },
   };

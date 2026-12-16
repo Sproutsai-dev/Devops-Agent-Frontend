@@ -7,6 +7,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { Switch } from "@/components/ui/switch";
 import { useMe } from "@/lib/me-context";
 import type { PromptTemplate } from "@/lib/engine/runtime";
+import { api } from "@/lib/core";
 
 export default function PromptsPage() {
   const { me } = useMe();
@@ -17,7 +18,7 @@ export default function PromptsPage() {
   const [adminOnly, setAdminOnly] = useState(false);
 
   async function load() {
-    const res = await fetch("/api/v1/prompts");
+    const res = await api("prompts");
     const data = await res.json();
     setPrompts(data.prompts || []);
   }
@@ -31,7 +32,7 @@ export default function PromptsPage() {
   }
 
   async function save() {
-    await fetch("/api/v1/prompts", {
+    await api("prompts", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ title, prompt, agent, adminOnly, enabled: true }),
@@ -42,7 +43,7 @@ export default function PromptsPage() {
   }
 
   async function toggle(id: string, enabled: boolean) {
-    await fetch(`/api/v1/prompts/${id}/enabled`, {
+    await api(`prompts/${id}/enabled`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ enabled }),

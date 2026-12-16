@@ -1,9 +1,23 @@
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { Client } from "ssh2";
-import { azureArmToken, basicAuth, cfHeaders, getSecret } from "../secrets/vault";
 import { integrationUrl } from "../integrations";
+import {
+  applyScriptRepair,
+  classifyDeployFailure,
+  containerOnPort,
+  deployTarget,
+  isStagingDeployJob,
+  serviceContainers,
+  vmRepairCommand,
+  type DeployRepair,
+  type VmRepair,
+} from "../deploy-repair";
+import { matchContainer } from "../container-request";
+import { machinePhrase } from "../labels";
+import { openMachine, readMachinePem } from "../machines";
 import { canonicalServerName, displayServerName } from "../server-name";
+import { matchCatalog } from "../service-catalog";
 
 type Step = { tool: string; tier: string; job?: string; args?: Record<string, string> };
 type ConnectorStatus = "ok" | "offline" | "disconnected";
@@ -32,22 +46,68 @@ function siblingEnv(name: string) {
   return siblingEnvFile[name] || "";
 }
 
-/** Resolve a connector credential: process env, then the agent env, then Key Vault. Never log the value. */
+function basicAuth(user: string, password: string) {
+  return "Basic " + Buffer.from(`${user}:${password}`).toString("base64");
+}
+
+/** ARM token from the service principal in the environment. Key Vault is not called. */
+export async function azureArmToken(): Promise<string | null> {
+  const tenant = process.env.AZURE_TENANT_ID;
+  const clientId = process.env.AZURE_CLIENT_ID;
+  const clientSecret = process.env.AZURE_CLIENT_SECRET;
+  if (!tenant || !clientId || !clientSecret) return null;
+  const body = new URLSearchParams({
+    grant_type: "client_credentials",
+    client_id: clientId,
+    client_secret: clientSecret,
+    scope: "https://management.azure.com/.default",
+  });
+  const res = await fetch(`https://login.microsoftonline.com/${tenant}/oauth2/v2.0/token`, {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body,
+  });
+  if (!res.ok) return null;
+  const data = (await res.json()) as { access_token: string };
+  return data.access_token;
+}
+
+/** Resolve a connector credential from this process or the backend env file. Never log the value. */
 async function envOrVault(...names: string[]) {
   for (const name of names) {
-    const value = process.env[name] || siblingEnv(name) || (await getSecret(name));
+    const value = process.env[name] || siblingEnv(name);
     if (value) return value;
   }
   return "";
 }
 
+/** Private key from the creds folder. The file contents are not logged. */
+function pemFromCreds() {
+  const dir = process.env.VM_PEM_DIR?.trim() || resolve(process.cwd(), "../creds");
+  let files: string[] = [];
+  try {
+    files = readdirSync(dir).filter((name) => name.endsWith(".pem"));
+  } catch {
+    return "";
+  }
+  const preferred = (process.env.OPS_ENV || "staging").toLowerCase().startsWith("prod")
+    ? "sprouts-prod-db_key.pem"
+    : "sprouts-test-db_key.pem";
+  const hit = files.find((name) => name === preferred) || files[0];
+  if (!hit) return "";
+  return readFileSync(resolve(dir, hit), "utf8");
+}
+
 /** Drop secrets before a command result is stored on a report or shown in the trace. */
-function redact(text: string) {
+function redactSecrets(text: string) {
   return text
     .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g, "(redacted key)")
     .replace(/(password|token|secret|authorization)(["']?\s*[:=]\s*["']?)[^\s"',]+/gi, "$1$2(redacted)")
-    .replace(/Bearer\s+\S+/gi, "Bearer (redacted)")
-    .slice(0, 700);
+    .replace(/Bearer\s+\S+/gi, "Bearer (redacted)");
+}
+
+function redact(text: string) {
+  return redactSecrets(text).slice(0, 700);
 }
 
 function safeName(value: string) {
@@ -55,22 +115,105 @@ function safeName(value: string) {
 }
 
 async function jenkinsAuth() {
-  const url = (await integrationUrl("jenkinsUrl", ["JENKINS_URL"])) || (await envOrVault("JENKINS_URL")).replace(/\/$/, "");
-  const user = (await envOrVault("JENKINS_USER")) || "admin";
-  const token = await envOrVault("JENKINS_ADMIN_TOKEN");
-  return { url, user, token };
+  const url = ((await integrationUrl("jenkinsUrl", ["JENKINS_URL"])) || (await envOrVault("JENKINS_URL"))).replace(/\/$/, "");
+  return { url };
+}
+
+/** A token only works with the username it was issued to. The console user and the agent user are kept apart. Values are not logged. */
+function jenkinsAttempts() {
+  const attempts: { user: string; secret: string }[] = [];
+  const add = (user: string, secret: string) => {
+    const name = user.trim();
+    const value = secret.trim();
+    if (!name || !value) return;
+    if (attempts.some((item) => item.user === name && item.secret === value)) return;
+    attempts.push({ user: name, secret: value });
+  };
+  const uiUser = (process.env.JENKINS_USER || "").trim();
+  const apiUser = siblingEnv("JENKINS_USER").trim();
+  const fallback = uiUser || apiUser || "admin";
+  add(uiUser || fallback, process.env.JENKINS_ADMIN_TOKEN || "");
+  add(uiUser || fallback, process.env.JENKINS_STAGING_TOKEN || "");
+  add(uiUser || fallback, process.env.JENKINS_PASSWORD || "");
+  add(apiUser || fallback, siblingEnv("JENKINS_ADMIN_TOKEN"));
+  add(apiUser || fallback, siblingEnv("JENKINS_STAGING_TOKEN"));
+  add(apiUser || fallback, siblingEnv("JENKINS_PASSWORD"));
+  return attempts;
+}
+
+/** whoAmI can be forbidden while the job API still accepts the same sign-in. */
+async function jenkinsAccepts(url: string, user: string, secret: string) {
+  const headers = { authorization: basicAuth(user, secret) };
+  const who = await fetch(`${url}/whoAmI/api/json`, { headers, signal: AbortSignal.timeout(8000) }).catch(() => null);
+  if (!who) return "down" as const;
+  if (who.ok) return "ok" as const;
+  if (who.status !== 401 && who.status !== 403) return "miss" as const;
+  const root = await fetch(`${url}/api/json?tree=mode`, { headers, signal: AbortSignal.timeout(8000) }).catch(() => null);
+  if (root?.ok) return "ok" as const;
+  if (root && root.status !== 401 && root.status !== 403) return "miss" as const;
+  return "denied" as const;
+}
+
+type JenkinsSession = { url: string; user: string; secret: string };
+
+const jenkinsSessionCache = { at: 0, session: null as JenkinsSession | null, refusal: "" };
+
+/** API token first, including the agent token when it differs, then the Jenkins password. A rejected secret is not reused. */
+async function jenkinsSession(): Promise<JenkinsSession | { refusal: string }> {
+  if (Date.now() - jenkinsSessionCache.at < 60_000 && (jenkinsSessionCache.session || jenkinsSessionCache.refusal)) {
+    return jenkinsSessionCache.session || { refusal: jenkinsSessionCache.refusal };
+  }
+  const { url } = await jenkinsAuth();
+  if (!url) {
+    jenkinsSessionCache.at = Date.now();
+    jenkinsSessionCache.session = null;
+    jenkinsSessionCache.refusal = "The Jenkins address is not set, so the pipeline list could not be read.";
+    return { refusal: jenkinsSessionCache.refusal };
+  }
+  const attempts = jenkinsAttempts();
+  if (!attempts.length) {
+    jenkinsSessionCache.at = Date.now();
+    jenkinsSessionCache.session = null;
+    jenkinsSessionCache.refusal = "The Jenkins address is set, but no API token or password is configured, so the pipeline list could not be read.";
+    return { refusal: jenkinsSessionCache.refusal };
+  }
+  let denied = false;
+  let reached = false;
+  let deniedUser = attempts[0]?.user || "the Jenkins user";
+  for (const attempt of attempts) {
+    const outcome = await jenkinsAccepts(url, attempt.user, attempt.secret);
+    if (outcome === "down") continue;
+    reached = true;
+    if (outcome === "ok") {
+      jenkinsSessionCache.at = Date.now();
+      jenkinsSessionCache.session = { url, user: attempt.user, secret: attempt.secret };
+      jenkinsSessionCache.refusal = "";
+      return jenkinsSessionCache.session;
+    }
+    if (outcome === "denied") {
+      denied = true;
+      deniedUser = attempt.user;
+    }
+  }
+  jenkinsSessionCache.at = Date.now();
+  jenkinsSessionCache.session = null;
+  jenkinsSessionCache.refusal = !reached
+    ? "The Jenkins address is set, but Jenkins could not be reached, so the pipeline list was not read."
+    : denied
+      ? `The Jenkins address is set, but Jenkins did not accept the sign-in for ${deniedUser}. The API token and the password were both rejected, so nothing was started.`
+      : "The Jenkins address is set, but the pipeline list was not found there, so nothing was started.";
+  return { refusal: jenkinsSessionCache.refusal };
 }
 
 export async function probeConnector(id: string): Promise<{ ok: boolean; status: ConnectorStatus; detail: string; fingerprint?: string }> {
   try {
     if (id === "jenkins") {
-      const { url, user, token } = await jenkinsAuth();
-      if (!url || !token) return { ok: false, status: "disconnected", detail: "Set JENKINS_URL and JENKINS_ADMIN_TOKEN in Key Vault or App Secrets." };
-      const res = await fetch(`${url}/api/json?tree=jobs[name]`, {
-        headers: { authorization: basicAuth(user, token), ...cfHeaders() },
+      const session = await jenkinsSession();
+      if ("refusal" in session) return { ok: false, status: session.refusal.includes("not set") || session.refusal.includes("no API token") ? "disconnected" : "offline", detail: session.refusal };
+      const res = await fetch(`${session.url}/api/json?tree=jobs[name]`, {
+        headers: { authorization: basicAuth(session.user, session.secret) },
       });
-      if (res.status === 401) return { ok: false, status: "offline", detail: "Jenkins is up and rejected the admin token." };
-      if (!res.ok) return { ok: false, status: "offline", detail: `Jenkins ${res.status}` };
+      if (!res.ok) return { ok: false, status: "offline", detail: jenkinsRefusal(res.status) };
       const data = (await res.json()) as { jobs?: unknown[] };
       return { ok: true, status: "ok", detail: `Jenkins reachable · ${(data.jobs || []).length} jobs` };
     }
@@ -78,7 +221,7 @@ export async function probeConnector(id: string): Promise<{ ok: boolean; status:
       const url = (await integrationUrl("prometheusUrl", ["PROMETHEUS_URL"])) || (await envOrVault("PROMETHEUS_URL")).replace(/\/$/, "");
       if (!url) return { ok: false, status: "disconnected", detail: "Set PROMETHEUS_URL." };
       // Prometheus is open. There is no user or password.
-      const res = await fetch(`${url}/-/ready`, { headers: { ...cfHeaders() } });
+      const res = await fetch(`${url}/-/ready`);
       if (!res.ok) return { ok: false, status: "offline", detail: `Prometheus ${res.status}` };
       return { ok: true, status: "ok", detail: "Prometheus ready" };
     }
@@ -90,14 +233,19 @@ export async function probeConnector(id: string): Promise<{ ok: boolean; status:
       const user = await envOrVault(id === "grafana_logs" ? "GRAFANA_LOGS_USER" : "GRAFANA_METRICS_USER");
       const password = await envOrVault(id === "grafana_logs" ? "GRAFANA_LOGS_PASSWORD" : "GRAFANA_METRICS_PASSWORD");
       if (!url) return { ok: false, status: "disconnected", detail: "Set the Grafana URL." };
-      const headers: Record<string, string> = { ...cfHeaders() };
+      const headers: Record<string, string> = {};
       if (user && password) headers.authorization = basicAuth(user, password);
       // /api/org answers 200 with these credentials. /ready does not exist on this host, so a 404 there is not a failed login.
       const res = await fetch(`${url}/api/org`, { headers }).catch(() => null);
       if (!res) return { ok: false, status: "offline", detail: "Grafana could not be reached." };
       if (res.status === 401) return { ok: false, status: "offline", detail: "Grafana rejected credentials." };
       if (!res.ok) return { ok: false, status: "offline", detail: `Grafana ${res.status}` };
-      return { ok: true, status: "ok", detail: "Grafana reachable" };
+      if (id === "grafana_logs") {
+        const names = await knownContainers().catch(() => []);
+        return { ok: true, status: "ok", detail: names.length ? `Grafana logs reachable · ${names.length} containers` : "Grafana logs reachable" };
+      }
+      const metrics = await metricsDatasource().catch(() => null);
+      return { ok: true, status: "ok", detail: metrics ? "Grafana metrics reachable · Prometheus datasource" : "Grafana metrics reachable" };
     }
     if (id === "azure") {
       const token = await azureArmToken();
@@ -111,10 +259,8 @@ export async function probeConnector(id: string): Promise<{ ok: boolean; status:
       return { ok: true, status: "ok", detail: "Azure subscription reachable" };
     }
     if (id === "github") {
-      // Only a token saved for this console. A product token in Key Vault is not this connection.
-      const { getExactVaultSecret, localSecret } = await import("../secrets/vault");
-      // A token saved on this console, under the exact name. The product alias is not this connection.
-      const gh = localSecret("GITHUB_TOKEN") || (await getExactVaultSecret("GITHUB_TOKEN")) || "";
+      // Token from the environment. Key Vault is read by the backend, not this console.
+      const gh = (await envOrVault("GITHUB_TOKEN")) || "";
       if (!gh) return { ok: false, status: "disconnected", detail: "No GitHub token is saved for this console." };
       const res = await fetch("https://api.github.com/user", { headers: { authorization: `Bearer ${gh}`, "user-agent": "sprouts-ops-console" } });
       if (!res.ok) return { ok: false, status: "offline", detail: `GitHub ${res.status}` };
@@ -122,10 +268,10 @@ export async function probeConnector(id: string): Promise<{ ok: boolean; status:
     }
     if (id === "vm") {
       const host = await envOrVault("VM_TEST_HOST");
-      const pem = await envOrVault("VM_TEST_PEM", "vm-test-pem");
+      const pem = pemFromCreds();
       const user = (await envOrVault("VM_TEST_USER")) || "azureuser";
       if (!host) return { ok: false, status: "disconnected", detail: "VM host is the SSH hostname for one machine. It is not set." };
-      if (!pem) return { ok: false, status: "disconnected", detail: "Set VM_TEST_PEM, or store the key in Key Vault as vm-test-pem." };
+      if (!pem) return { ok: false, status: "disconnected", detail: "No PEM file in the creds folder." };
       try {
         await sshExec(host, user, pem, "true");
         return { ok: true, status: "ok", detail: "VM accepted the key." };
@@ -151,9 +297,7 @@ export async function probeConnector(id: string): Promise<{ ok: boolean; status:
 export async function queryPrometheus(expr: string, timeoutMs = 1500) {
   const url = (await envOrVault("PROMETHEUS_URL")).replace(/\/$/, "");
   if (!url) throw new Error("Prometheus is not connected");
-  const headers: Record<string, string> = { ...cfHeaders() };
   const res = await fetch(`${url}/api/v1/query?query=${encodeURIComponent(expr)}`, {
-    headers,
     signal: AbortSignal.timeout(timeoutMs),
   });
   if (!res.ok) throw new Error(`Prometheus ${res.status}`);
@@ -161,39 +305,8 @@ export async function queryPrometheus(expr: string, timeoutMs = 1500) {
 }
 
 export async function searchLogs(container: string) {
-  const url = (await envOrVault("GRAFANA_LOGS_URL")).replace(/\/$/, "");
-  const user = await envOrVault("GRAFANA_LOGS_USER");
-  const password = await envOrVault("GRAFANA_LOGS_PASSWORD");
-  if (!url) throw new Error("Grafana logs are not connected");
-  const headers: Record<string, string> = { ...cfHeaders() };
-  if (user && password) headers.authorization = basicAuth(user, password);
-  const name = safeName(container);
-  const query = `{container="${name}"}`;
-  const res = await fetch(`${url}/loki/api/v1/query_range?query=${encodeURIComponent(query)}&limit=50`, {
-    headers,
-    signal: AbortSignal.timeout(8000),
-  });
-  if (!res.ok) throw new Error(`Loki ${res.status}`);
-  const data = (await res.json()) as { data?: { result?: { values?: string[][] }[] } };
-  const lines = (data.data?.result || []).flatMap((s) => (s.values || []).map((v) => redact(v[1] || ""))).slice(0, 8);
-  return lines;
-}
-
-/** Container names Loki already knows. Empty when Grafana logs are not configured. */
-async function discoverFromLoki(): Promise<string[]> {
-  const url = (await envOrVault("GRAFANA_LOGS_URL")).replace(/\/$/, "");
-  if (!url) return [];
-  const user = await envOrVault("GRAFANA_LOGS_USER");
-  const password = await envOrVault("GRAFANA_LOGS_PASSWORD");
-  const headers: Record<string, string> = { ...cfHeaders() };
-  if (user && password) headers.authorization = basicAuth(user, password);
-  const res = await fetch(`${url}/loki/api/v1/label/container/values`, {
-    headers,
-    signal: AbortSignal.timeout(1500),
-  });
-  if (!res.ok) return [];
-  const data = (await res.json()) as { data?: string[] };
-  return (data.data || []).filter((name) => /^[a-zA-Z0-9._-]{2,80}$/.test(name));
+  const found = await searchGrafanaLogs(container);
+  return found.lines;
 }
 
 type GrafanaServerList = { servers: string[]; connected: boolean; detail: string };
@@ -221,7 +334,7 @@ async function grafanaMetricsClient() {
   if (!url) return null;
   const user = await envOrVault("GRAFANA_METRICS_USER");
   const password = await envOrVault("GRAFANA_METRICS_PASSWORD");
-  const headers: Record<string, string> = { accept: "application/json", ...cfHeaders() };
+  const headers: Record<string, string> = { accept: "application/json" };
   if (user && password) headers.authorization = basicAuth(user, password);
   else if (password) headers.authorization = `Bearer ${password}`;
   return { url, headers };
@@ -276,7 +389,7 @@ async function liveLabelValues(grafanaUrl: string, headers: Record<string, strin
   const prometheus =
     (await integrationUrl("prometheusUrl", ["PROMETHEUS_URL"])) || (await envOrVault("PROMETHEUS_URL")).replace(/\/$/, "");
   if (prometheus) {
-    const promHeaders: Record<string, string> = { accept: "application/json", ...cfHeaders() };
+    const promHeaders: Record<string, string> = { accept: "application/json" };
     targets.push({ url: `${prometheus}/api/v1/label/${encodeURIComponent(label)}/values`, headers: promHeaders });
   }
   const found: string[] = [];
@@ -406,18 +519,7 @@ export async function listGrafanaServers(): Promise<GrafanaServerList> {
 }
 
 export async function queryGrafana(expr: string) {
-  const url = (await envOrVault("GRAFANA_METRICS_URL")).replace(/\/$/, "");
-  const user = await envOrVault("GRAFANA_METRICS_USER");
-  const password = await envOrVault("GRAFANA_METRICS_PASSWORD");
-  if (!url) throw new Error("Grafana metrics are not connected");
-  const headers: Record<string, string> = { ...cfHeaders() };
-  if (user && password) headers.authorization = basicAuth(user, password);
-  const res = await fetch(`${url}/api/v1/query?query=${encodeURIComponent(expr)}`, {
-    headers,
-    signal: AbortSignal.timeout(8000),
-  });
-  if (!res.ok) throw new Error(`Grafana ${res.status}`);
-  const data = (await res.json()) as { data?: { result?: { value?: [number, string] }[] } };
+  const data = await queryGrafanaSeries(expr);
   const n = data.data?.result?.length || 0;
   const latest = data.data?.result?.[0]?.value?.[1];
   return n ? `Grafana returned ${n} series${latest != null ? `, latest ${latest}` : ""}.` : "Grafana returned no series for this query.";
@@ -441,14 +543,14 @@ export async function azureResourceHealth() {
 }
 
 /** Read-only SSH. The remote command is fixed; only the sanitized unit name changes. */
-function sshExec(host: string, username: string, privateKey: string, command: string) {
+function sshExec(host: string, username: string, privateKey: string, command: string, timeoutMs = 12000) {
   const key = privateKey.includes("\\n") ? privateKey.replace(/\\n/g, "\n") : privateKey;
   return new Promise<string>((resolve, reject) => {
     const conn = new Client();
     const timer = setTimeout(() => {
       conn.end();
       reject(new Error("SSH timed out"));
-    }, 12000);
+    }, timeoutMs);
     let out = "";
     conn
       .on("ready", () => {
@@ -493,11 +595,10 @@ function sshExec(host: string, username: string, privateKey: string, command: st
   });
 }
 
-export async function vmReadStatus(service: string) {
-  const host = await envOrVault("VM_TEST_HOST");
-  const pem = await envOrVault("VM_TEST_PEM", "vm-test-pem");
-  const user = (await envOrVault("VM_TEST_USER")) || "azureuser";
-  if (!host || !pem) throw new Error("VM host or key is not configured, so this check stays unmonitored");
+export async function vmReadStatus(service: string, machineId = "") {
+  const opened = await openMachine(machineId, service);
+  if (!opened.ok) throw new Error(opened.summary);
+  const { host, pem, user } = opened;
   const unit = safeName(service);
   // Status, container list, and the last journal lines. No restarts and no writes.
   const remote = `systemctl is-active ${unit} || true; docker ps -a --filter name=${unit} --format '{{.Names}} {{.Status}}' || true; journalctl -u ${unit} -n 15 --no-pager || true`;
@@ -505,32 +606,496 @@ export async function vmReadStatus(service: string) {
   return output || "(no output)";
 }
 
-export async function jenkinsGetJob(job: string) {
-  const { url, user, token } = await jenkinsAuth();
-  if (!url || !token) throw new Error("Jenkins is not connected");
-  const path = job.split("/").map((p) => `job/${encodeURIComponent(p)}`).join("/");
-  const res = await fetch(`${url}/${path}/api/json?tree=name,lastBuild[number,result,url]`, {
-    headers: { authorization: basicAuth(user, token), ...cfHeaders() },
-  });
-  if (!res.ok) throw new Error(`Jenkins job ${res.status}`);
-  return res.json() as Promise<{ name?: string; lastBuild?: { number: number; result: string; url: string } }>;
+/** Status codes stay out of the report. The sentence says what the operator can do. */
+function jenkinsRefusal(status: number) {
+  if (status === 401 || status === 403) return "Jenkins did not accept the console sign-in, so the deploy was not started.";
+  if (status === 404) return "That staging pipeline was not found, so nothing was deployed.";
+  return "Jenkins did not start the pipeline, so nothing was deployed.";
 }
 
-export async function jenkinsBuild(job: string, live: boolean) {
-  const { url, user, token } = await jenkinsAuth();
-  if (!url || !token) throw new Error("Jenkins is not connected");
-  const info = await jenkinsGetJob(job);
-  if (!live) return { summary: `Shadow: would trigger ${job}. Last build ${info.lastBuild?.number ?? "none"} ${info.lastBuild?.result || ""}`.trim() };
-  const path = job.split("/").map((p) => `job/${encodeURIComponent(p)}`).join("/");
-  const crumbRes = await fetch(`${url}/crumbIssuer/api/json`, { headers: { authorization: basicAuth(user, token), ...cfHeaders() } });
-  const headers: Record<string, string> = { authorization: basicAuth(user, token), ...cfHeaders() };
-  if (crumbRes.ok) {
+/** software-stack-pipelines is a Jenkins view. A folder URL for that prefix does not exist. */
+function jenkinsPathCandidates(job: string) {
+  const parts = job.split("/").filter(Boolean);
+  if (parts.length <= 1) return [`job/${encodeURIComponent(parts[0] || job)}`];
+  const leaf = parts[parts.length - 1];
+  const folder = parts.map((part) => `job/${encodeURIComponent(part)}`).join("/");
+  const view = `view/${encodeURIComponent(parts[0])}/job/${encodeURIComponent(leaf)}`;
+  const root = `job/${encodeURIComponent(leaf)}`;
+  return [folder, view, root];
+}
+
+const jenkinsPathCache = new Map<string, string>();
+
+/** The first Jenkins path that actually contains this job. A 404 tries the view, then the root job. */
+async function jenkinsLocate(session: JenkinsSession, job: string) {
+  const cached = jenkinsPathCache.get(job);
+  const candidates = cached ? [cached, ...jenkinsPathCandidates(job).filter((path) => path !== cached)] : jenkinsPathCandidates(job);
+  let lastStatus = 404;
+  for (const path of candidates) {
+    const res = await fetch(`${session.url}/${path}/api/json?tree=name,lastBuild[number,result,url],property[parameterDefinitions[name,choices,defaultParameterValue[value]]]`, {
+      headers: { authorization: basicAuth(session.user, session.secret) },
+      signal: AbortSignal.timeout(8000),
+    }).catch(() => null);
+    if (!res) continue;
+    lastStatus = res.status;
+    if (res.ok) {
+      jenkinsPathCache.set(job, path);
+      return { path, res };
+    }
+    if (res.status !== 404) return { error: jenkinsRefusal(res.status) };
+  }
+  return { error: jenkinsRefusal(lastStatus) };
+}
+
+export async function jenkinsGetJob(job: string) {
+  const session = await jenkinsSession();
+  if ("refusal" in session) throw new Error(session.refusal);
+  const located = await jenkinsLocate(session, job);
+  if ("error" in located) throw new Error(located.error);
+  return located.res.json() as Promise<{ name?: string; lastBuild?: { number: number; result: string; url: string } }>;
+}
+
+const jenkinsNameCache = { at: 0, names: [] as string[] };
+
+/** Nested Jenkins job names. A refused login returns an empty list and does not invent names. */
+export async function jenkinsJobNames() {
+  if (Date.now() - jenkinsNameCache.at < 60_000 && jenkinsNameCache.names.length) return jenkinsNameCache.names;
+  const session = await jenkinsSession();
+  const names: string[] = [];
+  if (!("refusal" in session)) {
+    const walk = async (path: string, prefix: string, depth: number) => {
+      if (depth > 3) return;
+      const res = await fetch(`${session.url}/${path}api/json?tree=jobs[name,_class]`, {
+        headers: { authorization: basicAuth(session.user, session.secret) },
+        signal: AbortSignal.timeout(8000),
+      }).catch(() => null);
+      if (!res?.ok) return;
+      const data = (await res.json()) as { jobs?: { name?: string; _class?: string }[] };
+      for (const job of data.jobs || []) {
+        const name = job.name || "";
+        if (!name) continue;
+        const full = prefix ? `${prefix}/${name}` : name;
+        if ((job._class || "").includes("Folder")) {
+          await walk(`${path}job/${encodeURIComponent(name)}/`, full, depth + 1);
+        } else {
+          names.push(full);
+        }
+      }
+    };
+    await walk("", "", 0);
+  }
+  jenkinsNameCache.at = Date.now();
+  jenkinsNameCache.names = names;
+  return names;
+}
+
+/** Job names, or a plain reason the list could not be read. An empty list is not a missing service. */
+export async function jenkinsCatalog(): Promise<{ names: string[]; refusal: string }> {
+  const session = await jenkinsSession();
+  if ("refusal" in session) return { names: [], refusal: session.refusal };
+  const names = await jenkinsJobNames();
+  return { names, refusal: "" };
+}
+
+const BLOCKED_COMMAND = /rm\s+-rf\s+\/|mkfs|shutdown|reboot|poweroff|curl[^|\n]*\|\s*(?:sh|bash)|wget[^|\n]*\|\s*(?:sh|bash)|dd\s+if=|>\s*\/dev\/|chmod\s+777|\.pem|id_rsa|id_ed25519|\.env/i;
+const STARTS_CONSUMER = /\bdocker\s+run\b|\bdocker\s+compose\s+up\b|\bdocker-compose\s+up\b/i;
+
+function unescapeXml(value: string) {
+  return value
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'");
+}
+
+/** Shell blocks from a Jenkins config. The raw file is not stored. */
+export function shellCommands(config: string) {
+  const found: string[] = [];
+  const blocks = config.matchAll(/<command>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/command>/g);
+  for (const match of blocks) {
+    const command = unescapeXml(match[1] || "").trim();
+    if (command && !found.includes(command)) found.push(command);
+  }
+  if (!found.length) {
+    const scripts = config.matchAll(/sh\s+'''([\s\S]*?)'''|sh\s+"""([\s\S]*?)"""/g);
+    for (const match of scripts) {
+      const command = (match[1] || match[2] || "").trim();
+      if (command && !found.includes(command)) found.push(command);
+    }
+  }
+  return found.slice(0, 20);
+}
+
+/** Docker run lines from a job. A build or echo does not count, and blocked commands are dropped. */
+export function consumerRunCommands(config: string) {
+  return shellCommands(config).filter((command) => STARTS_CONSUMER.test(command) && !BLOCKED_COMMAND.test(command));
+}
+
+/** Run commands from one Jenkins job. An empty list means the running container is the source. */
+export async function jenkinsConsumerCommands(job: string) {
+  const session = await jenkinsSession();
+  if ("refusal" in session || !job) return [];
+  const located = await jenkinsLocate(session, job);
+  if ("error" in located) return [];
+  const res = await fetch(`${session.url}/${located.path}/config.xml`, {
+    headers: { authorization: basicAuth(session.user, session.secret) },
+    signal: AbortSignal.timeout(8000),
+  }).catch(() => null);
+  if (!res?.ok) return [];
+  return consumerRunCommands(await res.text());
+}
+
+/** A Jenkins job whose name contains this service. Empty when the list has no such job. */
+export function jobForService(service: string, jobs: string[]) {
+  const whole = service.toLowerCase().replace(/[^a-z0-9]/g, "");
+  if (whole.length < 4) return "";
+  let best = "";
+  for (const job of jobs) {
+    const compact = job.toLowerCase().replace(/[^a-z0-9]/g, "");
+    if (!compact.includes(whole)) continue;
+    if (!best || job.length < best.length) best = job;
+  }
+  return best;
+}
+
+type JenkinsParameter = {
+  name?: string;
+  choices?: string[];
+  defaultParameterValue?: { value?: string | boolean | number | null };
+};
+
+/** Staging jobs offer Build & Deploy and Deploy Last Build. A staging run always takes Build & Deploy. */
+function parameterValue(job: string, parameter: JenkinsParameter) {
+  const staging = /dev-deploy|staging-deploy/i.test(job);
+  if (staging) {
+    const buildAndDeploy = (parameter.choices || []).find((choice) => /build\s*(?:&|and)\s*deploy/i.test(choice));
+    if (buildAndDeploy) return buildAndDeploy;
+  }
+  const value = parameter.defaultParameterValue?.value;
+  if (value == null || value === "") return "";
+  return String(value);
+}
+
+/** A parameterized job rejects POST /build. Staging ACTION is Build & Deploy, not Build alone. */
+function jenkinsParameterBody(job: string, properties: { parameterDefinitions?: JenkinsParameter[] }[] | undefined) {
+  const body = new URLSearchParams();
+  for (const property of properties || []) {
+    for (const parameter of property.parameterDefinitions || []) {
+      const value = parameterValue(job, parameter);
+      if (!parameter.name || !value) continue;
+      body.set(parameter.name, value);
+    }
+  }
+  return body;
+}
+
+type BuildUpdate = { summary: string; percent: number };
+
+function sleep(ms: number) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function jenkinsRead(session: JenkinsSession, target: string) {
+  const url = target.startsWith("http") ? target : `${session.url}/${target.replace(/^\//, "")}`;
+  return fetch(url, {
+    headers: { authorization: basicAuth(session.user, session.secret) },
+    signal: AbortSignal.timeout(15000),
+  }).catch(() => null);
+}
+
+/** The tail of a failed console, with secrets removed. It is classified, never executed. */
+async function consoleTail(session: JenkinsSession, path: string, number: number) {
+  const res = await jenkinsRead(session, `${path}/${number}/consoleText`);
+  if (!res?.ok) return "Jenkins did not return the build log.";
+  const lines = (await res.text()).split("\n").map((line) => line.trim()).filter(Boolean);
+  return redactSecrets(lines.slice(-180).join("\n")).slice(0, 12000);
+}
+
+function escapeXml(value: string) {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&apos;");
+}
+
+/** The pipeline script inside a job config. Credentials in the rest of the file stay untouched. */
+function extractPipelineScript(xml: string) {
+  const cdata = xml.match(/<script><!\[CDATA\[([\s\S]*?)\]\]><\/script>/);
+  if (cdata) return { script: cdata[1], mode: "cdata" as const };
+  const text = xml.match(/<script>([\s\S]*?)<\/script>/);
+  if (!text) return null;
+  return { script: unescapeXml(text[1]), mode: "text" as const };
+}
+
+function replacePipelineScript(xml: string, script: string) {
+  if (xml.includes("<script><![CDATA[")) {
+    if (script.includes("]]>")) return "";
+    return xml.replace(/<script><!\[CDATA\[[\s\S]*?\]\]><\/script>/, `<script><![CDATA[${script}]]></script>`);
+  }
+  return xml.replace(/<script>[\s\S]*?<\/script>/, `<script>${escapeXml(script)}</script>`);
+}
+
+async function readPipelineScript(session: JenkinsSession, path: string) {
+  const res = await jenkinsRead(session, `${path}/config.xml`);
+  if (!res?.ok) return { xml: "", script: "" };
+  const xml = await res.text();
+  return { xml, script: extractPipelineScript(xml)?.script || "" };
+}
+
+/** Write the script back only when the edit is still a pipeline. The job is not saved otherwise. */
+async function savePipelineScript(session: JenkinsSession, path: string, xml: string, script: string) {
+  if (!script.includes("pipeline") || !xml.includes("<script")) return false;
+  const next = replacePipelineScript(xml, script);
+  if (!next || next === xml) return false;
+  const crumbRes = await jenkinsRead(session, "crumbIssuer/api/json");
+  const headers: Record<string, string> = {
+    authorization: basicAuth(session.user, session.secret),
+    "content-type": "application/xml",
+  };
+  if (crumbRes?.ok) {
     const crumb = (await crumbRes.json()) as { crumb: string; crumbRequestField: string };
     headers[crumb.crumbRequestField] = crumb.crumb;
   }
-  const res = await fetch(`${url}/${path}/build`, { method: "POST", headers });
-  if (!res.ok && res.status !== 201) throw new Error(`Jenkins build ${res.status}`);
-  return { summary: `Triggered ${job}` };
+  const res = await fetch(`${session.url}/${path}/config.xml`, {
+    method: "POST",
+    headers,
+    body: next,
+    redirect: "manual",
+  }).catch(() => null);
+  return !!res && [200, 201, 302, 303].includes(res.status);
+}
+
+/** Key for the staging app VM. Production keys are not used for a staging repair. */
+function stagingPem(job: string, script: string) {
+  const metantz = /metantz/i.test(`${job}\n${script}`);
+  const file = metantz ? "metantz-test-app-server_key.pem" : "sprouts_test_app_key.pem";
+  return { file, pem: readMachinePem(file) };
+}
+
+/**
+ * Run one allowlisted repair on the VM named in the pipeline.
+ * The console line is not sent to the shell.
+ */
+async function repairOnVm(job: string, script: string, repair: VmRepair) {
+  const target = deployTarget(script);
+  const key = stagingPem(job, script);
+  if (!target) return { ok: false, note: "The pipeline script has no SSH host, so the VM was not changed." };
+  if (!key.pem) return { ok: false, note: `The key file ${key.file} is not in the creds folder, so ${target.host} was not changed.` };
+  try {
+    if (repair.action === "free-port") {
+      const listing = await sshExec(target.host, target.user, key.pem, "docker ps --format '{{.Names}}|{{.Ports}}'", 20000);
+      const name = containerOnPort(listing, repair.port, script);
+      if (!name) {
+        return { ok: false, note: `Port ${repair.port} is not held by this service, so no container was removed.` };
+      }
+      const output = await sshExec(target.host, target.user, key.pem, `docker rm -f ${name} && echo __DONE__`, 20000);
+      if (!output.includes("__DONE__")) return { ok: false, note: `Could not remove ${name} on ${target.host}.` };
+      return { ok: true, note: `Signed in to ${target.host} and removed ${name}, which was using port ${repair.port}.` };
+    }
+    const command = vmRepairCommand(repair, script);
+    if (!command) return { ok: false, note: "That console line did not name a container this pipeline owns, so the VM was not changed." };
+    const output = await sshExec(target.host, target.user, key.pem, command, 20000);
+    if (!output.includes("__DONE__")) return { ok: false, note: `The repair on ${target.host} did not finish.` };
+    if (repair.action === "remove-container") return { ok: true, note: `Signed in to ${target.host} and removed ${repair.name}.` };
+    if (repair.action === "start-docker") return { ok: true, note: `Signed in to ${target.host} and started Docker.` };
+    if (repair.action === "prune") return { ok: true, note: `Signed in to ${target.host} and cleared unused Docker images to free disk space.` };
+    if (repair.action === "create-network") return { ok: true, note: `Signed in to ${target.host} and created the ${repair.name} network.` };
+    const names = serviceContainers(script).join(" and ");
+    return { ok: true, note: `Signed in to ${target.host} and removed ${names}.` };
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : "SSH did not connect";
+    return { ok: false, note: `Could not sign in to ${target.host}. ${reason}.` };
+  }
+}
+
+/**
+ * Stay with one queued build until Jenkins records a result.
+ * The report is not written from the queue acceptance alone.
+ */
+async function followBuild(
+  session: JenkinsSession,
+  path: string,
+  location: string,
+  label: string,
+  previousNumber: number,
+  onProgress?: (update: BuildUpdate) => void,
+) {
+  const started = Date.now();
+  let number = 0;
+  let queue = location;
+  let lastSummary = "";
+  let lastEmit = 0;
+  // The bar should move, without a new chat line on every poll.
+  const report = (summary: string, percent: number) => {
+    const now = Date.now();
+    if (summary === lastSummary && now - lastEmit < 15000) return;
+    lastSummary = summary;
+    lastEmit = now;
+    onProgress?.({ summary, percent });
+  };
+  while (Date.now() - started < 40 * 60 * 1000) {
+    if (!number && queue) {
+      const queued = await jenkinsRead(session, queue.endsWith("api/json") ? queue : `${queue.replace(/\/$/, "")}/api/json`);
+      const item = queued?.ok ? ((await queued.json()) as { executable?: { number?: number }; cancelled?: boolean }) : null;
+      if (item?.cancelled) return { ok: false, summary: `${label} Jenkins cancelled the queued build.`, signature: "cancelled", number: 0, consoleText: "" };
+      if (item?.executable?.number) number = item.executable.number;
+      else report(`${label} Waiting in the Jenkins queue.`, 8);
+    }
+    if (!number) {
+      const last = await jenkinsRead(session, `${path}/lastBuild/api/json?tree=number,building`);
+      const body = last?.ok ? ((await last.json()) as { number?: number; building?: boolean }) : null;
+      if (body?.number && body.number > previousNumber) number = body.number;
+    }
+    if (number) {
+      const current = await jenkinsRead(session, `${path}/${number}/api/json?tree=result,building,estimatedDuration`);
+      const build = current?.ok
+        ? ((await current.json()) as { result?: string | null; building?: boolean; estimatedDuration?: number })
+        : null;
+      if (build?.building) {
+        const estimate = Number(build.estimatedDuration) || 0;
+        const elapsed = Date.now() - started;
+        const percent = estimate > 0 ? Math.min(90, Math.max(12, Math.round((elapsed / estimate) * 100))) : Math.min(85, 15 + Math.round(elapsed / 8000));
+        report(`${label} Build #${number} is running.`, percent);
+      } else if (build && build.building === false && build.result) {
+        if (build.result === "SUCCESS") {
+          return { ok: true, summary: `Build ${number} completed successfully.`, signature: "SUCCESS", number, consoleText: "" };
+        }
+        const consoleText = await consoleTail(session, path, number);
+        const reason = consoleText.split("\n").map((line) => line.trim()).filter(Boolean).reverse().find((line) => /error|failed|exception|failure|not found|already in use|allocated|no space|daemon/i.test(line)) || "The build stopped without a console line.";
+        return {
+          ok: false,
+          summary: `Build ${number} stopped. ${reason.replace(/\s+/g, " ").slice(0, 240)}`,
+          signature: reason.slice(0, 240),
+          number,
+          consoleText,
+        };
+      }
+    }
+    await sleep(4000);
+  }
+  return { ok: false, summary: `${label} The pipeline was still running after 40 minutes.`, signature: "timeout", number, consoleText: "" };
+}
+
+export async function jenkinsBuild(job: string, live: boolean, onProgress?: (update: BuildUpdate) => void) {
+  const session = await jenkinsSession();
+  if ("refusal" in session) throw new Error(session.refusal);
+  const located = await jenkinsLocate(session, job);
+  if ("error" in located) throw new Error(located.error);
+  const info = (await located.res.json()) as {
+    lastBuild?: { number: number; result: string };
+    property?: { parameterDefinitions?: JenkinsParameter[] }[];
+  };
+  const parameters = jenkinsParameterBody(job, info.property);
+  const submitted = [...parameters.entries()].map(([name, value]) => `${name}=${value}`).join(", ");
+  const label = submitted ? `${job} (${submitted})` : job;
+  if (!live) {
+    return {
+      ok: true,
+      summary: `Shadow: would trigger ${label}. Last build ${info.lastBuild?.number ?? "none"} ${info.lastBuild?.result || ""}`.trim(),
+    };
+  }
+  const path = located.path;
+  const repairable = isStagingDeployJob(job);
+  let loaded = repairable ? await readPipelineScript(session, path) : { xml: "", script: "" };
+  const notes: string[] = [];
+  let floor = info.lastBuild?.number || 0;
+  let previous = "";
+  // A staging failure is fixed, then the pipeline is started again. The same error after a fix stops the loop.
+  const attempts = repairable ? 4 : 3;
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    const crumbRes = await jenkinsRead(session, "crumbIssuer/api/json");
+    const headers: Record<string, string> = { authorization: basicAuth(session.user, session.secret) };
+    if (crumbRes?.ok) {
+      const crumb = (await crumbRes.json()) as { crumb: string; crumbRequestField: string };
+      headers[crumb.crumbRequestField] = crumb.crumb;
+    }
+    const endpoint = parameters.size ? "buildWithParameters" : "build";
+    if (parameters.size) headers["content-type"] = "application/x-www-form-urlencoded";
+    const res = await fetch(`${session.url}/${path}/${endpoint}`, {
+      method: "POST",
+      headers,
+      body: parameters.size ? parameters : undefined,
+      redirect: "manual",
+    }).catch(() => null);
+    if (!res || ![200, 201, 302, 303].includes(res.status)) {
+      const summary = jenkinsRefusal(res?.status || 0);
+      notes.push(summary);
+      if (attempt === attempts) return { ok: false, summary: notes.join(" ") };
+      onProgress?.({ summary: `${summary} Starting it again.`, percent: 5 });
+      continue;
+    }
+    const watched = await followBuild(session, path, res.headers.get("location") || "", label, floor, onProgress);
+    if (watched.number) floor = watched.number;
+    if (watched.ok) {
+      notes.push(watched.summary);
+      return { ok: true, summary: notes.join(" ") };
+    }
+    notes.push(watched.summary);
+    if (!repairable) {
+      if (watched.signature && watched.signature === previous) {
+        return { ok: false, summary: `${watched.summary} The same failure came back, so it was not queued again.` };
+      }
+      previous = watched.signature;
+      if (attempt < attempts) onProgress?.({ summary: `${watched.summary} Starting Build & Deploy again.`, percent: 5 });
+      continue;
+    }
+    if (watched.signature && watched.signature === previous) {
+      notes.push("The same failure came back after that fix, so it was not started again.");
+      return { ok: false, summary: notes.join(" ") };
+    }
+    previous = watched.signature;
+    // The last attempt has no following deploy, so there is nothing to repair for.
+    if (attempt === attempts) {
+      notes.push("The pipeline was started four times and still did not succeed, so it was stopped.");
+      return { ok: false, summary: notes.join(" ") };
+    }
+    const repair = classifyDeployFailure(watched.consoleText, loaded.script);
+    const fixed = await applyDeployRepair(session, path, job, loaded, repair, onProgress);
+    loaded = fixed.loaded;
+    notes.push(fixed.note);
+    if (!fixed.ok) return { ok: false, summary: notes.join(" ") };
+    const again = "Started the pipeline again with Build & Deploy.";
+    notes.push(again);
+    onProgress?.({ summary: again, percent: 8 });
+  }
+  return { ok: false, summary: notes.join(" ") || `${label} did not complete successfully.` };
+}
+
+/** Fix the script in Jenkins, or the VM named by that script, before the next deploy. */
+async function applyDeployRepair(
+  session: JenkinsSession,
+  path: string,
+  job: string,
+  loaded: { xml: string; script: string },
+  repair: DeployRepair | null,
+  onProgress?: (update: BuildUpdate) => void,
+) {
+  if (!repair) {
+    return {
+      ok: false,
+      loaded,
+      note: "The console did not show a script line or a VM fault that can be fixed safely, so it was not started again.",
+    };
+  }
+  if (repair.kind === "script") {
+    if (!repair.from) {
+      return { ok: false, loaded, note: "The pipeline script has an error that cannot be edited safely, so it was not changed." };
+    }
+    const next = applyScriptRepair(loaded.script, repair);
+    if (next === loaded.script) {
+      return { ok: false, loaded, note: "The pipeline script was not changed." };
+    }
+    onProgress?.({ summary: `The pipeline script says ${repair.from}. Updating it to ${repair.to}, then deploying again.`, percent: 6 });
+    const saved = await savePipelineScript(session, path, loaded.xml, next);
+    if (!saved) return { ok: false, loaded, note: "The pipeline script could not be saved, so it was not started again." };
+    return { ok: true, loaded: { xml: replacePipelineScript(loaded.xml, next), script: next }, note: `Updated the pipeline script, replacing ${repair.from} with ${repair.to}.` };
+  }
+  onProgress?.({ summary: `${repair.detail} Fixing that on the VM, then deploying again.`, percent: 6 });
+  const repaired = await repairOnVm(job, loaded.script, repair);
+  return { ok: repaired.ok, loaded, note: repaired.note };
 }
 
 export async function azureCost(month: string) {
@@ -572,12 +1137,65 @@ export async function acrTags(repo: string) {
   return { summary: `Tags: ${names.slice(0, 12).join(", ") || "(none)"}` };
 }
 
-export async function executeStep(step: Step, liveWrites: boolean): Promise<{ ok: boolean; summary: string }> {
+/** Read the running container, or start a second one from that image. Ports and env values stay on the VM. */
+async function vmContainerStep(step: Step, live: boolean): Promise<{ ok: boolean; summary: string }> {
+  const service = safeName(step.args?.service || "");
+  const opened = await openMachine(step.args?.machine || "", service);
+  if (!opened.ok) return { ok: false, summary: opened.summary };
+  const listed = await sshExec(opened.host, opened.user, opened.pem, "docker ps -a --format '{{.Names}}|{{.Image}}'");
+  const rows = listed.split("\n").map((line) => line.trim()).filter(Boolean);
+  const hit = rows.find((line) => line.toLowerCase().includes(service.toLowerCase()));
+  if (!hit) {
+    return {
+      ok: false,
+      summary: `Signed in to ${opened.machine.id} as ${opened.user} with ${opened.machine.pem}. No container named ${service} is on that VM, so a second one was not started.`,
+    };
+  }
+  const [name, image] = hit.split("|");
+  const safeImage = /^[a-zA-Z0-9._/:@-]+$/.test(image || "") ? image : "";
+  const inspect = await sshExec(
+    opened.host,
+    opened.user,
+    opened.pem,
+    `docker inspect --format '{{.HostConfig.NetworkMode}} {{.HostConfig.RestartPolicy.Name}}' ${name}`,
+  );
+  const [network, restart] = inspect.split(/\s+/);
+  const net = /^[a-zA-Z0-9._-]+$/.test(network || "") ? network : "bridge";
+  const policy = /^[a-z-]+$/.test(restart || "") ? restart : "unless-stopped";
+  if (step.tool === "vm.inspect") {
+    return {
+      ok: true,
+      summary: `Signed in to ${opened.machine.id} as ${opened.user} with ${opened.machine.pem}. ${name} uses ${safeImage || "its current image"} on network ${net}.`,
+    };
+  }
+  if (!safeImage || !/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(name || "")) {
+    return { ok: false, summary: `The container on ${opened.machine.id} could not be copied safely, so a second one was not started.` };
+  }
+  const dest = `${name}-2`;
+  if (!live) {
+    return { ok: true, summary: `Would start ${dest} from ${safeImage} on ${opened.machine.id}. Host ports and environment values are not copied.` };
+  }
+  const output = await sshExec(
+    opened.host,
+    opened.user,
+    opened.pem,
+    `docker run -d --name ${dest} --network ${net} --restart ${policy} ${safeImage}`,
+  );
+  return { ok: true, summary: `Started ${dest} on ${opened.machine.id} from ${safeImage}. ${output}`.slice(0, 500) };
+}
+
+export async function executeStep(
+  step: Step,
+  liveWrites: boolean,
+  onProgress?: (update: { summary: string; percent: number }) => void,
+): Promise<{ ok: boolean; summary: string }> {
   const write = step.tier !== "T0";
   try {
+    if (step.tool === "plan.hold") {
+      return { ok: false, summary: step.args?.message || "Stopped before any deploy." };
+    }
     if (step.tool === "jenkins.build") {
-      const result = await jenkinsBuild(step.job || "", liveWrites && write);
-      return { ok: true, summary: result.summary };
+      return jenkinsBuild(step.job || "", liveWrites && write, onProgress);
     }
     if (step.tool === "jenkins.set_tag" || step.tool === "jenkins.create_job") {
       if (!liveWrites && write) return { ok: true, summary: `Shadow: skipped ${step.tool} on ${step.job}` };
@@ -586,49 +1204,39 @@ export async function executeStep(step: Step, liveWrites: boolean): Promise<{ ok
     }
     if (step.tool === "logs.search") {
       const name = safeName(step.args?.container || step.args?.service || "sptsbackend");
-      const lines = await searchLogs(name);
-      const sample = lines.slice(0, 3).filter(Boolean).join(" | ");
+      const found = await searchGrafanaLogs(name);
+      const sample = found.lines.slice(0, 3).filter(Boolean).join(" | ");
       return {
         ok: true,
-        summary: lines.length ? `${lines.length} recent Loki lines for ${name}. ${sample}` : `Loki returned no recent lines for ${name}.`,
+        summary: found.lines.length
+          ? `Grafana logs for ${found.containers.join(", ")}: ${found.lines.length} lines. ${sample}`
+          : `Grafana logs answered for ${found.containers.join(", ")} and returned no lines in the last 3 hours.`,
       };
     }
     if (step.tool === "obs.service_health") {
       // Same reading the Service health tab uses. Nothing is loaded from a stored report.
       const name = safeName(step.args?.service || "sptsbackend");
       const board = await liveHealth();
-      const tile = board.services.find((service) => service.name === name);
-      const status = tile?.status || "unmonitored";
-      return { ok: true, summary: `Health endpoint: ${name} is ${status}.` };
+      const matched = containerCandidates(name, board.services.map((service) => service.name));
+      const tiles = board.services.filter((service) => matched.includes(service.name));
+      if (!tiles.length) return { ok: true, summary: `Health endpoint: ${name} is unmonitored.` };
+      const status = tiles.some((service) => service.status !== "healthy") ? "degraded" : "healthy";
+      return { ok: true, summary: `Health endpoint: ${name} matches ${tiles.map((service) => service.name).join(", ")} and is ${status}.` };
     }
     if (step.tool === "obs.verify_release") {
+      // This runs only after the Jenkins build has recorded SUCCESS. It reads that service's containers.
       const name = safeName(step.args?.service || "sptsbackend");
-      const q = "up";
-      const data = await queryPrometheus(q, 8000);
-      const rows = data.data?.result || [];
-      if (!rows.length) return { ok: true, summary: `Prometheus has no target for ${name}, so it stays unmonitored.` };
-      const up = rows.some((row) => row.value?.[1] === "1");
-      const down = rows.some((row) => row.value?.[1] !== "1");
-      if (down && !up) return { ok: true, summary: `${name} is not healthy. Prometheus up is 0.` };
-      if (down && up) return { ok: true, summary: `${name} is mixed. Some Prometheus targets are up and some are down.` };
-      return { ok: true, summary: `${name} is healthy. Prometheus up is 1.` };
+      const reading = await readServiceSignals(name, "prometheus");
+      const down = /has no container series/i.test(reading);
+      return { ok: !down, summary: `After the pipeline completed. ${reading}` };
     }
     if (step.tool === "prom.query") {
       const name = safeName(step.args?.service || "sptsbackend");
-      const data = await queryPrometheus(`sum(rate(http_requests_total{job="${name}"}[5m]))`, 8000);
-      const rows = data.data?.result || [];
-      const latest = rows[0]?.value?.[1];
-      return {
-        ok: true,
-        summary: rows.length
-          ? `Prometheus request rate for ${name}: ${rows.length} series, latest ${latest}.`
-          : `Prometheus has no request-rate series for ${name}.`,
-      };
+      return { ok: true, summary: await readServiceSignals(name, "prometheus") };
     }
     if (step.tool === "grafana.query") {
       const name = safeName(step.args?.service || "sptsbackend");
-      const summary = await queryGrafana(`sum(rate(http_requests_total{job="${name}"}[5m]))`);
-      return { ok: true, summary };
+      return { ok: true, summary: await readServiceSignals(name, "grafana") };
     }
     if (step.tool === "azure.health") {
       return { ok: true, summary: await azureResourceHealth() };
@@ -647,16 +1255,80 @@ export async function executeStep(step: Step, liveWrites: boolean): Promise<{ ok
       if (!liveWrites && write) return { ok: true, summary: `Shadow: skipped ${step.tool}` };
       return { ok: true, summary: `${step.tool} authorized` };
     }
+    if (step.tool === "vm.containers") {
+      // Only the containers named in the prompt. docker stop/start/restart, never a remove.
+      const action = step.args?.action === "start" || step.args?.action === "restart" ? step.args.action : "stop";
+      const queries = (step.args?.targets || "").split("||").map((item) => item.trim()).filter(Boolean);
+      const opened = await openMachine(step.args?.machine || "", step.args?.service || "");
+      if (!opened.ok) return { ok: false, summary: opened.summary };
+      const where = machinePhrase(opened.machine.id);
+      const listed = await sshExec(opened.host, opened.user, opened.pem, "docker ps -a --format '{{.Names}}'", 20000);
+      const names = listed.split("\n").map((line) => line.trim()).filter((name) => /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(name));
+      const chosen: string[] = [];
+      const missing: string[] = [];
+      const ambiguous: string[] = [];
+      for (const query of queries) {
+        const hit = matchContainer(query, names);
+        if (hit.name && !chosen.includes(hit.name)) chosen.push(hit.name);
+        else if (hit.options.length) ambiguous.push(`${query} matches ${hit.options.join(", ")}`);
+        else missing.push(query);
+      }
+      if (!chosen.length) {
+        const why = ambiguous.length ? ambiguous.join(". ") : `None of ${queries.join(", ")} is on ${where}.`;
+        return { ok: false, summary: why };
+      }
+      if (!liveWrites || !write) {
+        return { ok: true, summary: `Would ${action} ${chosen.join(" and ")} on ${where}.` };
+      }
+      const remote = `docker ${action} ${chosen.join(" ")} && docker inspect --format '{{.Name}} {{.State.Status}}' ${chosen.join(" ")}`;
+      const output = await sshExec(opened.host, opened.user, opened.pem, remote, 30000);
+      const states = output
+        .split("\n")
+        .map((line) => line.replace(/^\//, "").trim())
+        .filter((line) => /\b(running|exited|created|dead|restarting)\b/.test(line));
+      const settled = (name: string) => {
+        const line = states.find((item) => item.startsWith(name + " ")) || "";
+        if (action === "stop") return /\b(exited|created|dead)\b/.test(line);
+        return /\brunning\b/.test(line);
+      };
+      const changed = chosen.filter(settled);
+      const stuck = chosen.filter((name) => !settled(name));
+      const extra = [
+        missing.length ? `Not on ${where}: ${missing.join(", ")}.` : "",
+        ambiguous.length ? `${ambiguous.join(". ")}.` : "",
+        stuck.length ? `Still not ${action === "stop" ? "stopped" : "running"}: ${stuck.join(", ")}.` : "",
+      ].filter(Boolean).join(" ");
+      const verb = action === "stop" ? "Stopped" : action === "start" ? "Started" : "Restarted";
+      const done = changed.length ? `${verb} ${changed.join(" and ")} on ${where}.` : `Could not ${action} ${chosen.join(" and ")} on ${where}.`;
+      return { ok: !missing.length && !ambiguous.length && !stuck.length, summary: `${done} ${extra}`.trim() };
+    }
     if (step.tool === "vm.status") {
       const name = safeName(step.args?.service || "sptsbackend");
-      const output = await vmReadStatus(name);
+      const output = await vmReadStatus(name, step.args?.machine || "");
       return { ok: true, summary: output };
     }
+    if (step.tool === "vm.inspect" || step.tool === "vm.clone") {
+      return await vmContainerStep(step, liveWrites && write);
+    }
+    if (step.tool === "vm.replay") {
+      // This command was taken from the Jenkins job. The running container is not read.
+      const command = step.args?.command || "";
+      if (!STARTS_CONSUMER.test(command) || BLOCKED_COMMAND.test(command)) {
+        return { ok: false, summary: "That Jenkins command does not start a consumer, so it was not run." };
+      }
+      const opened = await openMachine(step.args?.machine || "", step.args?.service || "");
+      if (!opened.ok) return { ok: false, summary: opened.summary };
+      if (!liveWrites || !write) {
+        return { ok: true, summary: `Would run the Jenkins command on ${opened.machine.id} as ${opened.user}.` };
+      }
+      const output = await sshExec(opened.host, opened.user, opened.pem, command);
+      return { ok: true, summary: `Ran the Jenkins command on ${opened.machine.id}. ${output}`.slice(0, 500) };
+    }
     if (step.tool.startsWith("vm.")) {
-      const host = await envOrVault("VM_TEST_HOST");
-      if (!host) throw new Error("VM host or key is not configured, so this check stays unmonitored");
-      if (!liveWrites && write) return { ok: true, summary: `Shadow: would run on ${host}` };
-      return { ok: true, summary: `VM ${host} ${step.tool}` };
+      const opened = await openMachine(step.args?.machine || "", step.args?.service || "");
+      if (!opened.ok) throw new Error(opened.summary);
+      if (!liveWrites && write) return { ok: true, summary: `Would run on ${opened.machine.id} as ${opened.user}. The key file is ${opened.machine.pem}.` };
+      return { ok: true, summary: `Signed in to ${opened.machine.id} as ${opened.user}.` };
     }
     if (step.tool === "report.render") {
       return { ok: true, summary: "Report rendered from live query results" };
@@ -725,8 +1397,10 @@ export function mentionedService(prompt: string): string | null {
   return null;
 }
 
-/** Pick the service named in the question, including ones Loki or Prometheus added later. */
+/** Pick the service named in the question. An unmatched question does not become sptsbackend. */
 export function namedService(prompt: string) {
+  const catalog = matchCatalog(prompt);
+  if (catalog) return catalog.name;
   const text = prompt.toLowerCase();
   const names = [...REGISTRY.map((svc) => svc.name), ...discovered].sort((a, b) => b.length - a.length);
   const hit = names.find((name) => text.includes(name.toLowerCase()));
@@ -735,8 +1409,8 @@ export function namedService(prompt: string) {
   if (text.includes("assessment") || text.includes("assesment")) return "assessment-service";
   if (text.includes("gtm")) return "sprouts-gtm-backend";
   if (text.includes("fraud")) return "frauddetection-cv";
-  if (text.includes("backend") || text.includes("spts")) return "sptsbackend";
-  return "sptsbackend";
+  if (text.includes("spts") || text.includes("sproutsbackend")) return "sptsbackend";
+  return "";
 }
 
 /** The command line shown in the investigation trace. It matches what the step actually runs. */
@@ -746,21 +1420,38 @@ export function commandFor(step: { tool: string; job?: string; args?: Record<str
     case "obs.service_health":
       return `prometheus query up{job="${service}"}`;
     case "logs.search":
-      return `loki query {container="${service}"} limit 50`;
+      return `grafana logs query {container matching ${service}} for the last 3 hours`;
     case "prom.query":
-      return `prometheus query sum(rate(http_requests_total{job="${service}"}[5m]))`;
+      return `prometheus query container cpu, memory, network, and host cpu, memory, disk for ${service}`;
     case "grafana.query":
-      return `grafana query sum(rate(http_requests_total{job="${service}"}[5m]))`;
+      return `grafana metrics query container cpu, memory, network, and host cpu, memory, disk for ${service}`;
     case "azure.health":
       return "azure GET resource health for the configured subscription";
     case "vm.status":
       return `ssh status: systemctl is-active ${service}; docker ps --filter name=${service}; journalctl -u ${service} -n 15`;
+    case "vm.containers": {
+      const action = step.args?.action || "stop";
+      const targets = (step.args?.targets || service).split("||").join(", ");
+      return `ssh ${step.args?.machine || "the VM"}: docker ${action} ${targets}`;
+    }
+    case "vm.inspect":
+      return `ssh docker ps and docker inspect for ${service}. Environment values are not copied.`;
+    case "vm.clone":
+      return `ssh docker run a second ${service} from the container already on that VM. Host ports are not copied.`;
+    case "vm.replay":
+      return `ssh on ${step.args?.machine || "the VM"}: the Jenkins run command for ${service}.`;
     default:
       return step.job ? `${step.tool} ${step.job}` : step.tool;
   }
 }
 
 const SERVICE_NAME = /^[a-zA-Z0-9._-]{2,80}$/;
+const RELEASE_ALIAS: Record<string, string> = {
+  sproutsbackend: "sptsbackend",
+  "sproutsbackend-consumers": "sptsbackend",
+  "assesment-service": "assessment-service",
+  "enrichment-service": "sprouts-enrichment",
+};
 const SKIP_CONTAINERS = new Set(["cadvisor", "promtail", "node-exporter"]);
 
 function safeInstance(value: string) {
@@ -789,24 +1480,184 @@ function instancePattern(env: string) {
 }
 
 let lokiUidCache: { at: number; uid: string } | null = null;
+let containerNameCache: { at: number; names: string[] } | null = null;
+let metricsUidCache: { at: number; url: string; uid: string; headers: Record<string, string> } | null = null;
 
-/** Loki is reached through the Grafana logs host, which is a Grafana server, not a raw Loki port. */
+const SKIP_SOURCE = /amaara|amara/i;
+
+type SeriesBody = { data?: { result?: { metric: Record<string, string>; value?: [number, string] }[] } };
+
+/** Loki is a datasource inside Grafana logs. The Grafana host does not serve /loki itself. */
 async function lokiProxy(path: string) {
   const url = (await envOrVault("GRAFANA_LOGS_URL")).replace(/\/$/, "");
   const user = await envOrVault("GRAFANA_LOGS_USER");
   const password = await envOrVault("GRAFANA_LOGS_PASSWORD");
   if (!url || !user || !password) return null;
-  const headers: Record<string, string> = { accept: "application/json", authorization: basicAuth(user, password), ...cfHeaders() };
+  const headers: Record<string, string> = { accept: "application/json", authorization: basicAuth(user, password) };
   if (!lokiUidCache || Date.now() - lokiUidCache.at > 5 * 60_000) {
     const listed = await fetch(`${url}/api/datasources`, { headers, signal: AbortSignal.timeout(8000) }).catch(() => null);
-    const rows = listed?.ok ? ((await listed.json()) as { type?: string; uid?: string }[]) : [];
-    lokiUidCache = { at: Date.now(), uid: rows.find((row) => row.type === "loki" && row.uid)?.uid || "" };
+    const rows = listed?.ok ? ((await listed.json()) as { name?: string; type?: string; uid?: string }[]) : [];
+    lokiUidCache = {
+      at: Date.now(),
+      uid: rows.find((row) => row.type === "loki" && row.uid && !SKIP_SOURCE.test(row.name || ""))?.uid || "",
+    };
   }
   if (!lokiUidCache.uid) return null;
   return fetch(`${url}/api/datasources/proxy/uid/${encodeURIComponent(lokiUidCache.uid)}${path}`, {
     headers,
     signal: AbortSignal.timeout(8000),
   }).catch(() => null);
+}
+
+/** Container names Grafana logs already has. Amara is left out. */
+async function knownContainers() {
+  if (containerNameCache && Date.now() - containerNameCache.at < 30_000) return containerNameCache.names;
+  const res = await lokiProxy("/loki/api/v1/label/container/values");
+  const data = res?.ok ? ((await res.json()) as { data?: string[] }) : { data: [] };
+  const names = (data.data || []).filter((name) => SERVICE_NAME.test(name) && !SKIP_SOURCE.test(name));
+  containerNameCache = { at: Date.now(), names };
+  return names;
+}
+
+/** The registry name and the container name Grafana actually stores are not always the same. */
+function containerCandidates(asked: string, known: string[]) {
+  const name = asked.toLowerCase();
+  const aliases = new Set<string>([name]);
+  for (const [container, registry] of Object.entries(RELEASE_ALIAS)) {
+    if (container === name || registry === name) aliases.add(container);
+  }
+  const exact = known.filter((item) => aliases.has(item.toLowerCase()));
+  if (exact.length) return exact;
+  const token = name.replace(/^sprouts-/, "").replace(/-service$/, "");
+  if (token.length < 4) return [];
+  return known.filter((item) => item.toLowerCase().includes(token)).slice(0, 6);
+}
+
+/** Recent lines from the Grafana logs datasource, using the container label that dashboard uses. */
+async function searchGrafanaLogs(container: string) {
+  const known = await knownContainers();
+  const containers = containerCandidates(safeName(container), known);
+  if (!containers.length) throw new Error(`Grafana logs has no container matching ${container}.`);
+  const selector = containers.length === 1 ? `{container="${containers[0]}"}` : `{container=~"${containers.join("|")}"}`;
+  const end = Date.now() * 1_000_000;
+  const start = (Date.now() - 3 * 60 * 60 * 1000) * 1_000_000;
+  const res = await lokiProxy(`/loki/api/v1/query_range?query=${encodeURIComponent(selector)}&limit=50&start=${start}&end=${end}`);
+  if (!res) throw new Error("Grafana logs are not connected");
+  if (res.status === 401 || res.status === 403) throw new Error("Grafana logs did not accept the console sign-in, so no error lines came back.");
+  if (!res.ok) throw new Error("Grafana logs did not return lines for that service.");
+  const data = (await res.json()) as { data?: { result?: { stream?: { container?: string }; values?: string[][] }[] } };
+  const lines = (data.data?.result || [])
+    .flatMap((stream) => {
+      const label = stream.stream?.container || "";
+      return (stream.values || []).map((value) => redact(`${label ? `[${label}] ` : ""}${value[1] || ""}`));
+    })
+    .filter(Boolean)
+    .slice(0, 8);
+  return { containers, lines };
+}
+
+/** The Prometheus datasource inside Grafana metrics. A source named Amara is not used. */
+async function metricsDatasource() {
+  if (metricsUidCache && Date.now() - metricsUidCache.at < 5 * 60_000) return metricsUidCache;
+  const client = await grafanaMetricsClient();
+  if (!client) return null;
+  const listed = await fetch(`${client.url}/api/datasources`, { headers: client.headers, signal: AbortSignal.timeout(8000) }).catch(() => null);
+  if (!listed?.ok) return null;
+  const rows = (await listed.json()) as { name?: string; type?: string; uid?: string; isDefault?: boolean }[];
+  const usable = rows.filter((row) => row.type === "prometheus" && row.uid && !SKIP_SOURCE.test(row.name || ""));
+  const chosen = usable.find((row) => row.name === "prometheus") || usable.find((row) => row.isDefault) || usable[0];
+  if (!chosen?.uid) return null;
+  metricsUidCache = { at: Date.now(), url: client.url, uid: chosen.uid, headers: client.headers };
+  return metricsUidCache;
+}
+
+async function queryGrafanaSeries(expr: string, timeoutMs = 8000): Promise<SeriesBody> {
+  const target = await metricsDatasource();
+  if (!target) throw new Error("Grafana metrics are not connected");
+  const res = await fetch(
+    `${target.url}/api/datasources/proxy/uid/${encodeURIComponent(target.uid)}/api/v1/query?query=${encodeURIComponent(expr)}`,
+    { headers: target.headers, signal: AbortSignal.timeout(timeoutMs) },
+  );
+  if (res.status === 401 || res.status === 403) throw new Error("Grafana did not accept the console sign-in.");
+  if (!res.ok) throw new Error("Grafana did not return that chart.");
+  return (await res.json()) as SeriesBody;
+}
+
+function seriesRows(data: SeriesBody) {
+  const rows: { instance: string; value: number }[] = [];
+  for (const row of data.data?.result || []) {
+    const instance = row.metric.instance || "";
+    if (!instance || SKIP_SOURCE.test(instance)) continue;
+    const value = Number(row.value?.[1]);
+    if (Number.isFinite(value)) rows.push({ instance, value });
+  }
+  return rows;
+}
+
+function readingNumber(value: number, unit: "pct" | "bytes" | "Bps") {
+  if (unit === "pct") return `${value.toFixed(1)}%`;
+  if (unit === "bytes") {
+    const mb = value / (1024 * 1024);
+    return mb >= 1024 ? `${(mb / 1024).toFixed(1)} GB` : `${Math.round(mb)} MB`;
+  }
+  if (value >= 1024 * 1024) return `${(value / (1024 * 1024)).toFixed(1)} MB/s`;
+  if (value >= 1024) return `${(value / 1024).toFixed(1)} KB/s`;
+  return `${Math.round(value)} B/s`;
+}
+
+function escapeProm(value: string) {
+  return value.replace(/[.+*?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * The same container and host charts the Grafana metrics dashboards show.
+ * Prometheus is queried directly, or through the Grafana metrics datasource.
+ */
+async function readServiceSignals(name: string, source: "prometheus" | "grafana") {
+  const known = await knownContainers();
+  const containers = containerCandidates(safeName(name), known);
+  const asked = containers.length ? containers : [safeName(name)];
+  const selector = `name=~"${asked.join("|")}"`;
+  const query = source === "grafana" ? queryGrafanaSeries : queryPrometheus;
+  const [cpu, memory, receive, seen] = await Promise.all([
+    query(`sum by (instance) (rate(container_cpu_user_seconds_total{${selector}}[5m])) * 100`, 8000),
+    query(`sum by (instance) (container_memory_working_set_bytes{${selector}})`, 8000),
+    query(`sum by (instance) (rate(container_network_receive_bytes_total{${selector}}[5m]))`, 8000),
+    query(`max by (instance) (container_last_seen{${selector}})`, 8000),
+  ]);
+  const instances = [...new Set(seriesRows(seen).map((row) => row.instance))];
+  const label = source === "grafana" ? "Grafana metrics" : "Prometheus";
+  if (!instances.length) return `${label} has no container series for ${asked.join(", ")}.`;
+  const pattern = instances.map(escapeProm).join("|");
+  const [hostCpu, hostMemory, hostDisk] = await Promise.all([
+    query(`100 - (avg by (instance) (rate(node_cpu_seconds_total{mode="idle",instance=~"${pattern}"}[5m])) * 100)`, 8000),
+    query(
+      `(1 - (node_memory_MemAvailable_bytes{instance=~"${pattern}"} / node_memory_MemTotal_bytes{instance=~"${pattern}"})) * 100`,
+      8000,
+    ),
+    query(
+      `(1 - (node_filesystem_avail_bytes{instance=~"${pattern}",fstype!="tmpfs",mountpoint="/"} / node_filesystem_size_bytes{instance=~"${pattern}",fstype!="tmpfs",mountpoint="/"})) * 100`,
+      8000,
+    ),
+  ]);
+  const pick = (rows: { instance: string; value: number }[], instance: string) => rows.find((row) => row.instance === instance);
+  const containerLine = instances
+    .map((instance) => {
+      const cpuRow = pick(seriesRows(cpu), instance);
+      const memoryRow = pick(seriesRows(memory), instance);
+      const receiveRow = pick(seriesRows(receive), instance);
+      return `${instance}: CPU ${cpuRow ? readingNumber(cpuRow.value, "pct") : "n/a"}, memory ${memoryRow ? readingNumber(memoryRow.value, "bytes") : "n/a"}, receive ${receiveRow ? readingNumber(receiveRow.value, "Bps") : "n/a"}`;
+    })
+    .join("; ");
+  const hostLine = instances
+    .map((instance) => {
+      const cpuRow = pick(seriesRows(hostCpu), instance);
+      const memoryRow = pick(seriesRows(hostMemory), instance);
+      const diskRow = pick(seriesRows(hostDisk), instance);
+      return `${instance} host CPU ${cpuRow ? readingNumber(cpuRow.value, "pct") : "n/a"}, memory ${memoryRow ? readingNumber(memoryRow.value, "pct") : "n/a"}, disk ${diskRow ? readingNumber(diskRow.value, "pct") : "n/a"}`;
+    })
+    .join("; ");
+  return `${label} for ${asked.join(", ")}. ${containerLine}. ${hostLine}.`.slice(0, 1200);
 }
 
 /** Container names that have logs in one environment. */
@@ -831,13 +1682,6 @@ async function containerAges(selector: string) {
   }
   return freshest;
 }
-
-const RELEASE_ALIAS: Record<string, string> = {
-  sproutsbackend: "sptsbackend",
-  "sproutsbackend-consumers": "sptsbackend",
-  "assesment-service": "assessment-service",
-  "enrichment-service": "sprouts-enrichment",
-};
 
 function tile(name: string, status: "healthy" | "down", tag: string, known: Map<string, boolean>): HealthTile {
   return { name, status, error_rate: -1, tag, full_release: known.get(name) || known.get(RELEASE_ALIAS[name] || "") || false };

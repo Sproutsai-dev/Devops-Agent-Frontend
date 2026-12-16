@@ -8,6 +8,7 @@ import { AssistantCard } from "@/components/chat/assistant-card";
 import { SproutsBars } from "@/components/sprouts/bars";
 import { InvestigationTrace } from "@/components/chat/investigation-trace";
 import { investigationWriteup, writeupFromStored, type Writeup } from "@/lib/report-text";
+import { api } from "@/lib/core";
 
 type Chat = { id: string; title: string; project_id: string; report: string | null; run_id: string | null; owner_id: string };
 type Msg = { id: string; role: "user" | "assistant"; content: string; payload: Record<string, unknown> | null };
@@ -79,7 +80,7 @@ export default function ChatPage() {
   const [liveHealth, setLiveHealth] = useState<{ name: string; status: string } | null>(null);
 
   async function load() {
-    const one = await fetch(`/api/v1/chats/${params.id}`);
+    const one = await api(`chats/${params.id}`);
     if (!one.ok) {
       const body = (await one.json().catch(() => ({}))) as { detail?: string };
       setChat(null);
@@ -91,7 +92,7 @@ export default function ChatPage() {
     setChat(data.chat);
     setMessages(data.messages || []);
     if (data.chat?.run_id) {
-      const r = await fetch(`/api/v1/runs/${data.chat.run_id}`);
+      const r = await api(`runs/${data.chat.run_id}`);
       if (r.ok) setRun((await r.json()).run);
     }
     setHidden(null);
@@ -103,7 +104,7 @@ export default function ChatPage() {
     if (!service || run?.workflow !== "investigate") return;
     let stop = false;
     // The status on screen is the health endpoint right now, not a report saved in MongoDB.
-    void fetch("/api/v1/health/services")
+    void api("health/services")
       .then((res) => (res.ok ? res.json() : null))
       .then((data: { services?: { name: string; status: string }[] } | null) => {
         if (stop || !data) return;
@@ -162,7 +163,7 @@ export default function ChatPage() {
                     Health endpoint just now: <span className="font-medium">{liveHealth.name}</span> is {liveHealth.status}.
                   </p>
                 )}
-                {run?.workflow === "investigate" && <InvestigationTrace run={run} />}
+                {(run?.workflow === "investigate" || run?.state === "running") && <InvestigationTrace run={run} />}
                 {reportView(chat, run)}
               </div>
             </div>

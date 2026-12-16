@@ -1,6 +1,8 @@
 import { randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
+import bcrypt from "bcryptjs";
 import { sql } from "./db";
 import type { Principal, Role } from "./engine/runtime";
+import { signSessionJwt, verifySessionJwt } from "./jwt";
 
 export type Operator = {
   id: string;
@@ -20,19 +22,24 @@ export const SAMPLE_ADMIN = {
   name: "Sprouts Admin",
 };
 
+/** Same shape as sproutsai-backend core.generateHash: bcrypt with cost 10. The plain password is never stored. */
 function hashPassword(password: string) {
-  const salt = randomBytes(16).toString("hex");
-  const hash = scryptSync(password, salt, 64).toString("hex");
-  return `${salt}:${hash}`;
+  return bcrypt.hashSync(password, 10);
 }
 
-export function verifyPassword(password: string, stored: string) {
+function verifyScrypt(password: string, stored: string) {
   const [salt, hash] = stored.split(":");
   if (!salt || !hash) return false;
   const next = scryptSync(password, salt, 64);
   const prev = Buffer.from(hash, "hex");
   if (next.length !== prev.length) return false;
   return timingSafeEqual(next, prev);
+}
+
+/** Same check as sproutsai-backend core.isValidPassword. Older scrypt rows still match until the next sign-in. */
+export function verifyPassword(password: string, stored: string) {
+  if (stored.startsWith("$2")) return bcrypt.compareSync(password, stored);
+  return verifyScrypt(password, stored);
 }
 
 function row(r: Record<string, unknown>): Operator {
@@ -126,7 +133,10 @@ export async function upsertOperator(input: { id?: string; email: string; name: 
   const email = input.email.trim().toLowerCase();
   const username = input.username?.trim().toLowerCase() || "";
   const id = input.id || `op-${randomBytes(6).toString("hex")}`;
-  const passwordHash = input.password?.trim() ? hashPassword(input.password) : null;
+  const plain = input.password?.trim() || "";
+  if (plain && plain.length < 8) throw new Error("Password must be at least 8 characters");
+  // Store the bcrypt hash only. The request password is not written to the row.
+  const passwordHash = plain ? hashPassword(plain) : null;
   const existing = await sql("select id, password_hash, username from ops_operators where id = $1 or lower(email) = $2", [id, email]);
   const nextUsername = username || String(existing[0]?.username || "");
   if (nextUsername) {
@@ -143,8 +153,8 @@ export async function upsertOperator(input: { id?: string; email: string; name: 
       [existing[0].id, email, input.name.trim(), input.role, keepHash, nextUsername],
     );
     const saved = row((await sql("select * from ops_operators where id=$1", [existing[0].id]))[0]);
-    const { docsUpsert } = await import("./mongo");
-    await docsUpsert("users", saved.id, saved).catch(() => undefined);
+    const { storeUpsert } = await import("./core.js");
+    await storeUpsert("users", saved.id, saved).catch(() => undefined);
     return saved;
   }
   await sql("insert into ops_operators (id, email, name, role, password_hash, username) values ($1,$2,$3,$4,$5,$6)", [
@@ -156,8 +166,8 @@ export async function upsertOperator(input: { id?: string; email: string; name: 
     nextUsername,
   ]);
   const saved = row((await sql("select * from ops_operators where id=$1", [id]))[0]);
-  const { docsUpsert } = await import("./mongo");
-  await docsUpsert("users", saved.id, saved).catch(() => undefined);
+  const { storeUpsert } = await import("./core.js");
+  await storeUpsert("users", saved.id, saved).catch(() => undefined);
   return saved;
 }
 
@@ -177,24 +187,43 @@ export async function openSession(username: string, password: string) {
   if (!name || !password) return null;
   const rows = await sql("select * from ops_operators where lower(coalesce(username, '')) = $1", [name]);
   const record = rows[0];
-  if (!record?.password_hash || !verifyPassword(password, String(record.password_hash))) return null;
-  const token = randomBytes(24).toString("hex");
-  await sql("insert into ops_sessions (token, operator_id) values ($1,$2)", [token, record.id]);
-  return { token, operator: row(record) };
+  const stored = String(record?.password_hash || "");
+  if (!stored || !verifyPassword(password, stored)) return null;
+  // A matching older hash is replaced with bcrypt so later sign-ins use the product hash.
+  if (!stored.startsWith("$2")) {
+    await sql("update ops_operators set password_hash=$2, updated_at=now() where id=$1", [record.id, hashPassword(password)]);
+  }
+  // The cookie carries a JWT. The database stores only the id inside it, so logout can revoke it.
+  const operator = row(record);
+  const jti = randomBytes(24).toString("hex");
+  const token = signSessionJwt({
+    sub: operator.id,
+    role: operator.role,
+    name: operator.name,
+    email: operator.email,
+    jti,
+  });
+  await sql("insert into ops_sessions (token, operator_id) values ($1,$2)", [jti, record.id]);
+  return { token, operator };
 }
 
 export async function operatorFromSession(token: string) {
   if (!token) return null;
+  // Expired or altered tokens stop here. A valid token still needs its session row.
+  const claims = verifySessionJwt(token);
+  if (!claims) return null;
   const rows = await sql(
-    "select o.* from ops_sessions s join ops_operators o on o.id = s.operator_id where s.token = $1",
-    [token],
+    "select o.* from ops_sessions s join ops_operators o on o.id = s.operator_id where s.token = $1 and o.id = $2",
+    [claims.jti, claims.sub],
   ).catch(() => []);
   return rows[0] ? row(rows[0]) : null;
 }
 
 export async function closeSession(token: string) {
   if (!token) return;
-  await sql("delete from ops_sessions where token = $1", [token]).catch(() => undefined);
+  const claims = verifySessionJwt(token);
+  const sessionId = claims?.jti || token;
+  await sql("delete from ops_sessions where token = $1", [sessionId]).catch(() => undefined);
 }
 
 export function readSessionCookie(request: Request) {

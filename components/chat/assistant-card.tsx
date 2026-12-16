@@ -2,6 +2,8 @@
 
 import { PlanCard } from "@/components/cards/plan-card";
 import { isMachineDump } from "@/lib/report-text";
+import { consumerUseChip } from "@/lib/labels";
+import { api } from "@/lib/core";
 
 type Run = {
   run_id: string;
@@ -14,7 +16,7 @@ type Run = {
     hash: string;
     max_tier: string;
     typed_target?: string;
-    steps: { id: number; tool: string; tier: string; job?: string; status?: string; summary?: string }[];
+    steps: { id: number; tool: string; tier: string; job?: string; status?: string; summary?: string; args?: { machine?: string } }[];
   };
 };
 
@@ -31,7 +33,20 @@ export function AssistantCard({
   chatId?: string;
   onApproved: () => void;
 }) {
-  const chips = (payload?.chips as string[]) || [];
+  const steps = run?.plan?.steps || [];
+  const consumerMachine = steps.find((step) => step.args?.machine)?.args?.machine || "";
+  const usesContainer = steps.some((step) => step.tool === "vm.inspect" || step.tool === "vm.clone");
+  const workflowName = String(payload?.workflow || run?.workflow || "");
+  // Older plans stored one chip for every consumer. Show the container only when this plan reads it.
+  const consumerLine = workflowName === "consumer_create" && (consumerMachine || steps.length) ? consumerUseChip(consumerMachine, usesContainer) : "";
+  const chips = ((payload?.chips as string[]) || [])
+    .filter((chip) => !chip.startsWith("Model:"))
+    .flatMap((chip) => {
+      if (!consumerLine) return [chip];
+      if (chip.startsWith("Uses the VM key") || chip.startsWith("Using ")) return [consumerLine];
+      return [chip];
+    })
+    .filter((chip, index, list) => chip && list.indexOf(chip) === index);
   const workflow = String(payload?.workflow || run?.workflow || "investigation");
   const service = String(payload?.service || run?.services?.[0] || "sptsbackend");
   const state = String(run?.state || payload?.state || "");
@@ -42,7 +57,7 @@ export function AssistantCard({
   ];
 
   async function continueChat(prompt: string) {
-    await fetch("/api/v1/chats", {
+    await api("chats", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ content: prompt, chat_id: chatId }),

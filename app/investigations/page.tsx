@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { RunsList, type RunSummary } from "@/components/runs/runs-list";
+import { api } from "@/lib/core";
 
 export default function InvestigationsPage() {
   const router = useRouter();
@@ -13,14 +14,14 @@ export default function InvestigationsPage() {
   const [runs, setRuns] = useState<RunSummary[]>([]);
 
   useEffect(() => {
-    fetch("/api/v1/runs")
+    api("runs")
       .then((r) => r.json())
       .then((d) => setRuns((d.runs || []).filter((r: RunSummary) => r.agent === "operations")));
   }, []);
 
   async function start(prompt: string) {
     setBusy(true);
-    const res = await fetch("/api/v1/conversations", {
+    const res = await api("conversations", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ content: prompt }),

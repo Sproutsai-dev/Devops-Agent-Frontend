@@ -3,8 +3,10 @@
 import Link from "next/link";
 import { useEffect, useState } from "react";
 import { Pencil, Plus, Search, Trash2 } from "lucide-react";
+import { ConfirmDialog } from "@/components/confirm-dialog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { api } from "@/lib/core";
 
 type Project = { id: string; name: string; owner_id: string };
 type Chat = { id: string; title: string; project_id: string; report: string | null };
@@ -17,9 +19,10 @@ export default function ProjectsPage() {
   const [editing, setEditing] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState("");
+  const [pending, setPending] = useState<{ kind: "chat" | "project"; id: string; title: string; extra: string } | null>(null);
 
   async function load() {
-    const [p, c] = await Promise.all([fetch("/api/v1/projects"), fetch("/api/v1/chats")]);
+    const [p, c] = await Promise.all([api("projects"), api("chats")]);
     if (p.ok) setProjects((await p.json()).projects || []);
     if (c.ok) setChats((await c.json()).chats || []);
   }
@@ -31,7 +34,7 @@ export default function ProjectsPage() {
   async function create() {
     const next = window.prompt("Project name");
     if (!next?.trim()) return;
-    await fetch("/api/v1/projects", {
+    await api("projects", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ name: next.trim() }),
@@ -46,7 +49,7 @@ export default function ProjectsPage() {
       return;
     }
     setBusy(project.id);
-    await fetch(`/api/v1/projects/${project.id}`, {
+    await api(`projects/${project.id}`, {
       method: "PATCH",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ name: next }),
@@ -56,19 +59,14 @@ export default function ProjectsPage() {
     await load();
   }
 
-  async function removeProject(project: Project, count: number) {
-    const extra = count ? ` This also deletes its ${count} chat${count === 1 ? "" : "s"}.` : "";
-    if (!window.confirm(`Delete “${project.name}”?${extra}`)) return;
-    setBusy(project.id);
-    await fetch(`/api/v1/projects/${project.id}`, { method: "DELETE" });
-    setBusy("");
-    await load();
-  }
-
-  async function removeChat(chat: Chat) {
-    if (!window.confirm(`Delete the chat “${chat.title}”?`)) return;
-    setBusy(chat.id);
-    await fetch(`/api/v1/chats/${chat.id}`, { method: "DELETE" });
+  async function confirmDelete() {
+    if (!pending || busy) return;
+    const target = pending;
+    // The dialog closes so the chat row can show the loader until the delete returns.
+    setBusy(target.id);
+    setPending(null);
+    const path = target.kind === "project" ? `projects/${target.id}` : `chats/${target.id}`;
+    await api(path, { method: "DELETE" });
     setBusy("");
     await load();
   }
@@ -179,7 +177,14 @@ export default function ProjectsPage() {
                     aria-label={`Delete ${p.name}`}
                     title="Delete"
                     disabled={busy === p.id}
-                    onClick={() => void removeProject(p, list.length)}
+                    onClick={() =>
+                      setPending({
+                        kind: "project",
+                        id: p.id,
+                        title: p.name,
+                        extra: list.length ? ` This also deletes its ${list.length} chat${list.length === 1 ? "" : "s"}.` : "",
+                      })
+                    }
                   >
                     <Trash2 className="h-4 w-4" />
                   </button>
@@ -196,10 +201,11 @@ export default function ProjectsPage() {
                   </Link>
                   <button
                     type="button"
-                    className="shrink-0 rounded-lg p-1 text-[#E5484D] hover:bg-red-50"
+                    className="shrink-0 rounded-lg p-1 text-[#E5484D] hover:bg-red-50 disabled:opacity-40"
                     aria-label={`Delete ${c.title}`}
                     title="Delete"
-                    onClick={() => void removeChat(c)}
+                    disabled={Boolean(busy)}
+                    onClick={() => setPending({ kind: "chat", id: c.id, title: c.title, extra: "" })}
                   >
                     <Trash2 className="h-3.5 w-3.5" />
                   </button>
@@ -214,6 +220,20 @@ export default function ProjectsPage() {
           );
         })}
       </div>
+      <ConfirmDialog
+        open={Boolean(pending)}
+        title={pending?.kind === "project" ? "Delete this project?" : "Delete this chat?"}
+        description={
+          pending?.kind === "project"
+            ? `Delete “${pending.title}”?${pending.extra}`
+            : pending
+              ? `Delete the chat “${pending.title}”?`
+              : ""
+        }
+        busy={Boolean(busy)}
+        onCancel={() => setPending(null)}
+        onConfirm={() => void confirmDelete()}
+      />
     </div>
   );
 }

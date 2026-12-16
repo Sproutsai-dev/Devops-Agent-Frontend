@@ -1,4 +1,5 @@
-import { getSecret } from "../secrets/vault";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 
 export type LlmMode = "hosted" | "api_key";
 
@@ -21,6 +22,44 @@ export function defaultLlmSettings(): LlmSettings {
   };
 }
 
+let siblingFile: Record<string, string> | null = null;
+
+/** Hosted model settings from the backend env. Tokens and passwords are not read. */
+function siblingSetting(name: string) {
+  if (!siblingFile) {
+    siblingFile = {};
+    try {
+      const text = readFileSync(resolve(process.cwd(), "../Devops-Agent-Backend/.env"), "utf8");
+      for (const line of text.split("\n")) {
+        const trimmed = line.trim();
+        if (!trimmed || trimmed.startsWith("#") || !trimmed.includes("=")) continue;
+        const split = trimmed.indexOf("=");
+        const key = trimmed.slice(0, split).trim();
+        if (!key.startsWith("LLM_")) continue;
+        let value = trimmed.slice(split + 1).trim();
+        if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) value = value.slice(1, -1);
+        if (value) siblingFile[key] = value;
+      }
+    } catch {
+      siblingFile = {};
+    }
+  }
+  return siblingFile[name] || "";
+}
+
+/** The model this console is configured to call. The value is a name, not a key. */
+export function configuredModel() {
+  const model = process.env.LLM_HOSTED_MODEL || siblingSetting("LLM_HOSTED_MODEL") || "hosted";
+  const base = process.env.LLM_HOSTED_BASE_URL || siblingSetting("LLM_HOSTED_BASE_URL") || "";
+  let host = "";
+  try {
+    host = base ? new URL(base).host : "";
+  } catch {
+    host = "";
+  }
+  return { model, host, mode: process.env.LLM_MODE || siblingSetting("LLM_MODE") || "hosted" };
+}
+
 function chatUrl(base: string) {
   const trimmed = base.replace(/\/$/, "");
   return trimmed.endsWith("/chat/completions") ? trimmed : `${trimmed}/chat/completions`;
@@ -32,20 +71,16 @@ function chatUrl(base: string) {
  */
 export async function resolveLlm(settings: LlmSettings): Promise<{ url: string; token: string; model: string } | { error: string }> {
   if (settings.mode === "hosted") {
-    const url =
-      process.env.LLM_HOSTED_BASE_URL ||
-      process.env.LLM_HOSTED_CHAT_URL ||
-      (await getSecret(settings.hostedBaseUrlSecret)) ||
-      "";
-    const model = process.env.LLM_HOSTED_MODEL || (await getSecret(settings.hostedModelSecret)) || "hosted";
+    const url = process.env.LLM_HOSTED_BASE_URL || process.env.LLM_HOSTED_CHAT_URL || siblingSetting("LLM_HOSTED_BASE_URL") || siblingSetting("LLM_HOSTED_CHAT_URL") || "";
+    const model = process.env.LLM_HOSTED_MODEL || siblingSetting("LLM_HOSTED_MODEL") || "hosted";
     if (!url) {
-      return { error: "Hosted LLM is on, but LLM_HOSTED_BASE_URL is not set (and Key Vault has no hosted-llm-base-url)." };
+      return { error: "Hosted LLM is on, but LLM_HOSTED_BASE_URL is not set." };
     }
     return { url: chatUrl(url), token: "", model };
   }
-  const key = await getSecret("llm-primary");
+  const key = process.env.OPENAI_COMPATIBLE_API_KEY || "";
   const url = settings.apiBaseUrl || process.env.OPENAI_COMPATIBLE_BASE_URL || "https://api.openai.com/v1";
-  if (!key) return { error: "Direct API key mode is on, but no key is stored (llm-primary)." };
+  if (!key) return { error: "Direct API key mode is on, but OPENAI_COMPATIBLE_API_KEY is not set." };
   return { url: chatUrl(url), token: key, model: process.env.LLM_HOSTED_MODEL || "hosted" };
 }
 

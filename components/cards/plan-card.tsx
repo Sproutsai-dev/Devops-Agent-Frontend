@@ -5,6 +5,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { stepLabel } from "@/lib/labels";
+import { toast } from "sonner";
 import { Check } from "lucide-react";
 
 const TIER: Record<string, string> = {
@@ -30,14 +31,12 @@ export function PlanCard({
   paused?: boolean;
 }) {
   const [typed, setTyped] = useState("");
-  const [error, setError] = useState("");
   const plan = run.plan;
   if (!plan) return null;
   const waiting = run.state === "awaiting_approval";
-  const confirmed = !waiting && run.state !== "cancelled";
+  const confirmed = run.state === "succeeded";
 
   async function decide(kind: "approve" | "cancel") {
-    setError("");
     const url = kind === "approve" ? `/api/v1/runs/${run.run_id}/approve` : `/api/v1/runs/${run.run_id}/cancel`;
     const res = await fetch(url, {
       method: "POST",
@@ -46,9 +45,10 @@ export function PlanCard({
     });
     if (!res.ok) {
       const body = await res.json().catch(() => ({}));
-      setError(body.detail || "Refused");
+      toast.error(body.detail || "Refused");
       return;
     }
+    toast.success(kind === "approve" ? "Approved." : "Cancelled.");
     onApproved?.();
   }
 
@@ -68,7 +68,15 @@ export function PlanCard({
             <div>
               <div className="font-medium">{stepLabel(step.tool)}</div>
               {step.job && <div className="font-mono text-xs text-[#6B7280]">{step.job}</div>}
-              {step.summary && <div className="text-xs text-[#16A34A]">{step.summary}</div>}
+              {step.summary && (
+                <div
+                  className={`text-xs ${
+                    step.status === "failed" ? "text-[#E5484D]" : step.status === "skipped" ? "text-[#6B7280]" : "text-[#16A34A]"
+                  }`}
+                >
+                  {step.summary}
+                </div>
+              )}
             </div>
             {step.status && <Badge variant="outline" className="ml-auto text-[10px]">{step.status}</Badge>}
           </li>
@@ -80,7 +88,6 @@ export function PlanCard({
           <Input value={typed} onChange={(e) => setTyped(e.target.value)} placeholder={plan.typed_target} />
         </div>
       )}
-      {error && <p className="mt-2 text-xs text-[#E5484D]">{error}</p>}
       {waiting && (
         <div className="mt-4 flex flex-wrap items-center justify-end gap-2">
           <Button variant="ghost" className="text-[#E5484D]" onClick={() => decide("cancel")}>

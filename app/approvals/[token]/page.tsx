@@ -4,6 +4,7 @@ import { useParams, useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { SproutsBars } from "@/components/sprouts/bars";
+import { api } from "@/lib/core";
 
 export default function EmailApprovalPage() {
   const params = useParams<{ token: string }>();
@@ -13,7 +14,7 @@ export default function EmailApprovalPage() {
   const [related, setRelated] = useState<Record<string, string>>({});
 
   useEffect(() => {
-    fetch(`/api/v1/approvals/email/${params.token}`)
+    api(`approvals/email/${params.token}`)
       .then(async (r) => {
         const data = await r.json();
         if (!r.ok) {
@@ -29,7 +30,7 @@ export default function EmailApprovalPage() {
   }, [params.token]);
 
   async function decide(kind: "approve" | "reject") {
-    const res = await fetch(`/api/v1/approvals/email/${params.token}`, {
+    const res = await api(`approvals/email/${params.token}`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ decision: kind }),

@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { useEffect, useState } from "react";
+import { api } from "@/lib/core";
 
 type Note = { id: string; title: string; summary?: string; body: string; read?: boolean; ts?: number };
 
@@ -9,7 +10,7 @@ export default function NotificationsPage() {
   const [items, setItems] = useState<Note[]>([]);
 
   useEffect(() => {
-    void fetch("/api/v1/notifications")
+    void api("notifications")
       .then((res) => res.json())
       .then((data) => setItems(data.notifications || []))
       .catch(() => setItems([]));

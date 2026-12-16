@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { readdirSync } from "node:fs";
+import { resolve } from "node:path";
 import { promisify } from "node:util";
 import { formatEdgeEvidence, latestEdgeReport, listEdgeHosts, queueEdgeJob } from "./edge-agent";
 
@@ -37,7 +38,8 @@ export async function listMachines(): Promise<{ ok: boolean; detail: string; mac
 }
 
 export function pemFolder() {
-  const dir = process.env.VM_PEM_DIR?.trim();
+  // The workspace creds folder, unless VM_PEM_DIR points somewhere else.
+  const dir = process.env.VM_PEM_DIR?.trim() || resolve(process.cwd(), "../creds");
   if (!dir) return { dir: "", files: [] as string[] };
   try {
     const files = readdirSync(dir).filter((name) => name.endsWith(".pem"));
