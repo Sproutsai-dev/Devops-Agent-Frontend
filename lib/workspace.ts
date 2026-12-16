@@ -333,7 +333,10 @@ export async function startChatTurn(
   const consumerSteps = run.plan?.steps || [];
   const consumerMachine = consumerSteps.find((step) => step.args?.machine)?.args?.machine || "";
   const usesContainer = consumerSteps.some((step) => step.tool === "vm.inspect" || step.tool === "vm.clone");
-  const conversational = run.workflow === "reply" || run.workflow === "ssh";
+  const writeStep = consumerSteps.find((step) => step.tool === "vm.ssh" && step.tier === "T1");
+  const writeCommand = writeStep?.args?.command || "";
+  const writeWhere = writeStep?.args?.machine || "";
+  const conversational = (run.workflow === "reply" || run.workflow === "ssh") && !writeCommand;
   const chips = conversational
     ? []
     : [
@@ -368,6 +371,10 @@ export async function startChatTurn(
       ? usesContainer
         ? `A new consumer on the ${machinePhrase(consumerMachine)} uses the container already running there. Logs are not part of this plan.`
         : `A new consumer on the ${machinePhrase(consumerMachine)} uses the run commands from its Jenkins pipeline.`
+      : writeCommand && run.state === "awaiting_approval"
+      ? `${writeCommand} on ${machinePhrase(writeWhere)} changes that server. An email and a notification were sent to an admin. Nothing runs until an admin approves it.`
+      : writeCommand && principal.role === "admin"
+      ? `Running ${writeCommand} on ${machinePhrase(writeWhere)}.`
       : run.state === "awaiting_approval"
       ? `Here's a draft plan for ${run.workflow.replaceAll("_", " ")} on ${run.services.join(", ")}. Nothing runs until you approve it.`
       : run.workflow === "ssh"

@@ -5,6 +5,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { stepLabel } from "@/lib/labels";
+import { useMe } from "@/lib/me-context";
 import { toast } from "sonner";
 import { Check } from "lucide-react";
 
@@ -25,13 +26,16 @@ export function PlanCard({
     state: string;
     workflow: string;
     gate?: string;
-    plan?: { hash: string; max_tier: string; typed_target?: string; steps: { id: number; tool: string; tier: string; job?: string; summary?: string; status?: string }[] };
+    plan?: { hash: string; max_tier: string; typed_target?: string; steps: { id: number; tool: string; tier: string; job?: string; summary?: string; status?: string; args?: { command?: string } }[] };
   };
   onApproved?: () => void;
   paused?: boolean;
 }) {
   const [typed, setTyped] = useState("");
+  const { me } = useMe();
   const plan = run.plan;
+  // Approve is an admin action. The person who asked can still reject their own request.
+  const canApprove = run.gate !== "admin" || me?.user.role !== "member";
   if (!plan) return null;
   const waiting = run.state === "awaiting_approval";
   const confirmed = run.state === "succeeded";
@@ -68,7 +72,8 @@ export function PlanCard({
             <div>
               <div className="font-medium">{stepLabel(step.tool)}</div>
               {step.job && <div className="font-mono text-xs text-[#6B7280]">{step.job}</div>}
-              {step.summary && (
+              {step.args?.command && <div className="font-mono text-xs text-[#6B7280]">{step.args.command}</div>}
+              {step.summary && step.summary.length < 220 && !/untagged:|Deleted Images|Total reclaimed/i.test(step.summary) && (
                 <div
                   className={`text-xs ${
                     step.status === "failed" ? "text-[#E5484D]" : step.status === "skipped" ? "text-[#6B7280]" : "text-[#16A34A]"
@@ -93,9 +98,13 @@ export function PlanCard({
           <Button variant="ghost" className="text-[#E5484D]" onClick={() => decide("cancel")}>
             Reject
           </Button>
-          <Button className="bg-[#6D5EF6]" onClick={() => decide("approve")}>
-            {run.gate === "requester" ? "Confirm" : "Approve"}
-          </Button>
+          {canApprove ? (
+            <Button className="bg-[#6D5EF6]" onClick={() => decide("approve")}>
+              {run.gate === "requester" ? "Confirm" : "Approve"}
+            </Button>
+          ) : (
+            <p className="text-xs text-[#6B7280]">Waiting for an admin. The email and the notification are already sent.</p>
+          )}
         </div>
       )}
       {confirmed && (

@@ -370,6 +370,13 @@ function serviceList(where: string, prompt: string, names: string[]) {
   return `${names.length} ${noun} are running on ${where}.\n${names.join("\n")}`;
 }
 
+/** The chat sentence names the reclaimed total. The image list stays in the stored log. */
+function pruneReport(where: string, log: string) {
+  const space = log.match(/Total reclaimed space:\s*(\S+)/i)?.[1] || "";
+  const finished = `I connected to ${where} and finished docker system prune -af.`;
+  return space ? `${finished} Total reclaimed space: ${space}.` : `${finished} Docker did not print a reclaimed total.`;
+}
+
 function plainSignIn(label: string, command: string, ok: boolean, summary: string, prompt = "") {
   const where = label || "the server";
   const clean = summary.trim();
@@ -389,8 +396,11 @@ function plainSignIn(label: string, command: string, ok: boolean, summary: strin
       return `I reached ${where}, but the sign-in key was not accepted, so I could not run the command.${fallback} Nothing on the server was changed.`;
     }
     if (/does not list this server/i.test(summary)) return summary.endsWith(".") ? summary : `${summary}.`;
-    if (/timed out|did not finish|did not answer/i.test(summary)) {
-      return `I tried to reach ${where}, but it did not answer in time. I did not run the command.`;
+    if (/could not connect|command did not start/i.test(summary) && !/was running/i.test(summary)) {
+      return `I could not connect to ${where}. The command did not start.`;
+    }
+    if (/was running and then stopped/i.test(summary)) {
+      return `I connected to ${where} and started the command. It stopped before it finished.`;
     }
     if (/waiting for a browser check/i.test(summary)) {
       return `I could not sign in to ${where} yet. Tailscale is asking for a browser check before that session can open.`;
@@ -402,7 +412,8 @@ function plainSignIn(label: string, command: string, ok: boolean, summary: strin
   if (/df -h/.test(command)) return `I signed in to ${where} and checked the free disk space.`;
   if (/free -m|loadavg/.test(command)) return `I signed in to ${where} and checked the memory and load.`;
   if (command === "uptime") return `I signed in to ${where} and checked how long it has been up.`;
-  return `I signed in to ${where} and ran what you asked.`;
+  if (/docker\s+system\s+prune/i.test(command)) return pruneReport(where, clean);
+  return `I connected to ${where} and finished ${command}.`;
 }
 
 /** Report text in plain sentences. It does not add a tool that did not run. */

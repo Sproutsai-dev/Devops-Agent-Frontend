@@ -17,7 +17,7 @@ import {
 } from "../deploy-repair";
 import { matchContainer } from "../container-request";
 import { machinePhrase } from "../labels";
-import { ensureTailscale, fleetTailscaleHost, isAllowedSshCommand, loadMachines, machineDirectory, openMachine, readMachinePem, signIn } from "../machines";
+import { ensureTailscale, fleetTailscaleHost, isAllowedSshCommand, isWriteSshCommand, loadMachines, machineDirectory, openMachine, readMachinePem, signIn } from "../machines";
 import { canonicalServerName, displayServerName } from "../server-name";
 import { catalogServices, matchCatalog, pickStagingJob } from "../service-catalog";
 import { patchReleaseBranch } from "../standards";
@@ -557,23 +557,26 @@ export async function azureResourceHealth() {
   return `Azure resource health: ${bad.length} of ${rows.length} resources are not Available.`;
 }
 
-/** Read-only SSH. The remote command is fixed; only the sanitized unit name changes. */
-function sshExec(host: string, username: string, privateKey: string, command: string, timeoutMs = 12000) {
+/** SSH for a task. The remote command runs until it exits. There is no time limit. */
+function sshExec(host: string, username: string, privateKey: string, command: string) {
   const key = privateKey.includes("\\n") ? privateKey.replace(/\\n/g, "\n") : privateKey;
   return new Promise<string>((resolve, reject) => {
     const conn = new Client();
-    const timer = setTimeout(() => {
-      conn.end();
-      reject(new Error("SSH timed out"));
-    }, timeoutMs);
     let out = "";
+    let phase: "connecting" | "running" = "connecting";
+    const fail = (err: Error) => {
+      conn.end();
+      // A dropped session still keeps every byte the command already printed.
+      const logged = redactSecrets(out).trim();
+      const prefix = phase === "running" ? "CONNECTED" : "NOT_CONNECTED";
+      reject(new Error(logged ? `${prefix} ${err.message}\n${logged}` : `${prefix} ${err.message}`));
+    };
     conn
       .on("ready", () => {
+        phase = "running";
         conn.exec(command, (err, stream) => {
           if (err) {
-            clearTimeout(timer);
-            conn.end();
-            reject(err);
+            fail(err);
             return;
           }
           stream.on("data", (buf: Buffer) => {
@@ -583,22 +586,21 @@ function sshExec(host: string, username: string, privateKey: string, command: st
             out += buf.toString("utf8");
           });
           stream.on("close", () => {
-            clearTimeout(timer);
             conn.end();
-            resolve(redact(out.trim()));
+            // Secret values are replaced. The command log itself is stored in full.
+            resolve(redactSecrets(out.trim()));
           });
         });
       })
       .on("error", (err: Error) => {
-        clearTimeout(timer);
-        reject(err);
+        fail(err);
       })
       .connect({
         host,
         port: Number(process.env.VM_TEST_PORT || "22") || 22,
         username,
         privateKey: key,
-        readyTimeout: 8000,
+        readyTimeout: 0,
         // Pin the host only when the operator set a fingerprint. An empty value does not invent one.
         ...(process.env.VM_KNOWN_HOST_FINGERPRINT?.trim()
           ? {
@@ -931,7 +933,9 @@ type AzureVm = {
 async function azOutput(args: string[], timeout: number) {
   for (const bin of AZ_BINS) {
     try {
-      const { stdout } = await execFileAsync(bin, args, { timeout });
+      // A task command waits until Azure finishes. Lookups still use a clock.
+      const options = timeout > 0 ? { timeout } : {};
+      const { stdout } = await execFileAsync(bin, args, options);
       return stdout;
     } catch (err) {
       const missing = (err as NodeJS.ErrnoException).code === "ENOENT";
@@ -977,7 +981,7 @@ async function azureReadCommand(group: string, name: string, command: string) {
   if (!isAllowedSshCommand(command)) return "";
   const stdout = await azOutput(
     ["vm", "run-command", "invoke", "-g", group, "-n", name, "--command-id", "RunShellScript", "--scripts", command, "-o", "json"],
-    120000,
+    0,
   );
   if (!stdout.trim().startsWith("{")) return "";
   try {
@@ -1170,18 +1174,18 @@ async function repairOnVm(job: string, script: string, repair: VmRepair) {
   if (!key.pem) return { ok: false, note: `The key file ${key.file} is not in the creds folder, so ${target.host} was not changed.` };
   try {
     if (repair.action === "free-port") {
-      const listing = await sshExec(target.host, target.user, key.pem, "docker ps --format '{{.Names}}|{{.Ports}}'", 20000);
+      const listing = await sshExec(target.host, target.user, key.pem, "docker ps --format '{{.Names}}|{{.Ports}}'");
       const name = containerOnPort(listing, repair.port, script);
       if (!name) {
         return { ok: false, note: `Port ${repair.port} is not held by this service, so no container was removed.` };
       }
-      const output = await sshExec(target.host, target.user, key.pem, `docker rm -f ${name} && echo __DONE__`, 20000);
+      const output = await sshExec(target.host, target.user, key.pem, `docker rm -f ${name} && echo __DONE__`);
       if (!output.includes("__DONE__")) return { ok: false, note: `Could not remove ${name} on ${target.host}.` };
       return { ok: true, note: `Signed in to ${target.host} and removed ${name}, which was using port ${repair.port}.` };
     }
     const command = vmRepairCommand(repair, script);
     if (!command) return { ok: false, note: "That console line did not name a container this pipeline owns, so the VM was not changed." };
-    const output = await sshExec(target.host, target.user, key.pem, command, 20000);
+    const output = await sshExec(target.host, target.user, key.pem, command);
     if (!output.includes("__DONE__")) return { ok: false, note: `The repair on ${target.host} did not finish.` };
     if (repair.action === "remove-container") return { ok: true, note: `Signed in to ${target.host} and removed ${repair.name}.` };
     if (repair.action === "start-docker") return { ok: true, note: `Signed in to ${target.host} and started Docker.` };
@@ -1220,7 +1224,8 @@ async function followBuild(
     lastEmit = now;
     onProgress?.({ summary, percent });
   };
-  while (Date.now() - started < 40 * 60 * 1000) {
+  // Follow the build until Jenkins reports a result. A long pipeline is not stopped on a clock.
+  while (true) {
     if (!number && queue) {
       const queued = await jenkinsRead(session, queue.endsWith("api/json") ? queue : `${queue.replace(/\/$/, "")}/api/json`);
       const item = queued?.ok ? ((await queued.json()) as { executable?: { number?: number }; cancelled?: boolean }) : null;
@@ -1260,7 +1265,6 @@ async function followBuild(
     }
     await sleep(4000);
   }
-  return { ok: false, summary: `${label} The pipeline was still running after 40 minutes.`, signature: "timeout", number, consoleText: "" };
 }
 
 export async function jenkinsBuild(
@@ -1474,7 +1478,7 @@ async function vmContainerStep(step: Step, live: boolean): Promise<{ ok: boolean
     opened.pem,
     `docker run -d --name ${dest} --network ${net} --restart ${policy} ${safeImage}`,
   );
-  return { ok: true, summary: `Started ${dest} on ${opened.machine.id} from ${safeImage}. ${output}`.slice(0, 500) };
+  return { ok: true, summary: `Started ${dest} on ${opened.machine.id} from ${safeImage}. ${output}` };
 }
 
 /** Jenkins reads. This never posts a build. */
@@ -1678,7 +1682,7 @@ export async function executeStep(
       const where = machinePhrase(opened.machine.id);
       let listed = "";
       try {
-        listed = await sshExec(host, opened.user, opened.pem, "docker ps -a --format '{{.Names}}'", 20000);
+        listed = await sshExec(host, opened.user, opened.pem, "docker ps -a --format '{{.Names}}'");
       } catch (err) {
         const reason = err instanceof Error ? err.message : "sign-in failed";
         return { ok: false, summary: `Could not ${action} on ${where}. ${reason} Nothing was changed.` };
@@ -1701,7 +1705,7 @@ export async function executeStep(
         return { ok: true, summary: `Would ${action} ${chosen.join(" and ")} on ${where}.` };
       }
       const remote = `docker ${action} ${chosen.join(" ")} && docker inspect --format '{{.Name}} {{.State.Status}}' ${chosen.join(" ")}`;
-      const output = await sshExec(host, opened.user, opened.pem, remote, 30000);
+      const output = await sshExec(host, opened.user, opened.pem, remote);
       const states = output
         .split("\n")
         .map((line) => line.replace(/^\//, "").trim())
@@ -1735,9 +1739,15 @@ export async function executeStep(
       }
       // The terminal shows the command while the sign-in and the read are still running.
       onProgress?.({ summary: "Connecting.", percent: 30 });
-      // Try the saved key first. A rejected key is retried through the Azure account for a read-only command.
+      // A write uses the saved key only. The Azure account is not a path around the role check.
+      if (isWriteSshCommand(command) && !liveWrites) {
+        return { ok: true, summary: `Would run ${command} on ${machineId}. Live writes are off, so the server was not changed.` };
+      }
+      const permitWrite = write && isWriteSshCommand(command);
       const opened = located.host
-        ? await signIn(machineId, step.args?.service || "", located.host, command, located.user)
+        ? await signIn(machineId, step.args?.service || "", located.host, command, located.user, permitWrite, (line) => {
+            onProgress?.({ summary: line, percent: 60 });
+          })
         : { ok: false as const, summary: "The server has no public address for a direct sign-in." };
       if (opened.ok) {
         const fromAzure = located.source === "Azure" ? "" : ` ${located.source}.`;
@@ -1777,7 +1787,7 @@ export async function executeStep(
         return { ok: true, summary: `Would run the Jenkins command on ${opened.machine.id} as ${opened.user}.` };
       }
       const output = await sshExec(opened.host, opened.user, opened.pem, command);
-      return { ok: true, summary: `Ran the Jenkins command on ${opened.machine.id}. ${output}`.slice(0, 500) };
+      return { ok: true, summary: `Ran the Jenkins command on ${opened.machine.id}. ${output}` };
     }
     if (step.tool.startsWith("vm.")) {
       const opened = await openMachine(step.args?.machine || "", step.args?.service || "");

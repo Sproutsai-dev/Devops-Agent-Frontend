@@ -176,21 +176,22 @@ export async function fleetTailscaleHost(machine: Machine) {
 function sshWithPassword(host: string, user: string, password: string, command: string) {
   return new Promise<string>((resolve, reject) => {
     const conn = new Client();
-    const timer = setTimeout(() => {
-      conn.end();
-      reject(new Error("SSH timed out"));
-    }, 20000);
     let out = "";
+    // Connecting until the handshake finishes. After that the command waits with no timer.
+    let phase: "connecting" | "running" = "connecting";
+    const fail = (err: Error) => {
+      conn.end();
+      reject(new Error(`${phase === "running" ? "CONNECTED" : "NOT_CONNECTED"} ${err.message}`));
+    };
     conn
       .on("keyboard-interactive", (_name, _instructions, _lang, prompts, finish) => {
         finish(prompts.map(() => password));
       })
       .on("ready", () => {
+        phase = "running";
         conn.exec(command, (err, stream) => {
           if (err) {
-            clearTimeout(timer);
-            conn.end();
-            reject(err);
+            fail(err);
             return;
           }
           stream.on("data", (buf: Buffer) => {
@@ -200,15 +201,13 @@ function sshWithPassword(host: string, user: string, password: string, command: 
             out += buf.toString("utf8");
           });
           stream.on("close", () => {
-            clearTimeout(timer);
             conn.end();
             resolve(out.trim());
           });
         });
       })
       .on("error", (err: Error) => {
-        clearTimeout(timer);
-        reject(err);
+        fail(err);
       })
       .connect({
         host,
@@ -216,7 +215,7 @@ function sshWithPassword(host: string, user: string, password: string, command: 
         username: user,
         password,
         tryKeyboard: true,
-        readyTimeout: 18000,
+        readyTimeout: 0,
         hostVerifier: () => true,
       });
   });
@@ -307,7 +306,7 @@ export async function machineDirectory(): Promise<FleetHost[]> {
 }
 
 /** Run ssh and stop as soon as Tailscale asks for a browser check. The check link is not kept. */
-function sshCommand(args: string[], timeoutMs: number) {
+function sshCommand(args: string[]) {
   return new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
     const child = spawn("ssh", args, { stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "";
@@ -322,27 +321,20 @@ function sshCommand(args: string[], timeoutMs: number) {
       err.killed = killed;
       reject(err);
     };
-    const timer = setTimeout(() => {
-      child.kill("SIGTERM");
-      fail("SSH timed out", true);
-    }, timeoutMs);
     child.stdout.on("data", (buf: Buffer) => {
       stdout += buf.toString("utf8");
     });
     child.stderr.on("data", (buf: Buffer) => {
       stderr += buf.toString("utf8");
       if (/tailscale ssh requires|to authenticate, visit/i.test(stderr)) {
-        clearTimeout(timer);
         child.kill("SIGTERM");
         fail("Tailscale SSH requires an additional check");
       }
     });
     child.on("error", (err: Error) => {
-      clearTimeout(timer);
       fail(err.message);
     });
     child.on("close", (code: number | null) => {
-      clearTimeout(timer);
       if (settled) return;
       if (code === 0) {
         settled = true;
@@ -368,17 +360,51 @@ export function isAllowedSshCommand(command: string) {
   return SSH_COMMANDS.has(command);
 }
 
-/** Open a session. An empty command confirms the login and runs nothing else. */
-function sshSession(host: string, user: string, pem: string, password: string, command: string) {
+/**
+ * A single write on the VM: docker cleanup, or one insert, update, delete, create, drop, or truncate.
+ * Chained shells stay out. Those need an admin before they run.
+ */
+export function isWriteSshCommand(command: string) {
+  const text = command.trim();
+  if (!text || text.length > 300) return false;
+  if (/[;&|`$<>\\\n\r]/.test(text) || text.includes("$(")) return false;
+  const docker = /^(sudo\s+)?docker\s+(system\s+prune(?:\s+(?:-[A-Za-z]+|--[a-z-]+))*|(?:container\s+|image\s+|volume\s+|network\s+)?(?:rm|rmi)\s+[A-Za-z0-9_.:/-]+(?:\s+[A-Za-z0-9_.:/-]+)*)$/i;
+  const sql = /^(insert|update|delete|create|drop|truncate)\b(?:\s+\S+){0,12}$/i;
+  return docker.test(text) || sql.test(text);
+}
+
+/** The write the person asked to run. A question about a write is not itself a write. */
+export function writeCommandFromPrompt(prompt: string) {
+  const text = prompt.trim();
+  if (!/\b(run|execute|clean|prune|delete|remove|insert|update|create|drop|truncate)\b/i.test(text)) return "";
+  const docker = text.match(/\bdocker\s+system\s+prune(?:\s+(?:-[A-Za-z]+|--[a-z-]+))*/i)
+    || text.match(/\bdocker\s+(?:container\s+|image\s+|volume\s+|network\s+)?(?:rm|rmi)\s+[A-Za-z0-9_.:/-]+(?:\s+[A-Za-z0-9_.:/-]+)*/i);
+  const sql = text.match(/\b(insert|update|delete|create|drop|truncate)\b(?:\s+\S+){0,12}/i);
+  const command = (docker?.[0] || sql?.[0] || "").replace(/\s+/g, " ").trim();
+  return isWriteSshCommand(command) ? command : "";
+}
+
+/** Open a session. The command is not cut off. A handshake failure is reported before the command starts. */
+function sshSession(
+  host: string,
+  user: string,
+  pem: string,
+  password: string,
+  command: string,
+  onStatus?: (line: string) => void,
+) {
   return new Promise<string>((resolve, reject) => {
     const conn = new Client();
-    const timer = setTimeout(() => {
-      conn.end();
-      reject(new Error("SSH timed out"));
-    }, 20000);
     let out = "";
+    let phase: "connecting" | "running" = "connecting";
+    const fail = (err: Error) => {
+      conn.end();
+      // A dropped session still keeps every byte the command already printed.
+      const error = new Error(`${phase === "running" ? "CONNECTED" : "NOT_CONNECTED"} ${err.message}`) as Error & { output?: string };
+      error.output = out;
+      reject(error);
+    };
     const done = (value: string) => {
-      clearTimeout(timer);
       conn.end();
       resolve(value);
     };
@@ -387,15 +413,15 @@ function sshSession(host: string, user: string, pem: string, password: string, c
         finish(prompts.map(() => password));
       })
       .on("ready", () => {
+        phase = "running";
+        onStatus?.(command ? `Connected. Running ${command}.` : "Connected.");
         if (!command) {
           done("connected");
           return;
         }
         conn.exec(command, (err, stream) => {
           if (err) {
-            clearTimeout(timer);
-            conn.end();
-            reject(err);
+            fail(err);
             return;
           }
           stream.on("data", (buf: Buffer) => {
@@ -408,8 +434,7 @@ function sshSession(host: string, user: string, pem: string, password: string, c
         });
       })
       .on("error", (err: Error) => {
-        clearTimeout(timer);
-        reject(err);
+        fail(err);
       })
       .connect({
         host,
@@ -418,14 +443,22 @@ function sshSession(host: string, user: string, pem: string, password: string, c
         password: password || undefined,
         privateKey: pem || undefined,
         tryKeyboard: Boolean(password),
-        readyTimeout: 18000,
+        readyTimeout: 0,
         hostVerifier: () => true,
       });
   });
 }
 
-/** Sign in. The remote command is empty unless the request asked for one. */
-export async function signIn(machineId: string, prompt = "", preferredHost = "", command = "", preferredUser = "") {
+/** Sign in. A write runs only after the caller has already checked the operator role. */
+export async function signIn(
+  machineId: string,
+  prompt = "",
+  preferredHost = "",
+  command = "",
+  preferredUser = "",
+  permitWrite = false,
+  onStatus?: (line: string) => void,
+) {
   const opened = await openMachine(machineId, prompt);
   const where = opened.machine.id;
   const host = preferredHost || opened.host;
@@ -434,8 +467,13 @@ export async function signIn(machineId: string, prompt = "", preferredHost = "",
   opened.user = user;
   if (!opened.pem && opened.machine.pem) return { ok: false as const, summary: opened.summary, machine: opened.machine, user: opened.user, host };
   if (!host) return { ok: false as const, summary: opened.ok ? `No address was found for ${where}.` : opened.summary, machine: opened.machine, user: opened.user, host: "" };
-  if (command && !SSH_COMMANDS.has(command)) {
-    return { ok: false as const, summary: `The command is outside the request, so ${where} was not changed.`, machine: opened.machine, user: opened.user, host };
+  // Reads stay on the fixed list. A write is a separate command and needs the role check to have passed.
+  const writing = Boolean(command) && isWriteSshCommand(command);
+  if (command && !SSH_COMMANDS.has(command) && !(writing && permitWrite)) {
+    const summary = writing
+      ? `This command changes ${where}. It was not approved, so nothing was changed.`
+      : `The command is outside the request, so ${where} was not changed.`;
+    return { ok: false as const, summary, machine: opened.machine, user: opened.user, host };
   }
   // A saved key, or a Windows password, confirms the session without a diagnostic command.
   if (opened.pem || (opened.machine.role === "windows" && !opened.pem)) {
@@ -444,26 +482,33 @@ export async function signIn(machineId: string, prompt = "", preferredHost = "",
       return { ok: false as const, summary: `Reached the Tailscale address for ${where}, but the Windows sign-in password is not set.`, machine: opened.machine, user: opened.user, host };
     }
     try {
-      const stdout = await sshSession(host, opened.user, opened.pem, password, command);
-      const shown = password ? stdout.split(password).join("").trim() : stdout.trim();
+      const stdout = await sshSession(host, opened.user, opened.pem, password, command, onStatus);
+      // The Windows password is removed. The rest of the command log is stored whole.
+      const shown = (password ? stdout.split(password).join("") : stdout).trim();
       const summary = command
-        ? `Signed in to ${where} as ${opened.user}. Command output: ${shown.slice(0, 1500) || "(empty)"}`
-        : `Signed in to ${where} as ${opened.user}.`;
+        ? `Connected to ${where} as ${opened.user}. The command finished.\n${shown || "(empty)"}`
+        : `Connected to ${where} as ${opened.user}.`;
       return { ok: true as const, summary, machine: opened.machine, user: opened.user, host };
     } catch (err) {
       const raw = err instanceof Error ? err.message : "SSH failed";
+      const captured = err && typeof err === "object" && "output" in err && typeof (err as { output?: unknown }).output === "string" ? (err as { output: string }).output : "";
       const text = password ? raw.split(password).join("") : raw;
-      const detail = /authentication methods failed|permission denied|all configured authentication/i.test(text)
-        ? `Reached ${where} at ${host}, but the sign-in was rejected for ${opened.user}.`
-        : /timed out|operation timed out/i.test(text)
-          ? `SSH to ${where} at ${host} did not finish.`
-          : `Could not sign in to ${where} as ${opened.user}.`;
-      return { ok: false as const, summary: detail, machine: opened.machine, user: opened.user, host };
+      // Whatever reached this console is kept after the status line. Nothing already printed is dropped.
+      const logged = (password ? captured.split(password).join("") : captured).trim();
+      // NOT_CONNECTED means the handshake never finished, so the command was not sent.
+      const detail = /NOT_CONNECTED|ECONNREFUSED|ENOTFOUND|EHOSTUNREACH|timed out while waiting for handshake/i.test(text)
+        ? `Could not connect to ${where} at ${host}. The command did not start.`
+        : /authentication methods failed|permission denied|all configured authentication/i.test(text)
+          ? `Connected to ${where} at ${host}, but the sign-in was rejected for ${opened.user}. The command did not start.`
+          : /CONNECTED /i.test(text)
+            ? `Connected to ${where} at ${host}. The command was running and then stopped.`
+            : `Could not sign in to ${where} as ${opened.user}.`;
+      return { ok: false as const, summary: logged ? `${detail}\n${logged}` : detail, machine: opened.machine, user: opened.user, host };
     }
   }
   const args = [
     "-o", "BatchMode=yes",
-    "-o", "ConnectTimeout=12",
+    "-o", "ConnectTimeout=0",
     "-o", "StrictHostKeyChecking=accept-new",
     "-o", "UserKnownHostsFile=/dev/null",
   ];
@@ -472,7 +517,18 @@ export async function signIn(machineId: string, prompt = "", preferredHost = "",
   }
   args.push(`${opened.user}@${host}`, command || "exit");
   try {
-    const { stdout } = await sshCommand(args, 18000);
+    const { stdout } = await sshCommand(args);
+    // A command's whole printout is the result. A bare sign-in only needs the hostname.
+    if (command) {
+      const shown = stdout.trim();
+      return {
+        ok: true as const,
+        summary: `Connected to ${where} as ${opened.user}. The command finished.\n${shown || "(empty)"}`,
+        machine: opened.machine,
+        user: opened.user,
+        host,
+      };
+    }
     const hostname = stdout.trim().split("\n").filter(Boolean).pop() || opened.host;
     return {
       ok: true as const,
@@ -492,9 +548,10 @@ export async function signIn(machineId: string, prompt = "", preferredHost = "",
         : `Reached ${where} at ${host} over Tailscale, but ${opened.user} did not accept this Mac.`
       : /tailscale ssh requires|to authenticate, visit/i.test(text)
         ? `Tailscale is connected, but Tailscale SSH on ${where} is waiting for a browser check on this Mac.`
-        : /timed out|operation timed out/i.test(text) || extra.killed
-          ? `SSH to ${where} at ${host} did not finish.`
+        : /connection refused|could not resolve|no route|network is unreachable/i.test(text)
+          ? `Could not connect to ${where} at ${host}. The command did not start.`
           : `Could not sign in to ${where} as ${opened.user}.`;
-    return { ok: false as const, summary: detail, machine: opened.machine, user: opened.user, host };
+    const remote = chunk(extra.stdout).replace(/https:\/\/login\.tailscale\.com\/\S+/g, "").trim();
+    return { ok: false as const, summary: remote ? `${detail}\n${remote}` : detail, machine: opened.machine, user: opened.user, host };
   }
 }

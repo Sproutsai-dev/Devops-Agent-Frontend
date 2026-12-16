@@ -39,7 +39,9 @@ export function AssistantCard({
   const workflowName = String(payload?.workflow || run?.workflow || "");
   // Older plans stored one chip for every consumer. Show the container only when this plan reads it.
   const consumerLine = workflowName === "consumer_create" && (consumerMachine || steps.length) ? consumerUseChip(consumerMachine, usesContainer) : "";
+  const liveState = String(run?.state || "");
   const chips = ((payload?.chips as string[]) || [])
+    .map((chip) => (chip.startsWith("State:") && liveState ? `State: ${liveState}` : chip))
     .filter((chip) => !chip.startsWith("Model:"))
     .flatMap((chip) => {
       if (!consumerLine) return [chip];
@@ -49,8 +51,15 @@ export function AssistantCard({
     .filter((chip, index, list) => chip && list.indexOf(chip) === index);
   const workflow = String(payload?.workflow || run?.workflow || "");
   const service = String(payload?.service || run?.services?.[0] || "");
-  const conversational = workflow === "reply" || workflow === "ssh" || !steps.length;
+  const shellWrite = steps.some((step) => step.tool === "vm.ssh" && step.tier === "T1");
+  const conversational = (workflow === "reply" || workflow === "ssh" || !steps.length) && !shellWrite;
   const state = String(run?.state || payload?.state || "");
+  // Release plan is only a deploy. A health check is an investigation. Every other plan is an execution.
+  const planTitle = /^(staging|patch_release|full_production_release|individual_prod_deploy|single_service_release|production_deploy|full_release)$/.test(workflow)
+    ? "Release plan"
+    : /investig|troubleshoot/.test(workflow)
+      ? "Investigation plan"
+      : "Execution plan";
   const followUps = [
     { title: "Shorten the plan", prompt: `Shorten the ${workflow.replaceAll("_", " ")} plan for ${service}` },
     { title: "Make the tone more senior", prompt: `Explain the ${workflow.replaceAll("_", " ")} plan for ${service} for a senior operator` },
@@ -70,7 +79,7 @@ export function AssistantCard({
     <article className="rounded-2xl border border-[#E8ECF4] bg-white p-5 shadow-[0_8px_30px_rgba(31,99,255,0.06)]">
       {!conversational && (
       <p className="mb-1 text-xs font-medium text-[#6D5EF6]">
-        {workflow.includes("investig") ? "Investigation" : "Release plan"}
+        {planTitle}
       </p>
       )}
       <p className="mb-3 text-sm whitespace-pre-wrap text-[#1F2937]">

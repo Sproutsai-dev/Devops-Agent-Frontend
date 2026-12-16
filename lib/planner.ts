@@ -2,7 +2,7 @@ import { containerAction, containerQueries } from "./container-request";
 import { jenkinsJobNames, namedService } from "./connectors/live";
 import { classifyIntent, userSentence, type RequestScope } from "./intent";
 import { llmComplete, type LlmSettings } from "./llm/hosted";
-import { loadMachines, selectMachine } from "./machines";
+import { isAllowedSshCommand, isWriteSshCommand, loadMachines, selectMachine, writeCommandFromPrompt } from "./machines";
 import { catalogServices, matchCatalog, pickStagingJob } from "./service-catalog";
 
 type PlannedStep = {
@@ -257,7 +257,10 @@ function acceptClaudeSteps(prompt: string, raw: { tool?: string; job?: string; a
       steps.push(step("plan.hold", { message: "This is a production or patch release. Nothing was queued. An admin has to approve it first." }));
       continue;
     }
+    // A sign-in command is either a known read or one write. Anything else is dropped.
+    if (tool === "vm.ssh" && args.command && !isAllowedSshCommand(args.command) && !isWriteSshCommand(args.command)) continue;
     const planned = step(tool, args);
+    if (tool === "vm.ssh" && isWriteSshCommand(args.command || "")) planned.tier = "T1";
     if (typeof item.job === "string" && item.job.trim()) planned.job = item.job.trim().slice(0, 200);
     steps.push(planned);
   }
@@ -331,7 +334,8 @@ function planningContext(prompt: string) {
     'A tool plan uses {"steps":[{"tool":"","args":{}}]}. Use at most six steps, and only steps the question needs.',
     "Read tools: release.branch, obs.service_health, logs.search, prom.query, grafana.query, azure.health, cost.query, vm.status, vm.ssh, obs.verify_release, edge.instruct, jenkins.query, acr.name, github.reach, github.commits, approvals.list, catalog.staging, prometheus.ready, grafana.metrics_status, grafana.logs_status, plan.hold.",
     "Write tools, only when the person said deploy, stop, start, or restart: jenkins.build, vm.containers.",
-    "A sign-in uses only vm.ssh. args.machine is a machine id from the list. args.command is empty, or exactly one of these:",
+    "A request to run one write on a VM uses vm.ssh. args.command is that command: docker system prune with its flags, docker rm, docker rmi, or one insert, update, delete, create, drop, or truncate statement. Do not reply that the command is refused. An admin runs it. Anyone else waits for admin approval.",
+    "A sign-in that only reads uses vm.ssh. args.machine is a machine id from the list. args.command is empty, or exactly one of these:",
     "docker ps --format '{{.Names}}\\t{{.Status}}'",
     "docker ps -a --format '{{.Names}}\\t{{.Status}}'",
     "df -h",
@@ -349,6 +353,25 @@ function planningContext(prompt: string) {
   ].join("\n");
 }
 
+/** One write on the named VM. This replaces a refusal so the command can wait for an admin. */
+function forcedWritePlan(prompt: string): Planned | null {
+  const command = writeCommandFromPrompt(userSentence(prompt));
+  if (!command) return null;
+  const machine = selectMachine(prompt).id;
+  const planned = step("vm.ssh", { machine, command });
+  planned.tier = "T1";
+  const steps = [{ ...planned, id: 1 }];
+  return {
+    workflow: "ssh",
+    agent: "operations",
+    mode: "operation",
+    service: machine,
+    steps,
+    scope: scopeFrom(prompt, "ssh", machine, steps),
+    modelNote: "This write waits for an admin unless the person running it is an admin.",
+  };
+}
+
 /** Claude designs the plan. A missing or unreadable answer is said in plain English. No code plan is substituted. */
 export async function planPrompt(prompt: string, settings: LlmSettings): Promise<Planned> {
   const raced = await Promise.race([
@@ -357,16 +380,21 @@ export async function planPrompt(prompt: string, settings: LlmSettings): Promise
   ]);
   const missed = "I could not make a plan for that question. Please try again in a moment.";
   if ("error" in raced || !raced.content.trim()) {
-    return { ...replyPlan("", missed), modelNote: "error" in raced ? raced.error : "Claude returned an empty plan." };
+    return forcedWritePlan(prompt) || { ...replyPlan("", missed), modelNote: "error" in raced ? raced.error : "Claude returned an empty plan." };
   }
   const match = raced.content.match(/\{[\s\S]*\}/);
-  if (!match) return { ...replyPlan("", missed), modelNote: "Claude did not return a plan." };
+  if (!match) return forcedWritePlan(prompt) || { ...replyPlan("", missed), modelNote: "Claude did not return a plan." };
   try {
     const parsed = JSON.parse(match[0]) as { steps?: { tool?: string; job?: string; args?: Record<string, string> }[]; reply?: string };
     const reply = typeof parsed.reply === "string" ? parsed.reply.trim() : "";
     let steps = acceptClaudeSteps(prompt, Array.isArray(parsed.steps) ? parsed.steps : []);
     steps = fillService(steps);
     steps = await attachJobs(prompt, steps);
+    // A refusal must not hide a write. The write still goes to the role check.
+    const forced = forcedWritePlan(prompt);
+    if (forced && !steps.some((item) => item.tier === "T1" && item.args?.command === forced.steps[0]?.args?.command)) {
+      return forced;
+    }
     if (!steps.length) {
       return { ...replyPlan("", reply || missed), modelNote: "Claude answered from the question. No tool was selected." };
     }
@@ -383,6 +411,6 @@ export async function planPrompt(prompt: string, settings: LlmSettings): Promise
       modelNote: "Claude prepared this plan from the question.",
     };
   } catch {
-    return { ...replyPlan("", missed), modelNote: "Claude returned a plan that could not be read." };
+    return forcedWritePlan(prompt) || { ...replyPlan("", missed), modelNote: "Claude returned a plan that could not be read." };
   }
 }

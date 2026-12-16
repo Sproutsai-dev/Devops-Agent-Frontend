@@ -11,6 +11,17 @@ type TraceEvent = {
   payload: { command?: string; summary?: string; ok?: boolean; tool?: string; percent?: number };
 };
 
+/**
+ * Prune image ids stay in the stored log. The terminal shows the command and the reclaimed total.
+ * A saved log that was cut off before that line says so, instead of listing image ids.
+ */
+function terminalOutput(text: string) {
+  const prune = /untagged:\s*sha256:|deleted:\s*sha256:|Deleted Images:|Total reclaimed space:/i.test(text);
+  if (!prune) return text;
+  const space = text.match(/Total reclaimed space:\s*\S+/i)?.[0];
+  return space || "Total reclaimed space: not in the saved log.";
+}
+
 /** Live percent and the commands the investigation is running, then the same trace after it finishes. */
 export function InvestigationTrace({ run }: { run: Run }) {
   const [events, setEvents] = useState<TraceEvent[]>([]);
@@ -53,29 +64,34 @@ export function InvestigationTrace({ run }: { run: Run }) {
 
   const lines: { kind: "cmd" | "out"; text: string }[] = [];
   if (events.length) {
-    let progress = "";
+    const progress: string[] = [];
     for (const event of events) {
       if (event.type === "step.started" && event.payload.command) {
-        progress = "";
+        progress.length = 0;
         lines.push({ kind: "cmd", text: event.payload.command });
       }
-      // A command line stays. A status line is replaced until the step finishes.
+      // Connection lines stay. A repeating build line replaces only the previous build line.
       if (event.type === "step.progress" && event.payload.summary) {
         const text = event.payload.summary;
         if (text.startsWith("$ ")) lines.push({ kind: "cmd", text: text.slice(2) });
-        else progress = text;
+        else if (progress[progress.length - 1] !== text) {
+          const previous = progress[progress.length - 1] || "";
+          if (/^(Build |Waiting )/.test(text) && /^(Build |Waiting )/.test(previous)) progress[progress.length - 1] = text;
+          else progress.push(text);
+        }
       }
       if (event.type === "step.finished") {
-        progress = "";
-        const text = event.payload.summary || (event.payload.ok ? "done" : "failed");
-        if (!text.startsWith("AZURE_ACCOUNT")) lines.push({ kind: "out", text });
+        progress.length = 0;
+        const fromPlan = run.plan?.steps.find((step) => step.summary && step.summary.length > (event.payload.summary || "").length)?.summary || "";
+        const text = fromPlan || event.payload.summary || (event.payload.ok ? "done" : "failed");
+        if (!text.startsWith("AZURE_ACCOUNT")) lines.push({ kind: "out", text: terminalOutput(text) });
       }
     }
-    if (progress) lines.push({ kind: "out", text: progress });
+    for (const text of progress) lines.push({ kind: "out", text: terminalOutput(text) });
   } else {
     for (const step of run.plan?.steps || []) {
       lines.push({ kind: "cmd", text: step.command || step.tool });
-      if (step.summary) lines.push({ kind: "out", text: step.summary });
+      if (step.summary) lines.push({ kind: "out", text: terminalOutput(step.summary) });
     }
   }
 
@@ -107,7 +123,7 @@ export function InvestigationTrace({ run }: { run: Run }) {
       >
         <div className="h-full rounded-full bg-[#6D5EF6] transition-all" style={{ width: `${pct}%` }} />
       </div>
-      <div className="max-h-64 overflow-auto rounded-lg bg-[#0F172A] p-3 font-mono text-xs leading-5 text-[#E5E7EB]">
+      <div className="ops-terminal-log rounded-lg bg-[#0F172A] p-3 font-mono text-xs leading-5 text-[#E5E7EB]">
         {lines.length === 0 && <p className="text-[#93C5FD]">Waiting for the first source…</p>}
         {lines.map((line, index) => (
           <p key={`${line.kind}-${index}`} className={line.kind === "cmd" ? "whitespace-pre-wrap text-[#93C5FD]" : "whitespace-pre-wrap text-[#D1D5DB]"}>

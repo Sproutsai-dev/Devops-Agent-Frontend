@@ -177,11 +177,9 @@ export default function ChatPage() {
                 {messages.map((m) => {
                   const own = runs[String(m.payload?.run_id || "")];
                   const ssh = own?.workflow === "ssh" || m.payload?.workflow === "ssh";
-                  const live = own?.state === "running" || own?.state === "awaiting_approval";
-                  // A sign-in that is still working shows the processing mark, not an empty card.
-                  if (m.role !== "user" && ssh && live) return null;
                   const text = ssh && own?.report ? plainSignInReport(own.report) : m.content;
-                  if (m.role !== "user" && ssh && !text) return null;
+                  // An empty sign-in bubble stays hidden. The terminal below still shows once the run exists.
+                  if (m.role !== "user" && ssh && !text && !own) return null;
                   if (m.role === "user") {
                     const file = storedFile(m.payload);
                     // Older questions folded the file name into the sentence. The file card carries that name now.
@@ -201,7 +199,7 @@ export default function ChatPage() {
                     <div key={m.id} className="space-y-4">
                       {listed ? (
                         <ServiceReport where={listed.where} noun={listed.noun} names={listed.names} command={command} />
-                      ) : (
+                      ) : text ? (
                         <AssistantCard
                           content={text}
                           payload={m.payload}
@@ -209,8 +207,9 @@ export default function ChatPage() {
                           run={own || null}
                           onApproved={() => setWatch((value) => value + 1)}
                         />
-                      )}
-                      {own && !listed ? reportFor(own) : null}
+                      ) : null}
+                      {own && ssh ? <InvestigationTrace run={own} /> : null}
+                      {own && !listed && !ssh ? reportFor(own) : null}
                     </div>
                   );
                 })}
@@ -219,7 +218,7 @@ export default function ChatPage() {
                     Health endpoint just now: <span className="font-medium">{liveHealth.name}</span> is {liveHealth.status}.
                   </p>
                 )}
-                {run?.state === "running" && run.workflow !== "reply" && <InvestigationTrace run={run} />}
+                {run?.state === "running" && run.workflow !== "reply" && run.workflow !== "ssh" && <InvestigationTrace run={run} />}
               </div>
             </div>
             <div className="border-t border-[#E3E7EE] bg-[#F7F8FB] px-4 py-3">

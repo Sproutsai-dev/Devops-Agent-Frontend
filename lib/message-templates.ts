@@ -144,6 +144,13 @@ export const NOTIFY_TEMPLATES: MessageTemplate[] = [
     body: "{{requester}} asked for a cost report.\nPrompt: {{prompt}}",
   },
   {
+    id: "tpl-ssh",
+    kind: "notification",
+    workflow: "ssh",
+    title: "Admin approval needed",
+    body: "{{requester}} asked to run a write on {{service}}.\nPrompt: {{prompt}}\nNothing runs until an admin approves it.",
+  },
+  {
     id: "tpl-default",
     kind: "notification",
     workflow: "default",

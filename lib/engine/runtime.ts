@@ -595,7 +595,10 @@ export async function startPrompt(prompt: string, principal: Principal, origin =
     !/\b(prod|production|metantz|database|mongo|postgres|redis)\b/.test(asked) &&
     !/\bdb\b/.test(asked);
   // A named container stop runs now. Prod releases still wait for approval.
-  const needsAdmin = max !== "T0" && !RUNS_WITHOUT_ADMIN.has(intent.workflow) && intent.workflow !== "container_control" && !onTestApp;
+  // An admin running a shell write does not wait. A member's write waits for an admin.
+  const shellWrite = steps.length > 0 && steps.every((item) => item.tool === "vm.ssh" && item.tier === "T1");
+  const adminRunsWrite = principal.role === "admin" && shellWrite;
+  const needsAdmin = !adminRunsWrite && max !== "T0" && !RUNS_WITHOUT_ADMIN.has(intent.workflow) && intent.workflow !== "container_control" && !onTestApp;
   const needsConfirm = false;
   const run: Run = {
     run_id,
@@ -725,6 +728,17 @@ async function finish(runId: string) {
       emit(runId, "step.finished", { id: step.id, status: "failed", summary: step.summary });
       continue;
     }
+    // A member cannot reach a write unless an admin already approved this run.
+    if (step.tool === "vm.ssh" && step.tier === "T1" && run.requester_role !== "admin") {
+      const approved = (globalStore.approvals[runId] || []).some((item) => item.status === "decided");
+      if (!approved) {
+        step.status = "failed";
+        step.summary = "This write needs an admin. It was not run.";
+        failed += 1;
+        emit(runId, "step.finished", { id: step.id, status: "failed", summary: step.summary });
+        continue;
+      }
+    }
     step.command = commandFor(step);
     emit(runId, "step.started", { id: step.id, tool: step.tool, tier: step.tier, command: step.command });
     emit(runId, "tool.called", { tool: step.tool, tier: step.tier, job: step.job, command: step.command });
@@ -737,12 +751,14 @@ async function finish(runId: string) {
     step.status = result.ok ? "succeeded" : "failed";
     step.summary = result.summary;
     if (!result.ok) failed += 1;
-    // The terminal shows a short line. The full output stays on the step for the report.
+    // The terminal keeps the command log, including a long prune. Other checks stay short.
     const trace = result.summary.startsWith("AZURE_ACCOUNT")
       ? "The result is in the report."
-      : result.summary.length > 280
-        ? `${result.summary.slice(0, 240).trim()}…`
-        : result.summary;
+      : step.tool === "vm.ssh"
+        ? result.summary
+        : result.summary.length > 280
+          ? `${result.summary.slice(0, 240).trim()}…`
+          : result.summary;
     emit(runId, "step.finished", { id: step.id, ok: result.ok, summary: trace });
     // A failed deploy must not be followed by a "release is healthy" check.
     if (!result.ok && (step.tool === "jenkins.build" || step.tool === "plan.hold")) {
