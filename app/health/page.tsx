@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { ChevronDown } from "lucide-react";
 import { toast } from "sonner";
@@ -30,6 +30,24 @@ export default function HealthPage() {
   const [focus, setFocus] = useState("");
   const router = useRouter();
   const { stage, servers, setStage } = useStage();
+  const [menuOpen, setMenuOpen] = useState(false);
+  const menuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    function close(event: MouseEvent) {
+      if (!menuRef.current?.contains(event.target as Node)) setMenuOpen(false);
+    }
+    function onKey(event: KeyboardEvent) {
+      if (event.key === "Escape") setMenuOpen(false);
+    }
+    document.addEventListener("mousedown", close);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", close);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [menuOpen]);
 
   async function load(instance: string) {
     const data = await readJson<HealthBoard>(`/api/v1/health/services?instance=${encodeURIComponent(instance)}`);
@@ -91,26 +109,40 @@ export default function HealthPage() {
     <div className="flex-1 overflow-auto px-6 py-6">
       <div className="mb-1 flex flex-wrap items-center justify-between gap-3">
         <h1 className="text-2xl font-semibold tracking-tight">Service health</h1>
-        <label className="block text-xs font-medium text-[#6B7280]">
+        <div ref={menuRef} className="relative shrink-0 text-xs font-medium text-[#6B7280]">
           Environment
-          <span className="relative mt-1 block">
-            <select
-              aria-label="Environment"
-              value={stage}
-              disabled={!servers.length}
-              onChange={(event) => setStage(event.target.value)}
-              className="h-10 w-56 appearance-none rounded-lg border border-[#D0D5DD] bg-white pl-3 pr-9 text-sm font-semibold text-[#1F2430] shadow-sm outline-none focus:border-[#6D5EF6] focus:ring-2 focus:ring-[#6D5EF6]/20 disabled:bg-[#F4F6FA]"
-            >
-              {!servers.length && <option value="">No hosts</option>}
-              {servers.map((option) => (
-                <option key={option.toLowerCase()} value={option}>
-                  {displayServerName(option)}
-                </option>
-              ))}
-            </select>
-            <ChevronDown className="pointer-events-none absolute top-1/2 right-3 h-4 w-4 -translate-y-1/2 text-[#6B7280]" />
-          </span>
-        </label>
+          <button
+            type="button"
+            aria-label="Environment"
+            aria-expanded={menuOpen}
+            disabled={!servers.length}
+            onClick={() => setMenuOpen((open) => !open)}
+            className="mt-1 flex h-10 w-56 items-center justify-between rounded-lg border border-[#D0D5DD] bg-white px-3 text-sm font-semibold text-[#1F2430] shadow-sm outline-none focus:border-[#6D5EF6] focus:ring-2 focus:ring-[#6D5EF6]/20 disabled:bg-[#F4F6FA]"
+          >
+            <span className="truncate">{stage ? displayServerName(stage) : "No hosts"}</span>
+            <ChevronDown className="h-4 w-4 shrink-0 text-[#6B7280]" />
+          </button>
+          {menuOpen && (
+            <div className="absolute right-0 z-30 mt-1 max-h-72 w-56 overflow-auto rounded-lg border border-[#D0D5DD] bg-white py-1 shadow-lg">
+              {servers.map((option) => {
+                const selected = option === stage;
+                return (
+                  <button
+                    key={option.toLowerCase()}
+                    type="button"
+                    className={`block w-full truncate px-3 py-2 text-left text-sm ${selected ? "bg-[#F3F0FF] font-semibold text-[#4C1D95]" : "text-[#1F2430] hover:bg-[#F4F6FA]"}`}
+                    onClick={() => {
+                      setStage(option);
+                      setMenuOpen(false);
+                    }}
+                  >
+                    {displayServerName(option)}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
       </div>
       {loading && <p className="mb-5 text-sm text-[#6B7280]">Loading service health…</p>}
       {checked && (

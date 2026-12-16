@@ -1,5 +1,6 @@
 /** Human-readable names for plan steps shown in chat, email, and notifications. */
 export const STEP_LABELS: Record<string, string> = {
+  "release.branch": "Read the patch release branch",
   "jenkins.build": "Deploy the service",
   "plan.hold": "Stop before deploying",
   "jenkins.set_tag": "Set the deploy tag in Jenkins",
@@ -11,6 +12,17 @@ export const STEP_LABELS: Record<string, string> = {
   "acr.list_tags": "List image tags in Azure Container Registry",
   "acr.get_digest": "Read the image digest",
   "acr.untag": "Remove old image tags",
+  "vm.ssh": "Sign in to the named machine",
+  "edge.instruct": "Ask the sub-agent on that machine",
+  "jenkins.query": "Read Jenkins without starting a build",
+  "acr.name": "Read the configured registry name",
+  "github.reach": "Check that GitHub answers",
+  "github.commits": "Read recent repository commits",
+  "approvals.list": "List open approvals",
+  "catalog.staging": "List staging services",
+  "prometheus.ready": "Check that Prometheus answers",
+  "grafana.metrics_status": "Check the Grafana metrics URL",
+  "grafana.logs_status": "Check the Grafana logs URL",
   "vm.containers": "Change the named containers",
   "vm.inspect": "Read the container on the VM",
   "vm.clone": "Start a second container from that image",
@@ -35,6 +47,11 @@ const MACHINE_PHRASES: Record<string, string> = {
   "sprouts-test-db": "sprouts test db server",
   "sprouts-prod-db": "sprouts prod db server",
   "metantz-test-app": "metantz test app server",
+  "metantz-prod-app": "metantz prod app server",
+  "dgx-1": "DGX 1",
+  "dgx-2": "DGX 2",
+  "elastic-node-1": "elastic node 1",
+  "elastic-node-2": "elastic node 2",
 };
 
 /** The VM name as an operator would say it. */

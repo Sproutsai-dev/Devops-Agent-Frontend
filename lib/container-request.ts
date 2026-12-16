@@ -1,7 +1,7 @@
 /** Turn "stop these containers" into names. Health, logs, and metrics are not part of this. */
 
 const FILLER =
-  /\b(stop|start|restart|containers?|from|the|these|those|two|also|on|in|prod|production|test|staging|server|app|please|both|them|just|only|sprouts|metantz)\b/g;
+  /\b(stop|start|restart|containers?|from|the|these|those|this|that|again|two|also|on|in|prod|production|test|staging|server|app|please|both|them|just|only|sprouts|metantz)\b/g;
 
 /** stop, start, or restart. Empty when the prompt is not asking to change containers. */
 export function containerAction(prompt: string) {
@@ -26,7 +26,9 @@ export function containerQueries(prompt: string) {
     .toLowerCase()
     .replace(/sprouts\s+(?:prod|production|test|staging)\s+(?:app|db)\s+server/g, " ")
     .replace(/metantz\s+(?:prod|production|test|staging)?\s*app\s+server/g, " ")
-    .replace(/sprouts-(?:prod|test)-(?:app|db)/g, " ");
+    .replace(/sprouts-(?:prod|test)-(?:app|db)/g, " ")
+    .replace(/\bdgx\s*[12]\b/g, " ")
+    .replace(/\belastic\s+node\s*[12]\b/g, " ");
   const queries: string[] = [];
   for (const part of text.split(/\band\b|,|&/)) {
     const cleaned = part.replace(FILLER, " ").replace(/\s+/g, " ").trim();

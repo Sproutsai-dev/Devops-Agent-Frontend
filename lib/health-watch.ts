@@ -42,7 +42,7 @@ async function checkHealthAndAlert() {
 
 /** Probe every source. Mail and notify only when the not-connected set changes. */
 async function checkSourcesAndAlert() {
-  const list = listConnectors();
+  const list = listConnectors().filter((source) => source.id !== "vm" && !/amaara|amara/i.test(source.name || ""));
   const results = await Promise.all(
     list.map(async (source) => {
       const result = await probeConnector(source.id);

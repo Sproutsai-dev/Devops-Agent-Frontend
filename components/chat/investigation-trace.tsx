@@ -55,11 +55,20 @@ export function InvestigationTrace({ run }: { run: Run }) {
   if (events.length) {
     let progress = "";
     for (const event of events) {
-      if (event.type === "step.started" && event.payload.command) lines.push({ kind: "cmd", text: event.payload.command });
-      if (event.type === "step.progress" && event.payload.summary) progress = event.payload.summary;
+      if (event.type === "step.started" && event.payload.command) {
+        progress = "";
+        lines.push({ kind: "cmd", text: event.payload.command });
+      }
+      // A command line stays. A status line is replaced until the step finishes.
+      if (event.type === "step.progress" && event.payload.summary) {
+        const text = event.payload.summary;
+        if (text.startsWith("$ ")) lines.push({ kind: "cmd", text: text.slice(2) });
+        else progress = text;
+      }
       if (event.type === "step.finished") {
         progress = "";
-        lines.push({ kind: "out", text: event.payload.summary || (event.payload.ok ? "done" : "failed") });
+        const text = event.payload.summary || (event.payload.ok ? "done" : "failed");
+        if (!text.startsWith("AZURE_ACCOUNT")) lines.push({ kind: "out", text });
       }
     }
     if (progress) lines.push({ kind: "out", text: progress });
@@ -74,15 +83,17 @@ export function InvestigationTrace({ run }: { run: Run }) {
     <section className="rounded-xl border border-[#E3E7EE] bg-white p-4">
       <div className="mb-2 flex items-center justify-between text-sm">
         <span className="font-medium">
-          {running
-            ? run.workflow === "staging"
-              ? "Deploying"
+          {run.workflow === "ssh"
+            ? "Terminal"
+            : running
+              ? run.workflow === "staging"
+                ? "Deploying"
+                : run.workflow === "container_control"
+                  ? "Changing containers"
+                  : "Preparing the report"
               : run.workflow === "container_control"
-                ? "Changing containers"
-                : "Preparing the report"
-            : run.workflow === "container_control"
-              ? "Container change"
-              : "Investigation trace"}
+                ? "Container change"
+                : "Investigation trace"}
         </span>
         <span className="tabular-nums text-[#6B7280]">{pct}%</span>
       </div>
@@ -99,8 +110,15 @@ export function InvestigationTrace({ run }: { run: Run }) {
       <div className="max-h-64 overflow-auto rounded-lg bg-[#0F172A] p-3 font-mono text-xs leading-5 text-[#E5E7EB]">
         {lines.length === 0 && <p className="text-[#93C5FD]">Waiting for the first source…</p>}
         {lines.map((line, index) => (
-          <p key={`${line.kind}-${index}`} className={line.kind === "cmd" ? "text-[#93C5FD]" : "whitespace-pre-wrap text-[#D1D5DB]"}>
-            {line.kind === "cmd" ? `$ ${line.text}` : line.text}
+          <p key={`${line.kind}-${index}`} className={line.kind === "cmd" ? "whitespace-pre-wrap text-[#93C5FD]" : "whitespace-pre-wrap text-[#D1D5DB]"}>
+            {line.kind === "cmd"
+              ? line.text.split("\n").map((part, partIndex) => (
+                  <span key={`${index}-${partIndex}`} className="block">
+                    $ {part}
+                  </span>
+                ))
+              : line.text}
+            {running && index === lines.length - 1 ? <span className="ops-terminal-cursor" /> : null}
           </p>
         ))}
       </div>

@@ -2,12 +2,14 @@
 
 import { useParams } from "next/navigation";
 import { useEffect, useState } from "react";
+import { AttachedFile, storedFile } from "@/components/chat/attached-file";
 import { Composer } from "@/components/chat/composer";
 import { Recents } from "@/components/chat/recents";
 import { AssistantCard } from "@/components/chat/assistant-card";
 import { SproutsBars } from "@/components/sprouts/bars";
 import { InvestigationTrace } from "@/components/chat/investigation-trace";
-import { investigationWriteup, writeupFromStored, type Writeup } from "@/lib/report-text";
+import { ServiceReport } from "@/components/chat/service-report";
+import { investigationWriteup, parseRunningServices, plainSignInReport, writeupFromStored, type Writeup } from "@/lib/report-text";
 import { api } from "@/lib/core";
 
 type Chat = { id: string; title: string; project_id: string; report: string | null; run_id: string | null; owner_id: string };
@@ -28,18 +30,18 @@ type Run = {
   };
 };
 
-function reportView(chat: Chat, run: Run | null) {
-  if (run?.state === "awaiting_approval" || run?.state === "running") return null;
-  const fromRun = run?.plan?.steps?.length
+function reportFor(run: Run) {
+  if (run.state === "awaiting_approval" || run.state === "running") return null;
+  if (run.workflow === "reply" || run.workflow === "ssh" || !run.report) return null;
+  // This card belongs to this run only. A later question has its own run.
+  const fromRun = run.plan?.steps?.length
     ? investigationWriteup({
         service: run.services?.[0] || "the service",
-        prompt: run.prompt || chat.title,
+        prompt: run.prompt.split("\nAttached file:")[0],
         steps: run.plan.steps.map((step) => ({ tool: step.tool, status: step.status, summary: step.summary })),
       })
-    : null;
-  const writeup = fromRun || (chat.report ? writeupFromStored(chat.report, "the service", chat.title) : null);
-  if (!writeup && !chat.report) return null;
-  return <ReportCard writeup={writeup} fallback={chat.report} />;
+    : writeupFromStored(run.report, run.services?.[0] || "the service", run.prompt);
+  return <ReportCard writeup={fromRun} fallback={run.report} />;
 }
 
 function ReportCard({ writeup, fallback }: { writeup: Writeup | null; fallback: string | null }) {
@@ -74,36 +76,50 @@ export default function ChatPage() {
   const params = useParams<{ id: string }>();
   const [chat, setChat] = useState<Chat | null>(null);
   const [messages, setMessages] = useState<Msg[]>([]);
+  const [runs, setRuns] = useState<Record<string, Run>>({});
   const [run, setRun] = useState<Run | null>(null);
   const [loading, setLoading] = useState(true);
   const [hidden, setHidden] = useState<"missing" | "forbidden" | null>(null);
   const [liveHealth, setLiveHealth] = useState<{ name: string; status: string } | null>(null);
+  const [watch, setWatch] = useState(0);
 
-  async function load() {
+  async function load(onlyLatest = false) {
     const one = await api(`chats/${params.id}`);
     if (!one.ok) {
       const body = (await one.json().catch(() => ({}))) as { detail?: string };
       setChat(null);
       setHidden(one.status === 403 || body.detail === "forbidden" ? "forbidden" : "missing");
       setLoading(false);
-      return;
+      return false;
     }
     const data = await one.json();
+    const msgs = (data.messages || []) as Msg[];
     setChat(data.chat);
-    setMessages(data.messages || []);
-    if (data.chat?.run_id) {
-      const r = await api(`runs/${data.chat.run_id}`);
-      if (r.ok) setRun((await r.json()).run);
-    }
+    setMessages(msgs);
+    // Each turn keeps its own run. While one is working, only that run is read again.
+    const ids = [...new Set(msgs.map((item) => String(item.payload?.run_id || "")).filter(Boolean))];
+    if (data.chat?.run_id && !ids.includes(data.chat.run_id)) ids.push(data.chat.run_id);
+    const wanted = onlyLatest && data.chat?.run_id ? [data.chat.run_id] : ids;
+    const next: Record<string, Run> = {};
+    await Promise.all(wanted.map(async (id) => {
+      const res = await api(`runs/${id}`);
+      if (res.ok) next[id] = ((await res.json()) as { run: Run }).run;
+    }));
+    setRuns((current) => ({ ...current, ...next }));
+    const latest = data.chat?.run_id ? next[data.chat.run_id] || null : null;
+    if (latest) setRun(latest);
     setHidden(null);
     setLoading(false);
+    return latest?.state === "running" || latest?.state === "awaiting_approval";
   }
 
   useEffect(() => {
     const service = run?.services?.[0];
+    // Drop the previous question's health line before reading this one.
+    setLiveHealth(null);
     if (!service || run?.workflow !== "investigate") return;
     let stop = false;
-    // The status on screen is the health endpoint right now, not a report saved in MongoDB.
+    // The status on screen is the health endpoint for this question, not an earlier service.
     void api("health/services")
       .then((res) => (res.ok ? res.json() : null))
       .then((data: { services?: { name: string; status: string }[] } | null) => {
@@ -118,11 +134,27 @@ export default function ChatPage() {
   }, [run?.run_id, run?.workflow, run?.services, run?.state]);
 
   useEffect(() => {
-    void load();
-    const t = setInterval(() => void load(), 1200);
-    return () => clearInterval(t);
+    let timer: ReturnType<typeof setInterval> | undefined;
+    let cancelled = false;
+    // Poll only while a run is still working. A finished chat stays quiet.
+    async function start() {
+      const active = await load(false);
+      if (cancelled || !active) return;
+      timer = setInterval(async () => {
+        const still = await load(true);
+        if (!still && timer) {
+          clearInterval(timer);
+          timer = undefined;
+        }
+      }, 1500);
+    }
+    void start();
+    return () => {
+      cancelled = true;
+      if (timer) clearInterval(timer);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [params.id]);
+  }, [params.id, watch]);
 
   return (
     <div className="flex h-full min-h-0">
@@ -142,33 +174,56 @@ export default function ChatPage() {
           <>
             <div className="flex-1 overflow-auto px-4 py-6">
               <div className="mx-auto max-w-2xl space-y-4">
-                {messages.map((m) =>
-                  m.role === "user" ? (
-                    <div key={m.id} className="flex justify-end">
-                      <div className="max-w-[80%] rounded-2xl bg-[#6D5EF6] px-4 py-2 text-sm text-white">{m.content}</div>
+                {messages.map((m) => {
+                  const own = runs[String(m.payload?.run_id || "")];
+                  const ssh = own?.workflow === "ssh" || m.payload?.workflow === "ssh";
+                  const live = own?.state === "running" || own?.state === "awaiting_approval";
+                  // A sign-in that is still working shows the processing mark, not an empty card.
+                  if (m.role !== "user" && ssh && live) return null;
+                  const text = ssh && own?.report ? plainSignInReport(own.report) : m.content;
+                  if (m.role !== "user" && ssh && !text) return null;
+                  if (m.role === "user") {
+                    const file = storedFile(m.payload);
+                    // Older questions folded the file name into the sentence. The file card carries that name now.
+                    const question = m.content.replace(/\n\nAttached: [\s\S]+$/, "").trim();
+                    return (
+                      <div key={m.id} className="flex justify-end">
+                        <div className="flex max-w-[80%] flex-col items-end gap-2">
+                          {file ? <AttachedFile file={file} /> : null}
+                          {question ? <div className="rounded-2xl bg-[#6D5EF6] px-4 py-2 text-sm text-white">{question}</div> : null}
+                        </div>
+                      </div>
+                    );
+                  }
+                  const listed = ssh && text ? parseRunningServices(text) : null;
+                  const command = own?.plan?.steps?.map((step) => step.command).filter(Boolean).join("\n") || "";
+                  return (
+                    <div key={m.id} className="space-y-4">
+                      {listed ? (
+                        <ServiceReport where={listed.where} noun={listed.noun} names={listed.names} command={command} />
+                      ) : (
+                        <AssistantCard
+                          content={text}
+                          payload={m.payload}
+                          chatId={chat.id}
+                          run={own || null}
+                          onApproved={() => setWatch((value) => value + 1)}
+                        />
+                      )}
+                      {own && !listed ? reportFor(own) : null}
                     </div>
-                  ) : (
-                    <AssistantCard
-                      key={m.id}
-                      content={m.content}
-                      payload={m.payload}
-                      chatId={chat.id}
-                      run={run}
-                      onApproved={() => void load()}
-                    />
-                  ),
-                )}
+                  );
+                })}
                 {liveHealth && (
                   <p className="rounded-xl border border-[#E3E7EE] bg-white px-4 py-3 text-sm">
                     Health endpoint just now: <span className="font-medium">{liveHealth.name}</span> is {liveHealth.status}.
                   </p>
                 )}
-                {(run?.workflow === "investigate" || run?.state === "running") && <InvestigationTrace run={run} />}
-                {reportView(chat, run)}
+                {run?.state === "running" && run.workflow !== "reply" && <InvestigationTrace run={run} />}
               </div>
             </div>
             <div className="border-t border-[#E3E7EE] bg-[#F7F8FB] px-4 py-3">
-              <Composer chatId={chat.id} projectId={chat.project_id} onDone={() => void load()} />
+              <Composer chatId={chat.id} projectId={chat.project_id} onDone={() => setWatch((value) => value + 1)} />
             </div>
           </>
         )}

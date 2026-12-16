@@ -1,5 +1,7 @@
-import { readdirSync, readFileSync } from "node:fs";
+import { execFile } from "node:child_process";
+import { readdirSync, readFileSync, statSync } from "node:fs";
 import { resolve } from "node:path";
+import { promisify } from "node:util";
 import { Client } from "ssh2";
 import { integrationUrl } from "../integrations";
 import {
@@ -15,21 +17,36 @@ import {
 } from "../deploy-repair";
 import { matchContainer } from "../container-request";
 import { machinePhrase } from "../labels";
-import { openMachine, readMachinePem } from "../machines";
+import { ensureTailscale, fleetTailscaleHost, isAllowedSshCommand, loadMachines, machineDirectory, openMachine, readMachinePem, signIn } from "../machines";
 import { canonicalServerName, displayServerName } from "../server-name";
-import { matchCatalog } from "../service-catalog";
+import { catalogServices, matchCatalog, pickStagingJob } from "../service-catalog";
+import { patchReleaseBranch } from "../standards";
 
 type Step = { tool: string; tier: string; job?: string; args?: Record<string, string> };
 type ConnectorStatus = "ok" | "offline" | "disconnected";
 
+const execFileAsync = promisify(execFile);
+const AZ_BINS = ["az", "/opt/homebrew/bin/az", "/usr/local/bin/az"];
+
 let siblingEnvFile: Record<string, string> | null = null;
+let siblingEnvMtime = 0;
 
 /** Credentials the operations agent already has, used when this console's own env left them blank. Values are never logged. */
 function siblingEnv(name: string) {
-  if (!siblingEnvFile) {
+  const path = resolve(process.cwd(), "../Devops-Agent-Backend/.env");
+  // Re-read when the file changes, so a subscription added later is not stuck on the first snapshot.
+  let mtime = 0;
+  try {
+    mtime = statSync(path).mtimeMs;
+  } catch {
+    siblingEnvFile = {};
+    return "";
+  }
+  if (!siblingEnvFile || mtime !== siblingEnvMtime) {
+    siblingEnvMtime = mtime;
     siblingEnvFile = {};
     try {
-      const text = readFileSync(resolve(process.cwd(), "../Devops-Agent-Backend/.env"), "utf8");
+      const text = readFileSync(path, "utf8");
       for (const line of text.split("\n")) {
         const trimmed = line.trim();
         if (!trimmed || trimmed.startsWith("#") || !trimmed.includes("=")) continue;
@@ -50,11 +67,11 @@ function basicAuth(user: string, password: string) {
   return "Basic " + Buffer.from(`${user}:${password}`).toString("base64");
 }
 
-/** ARM token from the service principal in the environment. Key Vault is not called. */
+/** ARM token from the service principal in this console or the operations-agent env. Key Vault is not called. */
 export async function azureArmToken(): Promise<string | null> {
-  const tenant = process.env.AZURE_TENANT_ID;
-  const clientId = process.env.AZURE_CLIENT_ID;
-  const clientSecret = process.env.AZURE_CLIENT_SECRET;
+  const tenant = await envOrVault("AZURE_TENANT_ID");
+  const clientId = await envOrVault("AZURE_CLIENT_ID");
+  const clientSecret = await envOrVault("AZURE_CLIENT_SECRET");
   if (!tenant || !clientId || !clientSecret) return null;
   const body = new URLSearchParams({
     grant_type: "client_credentials",
@@ -267,17 +284,15 @@ export async function probeConnector(id: string): Promise<{ ok: boolean; status:
       return { ok: true, status: "ok", detail: "GitHub token valid" };
     }
     if (id === "vm") {
-      const host = await envOrVault("VM_TEST_HOST");
-      const pem = pemFromCreds();
-      const user = (await envOrVault("VM_TEST_USER")) || "azureuser";
-      if (!host) return { ok: false, status: "disconnected", detail: "VM host is the SSH hostname for one machine. It is not set." };
-      if (!pem) return { ok: false, status: "disconnected", detail: "No PEM file in the creds folder." };
-      try {
-        await sshExec(host, user, pem, "true");
-        return { ok: true, status: "ok", detail: "VM accepted the key." };
-      } catch {
-        return { ok: false, status: "offline", detail: "VM host is set, but the SSH check did not connect." };
-      }
+      // One empty hostname is not the fleet. Tailscale lists every catalog machine.
+      const hosts = await machineDirectory();
+      const online = hosts.filter((item) => item.online && item.address);
+      if (!online.length) return { ok: false, status: "disconnected", detail: "Tailscale is not showing the catalog machines." };
+      const located = await addressForMachine("sprouts-prod-app");
+      const probe = await signIn("sprouts-prod-app", "", located.host);
+      const seen = `${online.length} of ${hosts.length} machines are on Tailscale.`;
+      if (probe.ok) return { ok: true, status: "ok", detail: `${probe.summary} ${seen}` };
+      return { ok: false, status: "offline", detail: `${probe.summary} ${seen}` };
     }
     if (id === "edge") {
       // Any VM dials this console. A recent report is the live check. There is no inbound connection.
@@ -778,7 +793,11 @@ function parameterValue(job: string, parameter: JenkinsParameter) {
 }
 
 /** A parameterized job rejects POST /build. Staging ACTION is Build & Deploy, not Build alone. */
-function jenkinsParameterBody(job: string, properties: { parameterDefinitions?: JenkinsParameter[] }[] | undefined) {
+function jenkinsParameterBody(
+  job: string,
+  properties: { parameterDefinitions?: JenkinsParameter[] }[] | undefined,
+  overrides?: Record<string, string>,
+) {
   const body = new URLSearchParams();
   for (const property of properties || []) {
     for (const parameter of property.parameterDefinitions || []) {
@@ -787,6 +806,11 @@ function jenkinsParameterBody(job: string, properties: { parameterDefinitions?: 
       body.set(parameter.name, value);
     }
   }
+  // A patch or production release passes these. They replace the job default.
+  const tag = overrides?.TAG || "";
+  const branch = overrides?.BRANCH || "";
+  if (tag) body.set("TAG", tag);
+  if (branch) body.set("BRANCH", branch);
   return body;
 }
 
@@ -838,11 +862,271 @@ function replacePipelineScript(xml: string, script: string) {
   return xml.replace(/<script>[\s\S]*?<\/script>/, `<script>${escapeXml(script)}</script>`);
 }
 
+type LocatedMachine = { host: string; source: string; user: string; name: string; group: string };
+
+/** Azure public address first. A deploy pipeline is used only when Azure has no virtual machine for this server. */
+async function addressForMachine(machineId: string): Promise<LocatedMachine> {
+  const machine = loadMachines().find((item) => item.id === machineId);
+  if (!machine) return { host: "", source: "", user: "", name: "", group: "" };
+  // DGX and Windows have no PEM. Bring Tailscale up, then use the live tailnet address.
+  if (machine.role === "dgx" || machine.role === "windows") {
+    const stopped = await ensureTailscale();
+    if (stopped) return { host: "", source: stopped, user: machine.user || "", name: "", group: "" };
+    const host = await fleetTailscaleHost(machine);
+    if (!host) return { host: "", source: `Tailscale is running, but ${machine.id} is not on this tailnet.`, user: machine.user || "", name: "", group: "" };
+    return { host, source: "Tailscale", user: machine.user || "", name: "", group: "" };
+  }
+  if (machine.host) return { host: machine.host, source: "the address saved for this server", user: machine.user || "", name: "", group: "" };
+  const azure = await addressFromAzure(machine.host_hints || [], machine.id);
+  // A public address from Azure is enough. Jenkins is only the fallback when that address is missing.
+  if (azure.host) {
+    return { host: azure.host, source: "Azure", user: azure.user || machine.user || "", name: azure.name, group: azure.group };
+  }
+  // Only the Sprouts app pipelines. Another service's deploy is not this server's address.
+  const jobs = appPipelineJobs(machine);
+  const session = await jenkinsSession();
+  if (jobs.length && !("refusal" in session)) {
+    for (const job of jobs) {
+      const located = await jenkinsLocate(session, job);
+      if ("error" in located) continue;
+      const script = (await readPipelineScript(session, located.path)).script;
+      const target = deployTarget(script);
+      if (target?.host) {
+        // Keep the Azure virtual machine, so a rejected key can still be read through the Azure account.
+        return {
+          host: target.host,
+          source: azure.name
+            ? "Azure has this server but no public address, so the address saved on its Sprouts deploy pipeline was used"
+            : "Azure does not list this server, so the address saved on its Sprouts deploy pipeline was used",
+          user: target.user || azure.user || machine.user || "",
+          name: azure.name,
+          group: azure.group,
+        };
+      }
+    }
+  }
+  // No public address anywhere. The Azure account can still run a read on the virtual machine it does list.
+  if (azure.name) {
+    return { host: "", source: "Azure", user: azure.user || machine.user || "", name: azure.name, group: azure.group };
+  }
+  return {
+    host: "",
+    source: "Azure does not list this server, and its Sprouts deploy pipeline does not record an address",
+    user: "",
+    name: "",
+    group: "",
+  };
+}
+
+type AzureVm = {
+  name?: string;
+  id?: string;
+  group?: string;
+  user?: string;
+  public?: string | null;
+  properties?: { osProfile?: { adminUsername?: string }; networkProfile?: { networkInterfaces?: { id?: string }[] } };
+};
+
+/** Run the signed-in Azure CLI. A missing binary tries the next path. The command text is not logged. */
+async function azOutput(args: string[], timeout: number) {
+  for (const bin of AZ_BINS) {
+    try {
+      const { stdout } = await execFileAsync(bin, args, { timeout });
+      return stdout;
+    } catch (err) {
+      const missing = (err as NodeJS.ErrnoException).code === "ENOENT";
+      if (missing) continue;
+      return "";
+    }
+  }
+  return "";
+}
+
+/** Virtual machines the signed-in Azure account can see. The service principal often cannot list them. */
+async function vmsFromAzureAccount() {
+  const stdout = await azOutput(
+    ["vm", "list", "-d", "--query", "[].{name:name, group:resourceGroup, user:osProfile.adminUsername, public:publicIps}", "-o", "json"],
+    40000,
+  );
+  if (!stdout.trim().startsWith("[")) return [];
+  try {
+    return JSON.parse(stdout) as AzureVm[];
+  } catch {
+    return [];
+  }
+}
+
+/** Prefer the closest name. A short hint must not beat the full server name. */
+function pickAzureVm(vms: AzureVm[], hints: string[], id: string) {
+  const needles = [id, ...hints].map((item) => item.toLowerCase().replace(/ /g, "-")).filter((item) => item.length > 4);
+  let best: { vm: AzureVm; score: number } | null = null;
+  for (const vm of vms) {
+    const name = (vm.name || "").toLowerCase();
+    if (!name) continue;
+    for (const hint of needles) {
+      if (name !== hint && !name.includes(hint)) continue;
+      if (!best || hint.length > best.score) best = { vm, score: hint.length };
+    }
+  }
+  return best?.vm;
+}
+
+/** Read-only command through the Azure account when the saved sign-in key does not match. */
+async function azureReadCommand(group: string, name: string, command: string) {
+  if (!/^[A-Za-z0-9_.()-]+$/.test(group) || !/^[A-Za-z0-9_.()-]+$/.test(name)) return "";
+  if (!isAllowedSshCommand(command)) return "";
+  const stdout = await azOutput(
+    ["vm", "run-command", "invoke", "-g", group, "-n", name, "--command-id", "RunShellScript", "--scripts", command, "-o", "json"],
+    120000,
+  );
+  if (!stdout.trim().startsWith("{")) return "";
+  try {
+    const body = JSON.parse(stdout) as { value?: { code?: string; message?: string }[] };
+    const hit = (body.value || []).find((item) => /succeeded/i.test(item.code || "") && item.message);
+    const message = hit?.message || "";
+    const marked = message.match(/\[stdout\]\s*([\s\S]*?)(?:\[stderr\]|$)/i);
+    return (marked?.[1] || "").trim();
+  } catch {
+    return "";
+  }
+}
+
+/** Sprouts backend and frontend pipelines for this app server. Other production jobs are not its address. */
+function appPipelineJobs(machine: { env: string; role: string }) {
+  if (machine.role !== "app") return [];
+  const jobs: string[] = [];
+  for (const service of catalogServices()) {
+    const blob = `${service.name} ${service.aliases.join(" ")}`.toLowerCase();
+    if (!/sptsbackend|sprouts backend|sprouts-frontend|sprouts frontend/.test(blob)) continue;
+    if (machine.env === "prod") jobs.push(...service.prodJobs);
+    else if (service.stagingDeploy) jobs.push(service.stagingDeploy);
+  }
+  return [...new Set(jobs)];
+}
+
+/** Public address and admin account of the Azure VM whose name matches this machine. Private addresses are not used. */
+async function addressFromAzure(hints: string[], id: string) {
+  const empty = { host: "", user: "", name: "", group: "" };
+  const fromAccount = await vmsFromAzureAccount();
+  const accountVm = pickAzureVm(fromAccount, hints, id);
+  // The signed-in Azure account is the source. The service principal list is only a backup.
+  if (accountVm?.name) {
+    const host = (accountVm.public || "").split(",")[0].trim();
+    return { host, user: accountVm.user || "", name: accountVm.name, group: accountVm.group || "" };
+  }
+  const token = await azureArmToken();
+  const sub = await envOrVault("AZURE_SUBSCRIPTION_ID");
+  if (!token || !sub) return empty;
+  const listed = await fetch(`https://management.azure.com/subscriptions/${sub}/providers/Microsoft.Compute/virtualMachines?api-version=2023-07-01`, {
+    headers: { authorization: `Bearer ${token}` },
+  });
+  if (!listed.ok) return empty;
+  const body = (await listed.json()) as {
+    value?: { name?: string; id?: string; properties?: { osProfile?: { adminUsername?: string }; networkProfile?: { networkInterfaces?: { id?: string }[] } } }[];
+  };
+  const vm = pickAzureVm(body.value || [], hints, id);
+  const nicId = vm?.properties?.networkProfile?.networkInterfaces?.[0]?.id;
+  const user = vm?.properties?.osProfile?.adminUsername || "";
+  const name = vm?.name || "";
+  const group = (vm?.id || "").match(/\/resourceGroups\/([^/]+)/i)?.[1] || "";
+  if (!nicId) return { host: "", user, name, group };
+  const nicRes = await fetch(`https://management.azure.com${nicId}?api-version=2023-05-01`, { headers: { authorization: `Bearer ${token}` } });
+  if (!nicRes.ok) return { host: "", user, name, group };
+  const nic = (await nicRes.json()) as { properties?: { ipConfigurations?: { properties?: { publicIPAddress?: { id?: string } } }[] } };
+  const publicId = nic.properties?.ipConfigurations?.[0]?.properties?.publicIPAddress?.id;
+  if (!publicId) return { host: "", user, name, group };
+  const ipRes = await fetch(`https://management.azure.com${publicId}?api-version=2023-05-01`, { headers: { authorization: `Bearer ${token}` } });
+  if (!ipRes.ok) return { host: "", user, name, group };
+  const ip = (await ipRes.json()) as { properties?: { ipAddress?: string } };
+  return { host: ip.properties?.ipAddress || "", user, name, group };
+}
+
 async function readPipelineScript(session: JenkinsSession, path: string) {
   const res = await jenkinsRead(session, `${path}/config.xml`);
   if (!res?.ok) return { xml: "", script: "" };
   const xml = await res.text();
   return { xml, script: extractPipelineScript(xml)?.script || "" };
+}
+
+/** Branch pattern from the registry. This does not open a pipeline. */
+function releaseNaming() {
+  try {
+    const text = readFileSync(resolve(process.cwd(), "../Devops-Agent-Backend/config/services.yaml"), "utf8");
+    const branch = text.match(/^ {2}branch:\s*"?([^"\n]+)"?/m)?.[1]?.trim() || "";
+    const patch = text.match(/^ {2}patch_tag:\s*"?([^"\n]+)"?/m)?.[1]?.trim() || "";
+    return { branch, patch };
+  } catch {
+    return { branch: "", patch: "" };
+  }
+}
+
+/** The branch a patch release uses. The Settings value wins. Nothing is built. */
+export async function patchBranch(service: string) {
+  const configured = patchReleaseBranch();
+  if (configured) {
+    const named = service ? ` for ${service}` : "";
+    return `Patch releases${named} use branch ${configured}. That branch is set in Settings. Nothing was built.`;
+  }
+  const naming = releaseNaming();
+  const pattern = naming.branch || "release/{major}.{minor}.{release}";
+  const tag = naming.patch || "{major}.{minor}.{release}.{patch:02d}";
+  const named = catalogServices().find((item) => item.name === service);
+  if (!named?.patchBuild) {
+    return `Patch releases use branch ${pattern}. The patch tag pattern is ${tag}. No pipeline was started.`;
+  }
+  // A named service can show the branch written in its patch job. The job is only read.
+  const session = await jenkinsSession();
+  if ("refusal" in session) {
+    return `Patch releases use branch ${pattern}. ${named.name} patch job is ${named.patchBuild}. It was not started. ${session.refusal}`;
+  }
+  const located = await jenkinsLocate(session, named.patchBuild);
+  if ("error" in located) {
+    return `Patch releases use branch ${pattern}. ${named.name} patch job is ${named.patchBuild}. It was not started.`;
+  }
+  const script = (await readPipelineScript(session, located.path)).script;
+  const branch = script.match(/\bBRANCH\s*=\s*["']([^"']+)["']/)?.[1] || "";
+  if (!branch) {
+    return `${named.name} patch job ${named.patchBuild} does not name a branch. The registry pattern is ${pattern}. Nothing was built.`;
+  }
+  return `${named.name} patch job ${named.patchBuild} uses branch ${branch}. The registry pattern is ${pattern}. Nothing was built.`;
+}
+
+/** Replace the TAG parameter, and BRANCH when that parameter exists. The rest of the script stays. */
+function applyReleaseValues(script: string, tag: string, branch: string) {
+  let next = script;
+  const apply = (name: string, value: string) => {
+    if (!value || !/^[A-Za-z0-9._/-]+$/.test(value)) return false;
+    const param = new RegExp(`(name:\\s*['"]${name}['"][^\\n]*defaultValue:\\s*['"])[^'"]*(['"])`);
+    if (param.test(next)) {
+      next = next.replace(param, `$1${value}$2`);
+      return true;
+    }
+    const line = new RegExp(`^(\\s*${name}=).*$`, "m");
+    if (line.test(next)) {
+      next = next.replace(line, `$1${value}`);
+      return true;
+    }
+    return false;
+  };
+  const tagSet = apply("TAG", tag);
+  if (branch) apply("BRANCH", branch);
+  return { script: next, tagSet };
+}
+
+/** Save the release tag onto the job, then the build sends the same values as parameters. */
+async function writeReleaseParameters(job: string, tag: string, branch: string) {
+  if (!tag) return { ok: false, summary: `${job} was not updated because the image tag was empty.` };
+  const session = await jenkinsSession();
+  if ("refusal" in session) return { ok: false, summary: session.refusal };
+  const located = await jenkinsLocate(session, job);
+  if ("error" in located) return { ok: false, summary: located.error };
+  const loaded = await readPipelineScript(session, located.path);
+  const applied = applyReleaseValues(loaded.script, tag, branch);
+  if (!applied.tagSet) return { ok: false, summary: `${job} has no TAG parameter to update, so it was not saved.` };
+  if (applied.script === loaded.script) return { ok: true, summary: `${job} already uses tag ${tag}.` };
+  const saved = await savePipelineScript(session, located.path, loaded.xml, applied.script);
+  if (!saved) return { ok: false, summary: `${job} could not be saved, so the tag was not changed.` };
+  return { ok: true, summary: `${job} now uses tag ${tag}${branch ? ` and branch ${branch}` : ""}.` };
 }
 
 /** Write the script back only when the edit is still a pipeline. The job is not saved otherwise. */
@@ -979,7 +1263,12 @@ async function followBuild(
   return { ok: false, summary: `${label} The pipeline was still running after 40 minutes.`, signature: "timeout", number, consoleText: "" };
 }
 
-export async function jenkinsBuild(job: string, live: boolean, onProgress?: (update: BuildUpdate) => void) {
+export async function jenkinsBuild(
+  job: string,
+  live: boolean,
+  onProgress?: (update: BuildUpdate) => void,
+  overrides?: Record<string, string>,
+) {
   const session = await jenkinsSession();
   if ("refusal" in session) throw new Error(session.refusal);
   const located = await jenkinsLocate(session, job);
@@ -988,7 +1277,7 @@ export async function jenkinsBuild(job: string, live: boolean, onProgress?: (upd
     lastBuild?: { number: number; result: string };
     property?: { parameterDefinitions?: JenkinsParameter[] }[];
   };
-  const parameters = jenkinsParameterBody(job, info.property);
+  const parameters = jenkinsParameterBody(job, info.property, overrides);
   const submitted = [...parameters.entries()].map(([name, value]) => `${name}=${value}`).join(", ");
   const label = submitted ? `${job} (${submitted})` : job;
   if (!live) {
@@ -1121,7 +1410,7 @@ export async function azureCost(month: string) {
   return { summary: total != null ? `Actual cost ${total} for ${month}` : `Cost query returned for ${month}` };
 }
 
-export async function acrTags(repo: string) {
+export async function acrTagNames(repo: string) {
   const token = await azureArmToken();
   const sub = await envOrVault("AZURE_SUBSCRIPTION_ID");
   const rg = await envOrVault("AZURE_ACR_RESOURCE_GROUP");
@@ -1133,7 +1422,11 @@ export async function acrTags(repo: string) {
   );
   if (!res.ok) throw new Error(`ACR ${res.status}`);
   const data = (await res.json()) as { tags?: { name: string }[] };
-  const names = (data.tags || []).map((t) => t.name);
+  return (data.tags || []).map((item) => item.name);
+}
+
+export async function acrTags(repo: string) {
+  const names = await acrTagNames(repo);
   return { summary: `Tags: ${names.slice(0, 12).join(", ") || "(none)"}` };
 }
 
@@ -1184,6 +1477,48 @@ async function vmContainerStep(step: Step, live: boolean): Promise<{ ok: boolean
   return { ok: true, summary: `Started ${dest} on ${opened.machine.id} from ${safeImage}. ${output}`.slice(0, 500) };
 }
 
+/** Jenkins reads. This never posts a build. */
+async function jenkinsReadOnly(prompt: string) {
+  const session = await jenkinsSession();
+  if ("refusal" in session) throw new Error(session.refusal);
+  const text = prompt.toLowerCase();
+  if (/\bqueue\b/.test(text)) {
+    const res = await jenkinsRead(session, "queue/api/json?tree=items[task[name]]");
+    if (!res?.ok) throw new Error(`Jenkins queue ${res?.status || 0}`);
+    const data = (await res.json()) as { items?: { task?: { name?: string } }[] };
+    const items = data.items || [];
+    const names = items.map((item) => item.task?.name).filter(Boolean).slice(0, 8);
+    return `Jenkins queue has ${items.length} item${items.length === 1 ? "" : "s"}${names.length ? `: ${names.join(", ")}` : ""}. No build was started.`;
+  }
+  const catalog = matchCatalog(prompt);
+  const jobs = await jenkinsJobNames();
+  if (/\blast\b/.test(text) && /\bbuild\b/.test(text)) {
+    const job = catalog ? pickStagingJob(catalog, prompt, jobs) : "";
+    if (!job) return `No staging pipeline matched ${catalog?.name || "that service"}. No build was started.`;
+    const located = await jenkinsLocate(session, job);
+    if ("error" in located) throw new Error(located.error);
+    const buildRes = await jenkinsRead(session, `${located.path}/lastSuccessfulBuild/api/json?tree=number,result`);
+    const last = buildRes?.ok ? ((await buildRes.json()) as { number?: number }) : null;
+    return last
+      ? `Last successful build of ${job} is #${last.number}. No new build was started.`
+      : `${job} has no successful build. No new build was started.`;
+  }
+  const service = catalog?.name || namedService(prompt) || "that service";
+  const tokens = (catalog ? [catalog.name, ...catalog.aliases] : [service])
+    .map((item) => item.toLowerCase().replace(/[^a-z0-9]/g, ""))
+    .filter((item) => item.length > 3);
+  const matched = jobs
+    .filter((job) => {
+      const low = job.toLowerCase();
+      if (/prod|patch|gold/.test(low)) return false;
+      return tokens.some((token) => low.includes(token));
+    })
+    .slice(0, 8);
+  return matched.length
+    ? `Jenkins jobs for ${service}: ${matched.join(", ")}. No build was started.`
+    : `No Jenkins job name matched ${service}. No build was started.`;
+}
+
 export async function executeStep(
   step: Step,
   liveWrites: boolean,
@@ -1194,16 +1529,85 @@ export async function executeStep(
     if (step.tool === "plan.hold") {
       return { ok: false, summary: step.args?.message || "Stopped before any deploy." };
     }
-    if (step.tool === "jenkins.build") {
-      return jenkinsBuild(step.job || "", liveWrites && write, onProgress);
+    if (step.tool === "edge.instruct") {
+      // The sub-agent runs this on the VM. This console only queues it.
+      const { instructMachine } = await import("../fleet");
+      const { listEdgeHosts } = await import("../edge-agent");
+      const action = step.args?.action || "investigate";
+      const unit = step.args?.unit || "";
+      const host = step.args?.host || "";
+      if (!host) {
+        const hosts = listEdgeHosts();
+        if (!hosts.length) {
+          return { ok: false, summary: "No sub-agent has called in, and the question did not name a machine. Nothing was run from this console." };
+        }
+        const lines: string[] = [];
+        for (const name of hosts) {
+          const sent = await instructMachine(name, action, unit);
+          lines.push(sent.detail);
+        }
+        return { ok: true, summary: lines.join(" ") };
+      }
+      const sent = await instructMachine(host, action, unit);
+      const output = sent.output ? ` ${sent.output.slice(0, 400)}` : "";
+      return { ok: sent.ok, summary: `${sent.detail}${output}`.trim() };
     }
-    if (step.tool === "jenkins.set_tag" || step.tool === "jenkins.create_job") {
+    if (step.tool === "jenkins.query") {
+      return { ok: true, summary: await jenkinsReadOnly(step.args?.prompt || step.args?.service || "") };
+    }
+    if (step.tool === "acr.name") {
+      const registry = await envOrVault("AZURE_ACR_NAME");
+      return { ok: Boolean(registry), summary: registry ? `The configured ACR name is ${registry}.` : "ACR name is not configured." };
+    }
+    if (step.tool === "github.reach") {
+      const gh = await envOrVault("GITHUB_TOKEN");
+      if (!gh) return { ok: false, summary: "GitHub is not connected." };
+      const res = await fetch("https://api.github.com/user", {
+        headers: { authorization: `Bearer ${gh}`, "user-agent": "sprouts-ops-console" },
+      }).catch(() => null);
+      if (!res) return { ok: false, summary: "GitHub could not be reached." };
+      return { ok: res.ok, summary: res.ok ? "GitHub answered. The console can reach it." : `GitHub answered ${res.status}.` };
+    }
+    if (step.tool === "github.commits") {
+      const service = step.args?.service || "that service";
+      return { ok: true, summary: `The service registry does not name a GitHub repository for ${service}, so no commits were read.` };
+    }
+    if (step.tool === "approvals.list") {
+      const { pendingApprovalLines } = await import("../engine/runtime");
+      return { ok: true, summary: pendingApprovalLines() };
+    }
+    if (step.tool === "catalog.staging") {
+      const names = catalogServices().filter((service) => service.stagingDeploy || service.stagingBuild).map((service) => service.name);
+      return { ok: true, summary: names.length ? `Staging services: ${names.join(", ")}. Nothing was deployed.` : "No staging services are registered. Nothing was deployed." };
+    }
+    if (step.tool === "prometheus.ready") {
+      const probed = await probeConnector("prometheus");
+      return { ok: probed.ok, summary: probed.detail };
+    }
+    if (step.tool === "grafana.metrics_status" || step.tool === "grafana.logs_status") {
+      const probed = await probeConnector(step.tool === "grafana.logs_status" ? "grafana_logs" : "grafana");
+      return { ok: probed.ok, summary: probed.detail };
+    }
+    if (step.tool === "release.branch") {
+      return { ok: true, summary: await patchBranch(step.args?.service || "") };
+    }
+    if (step.tool === "jenkins.build") {
+      return jenkinsBuild(step.job || "", liveWrites && write, onProgress, step.args);
+    }
+    if (step.tool === "jenkins.set_tag") {
+      if (!liveWrites && write) return { ok: true, summary: `Shadow: would set TAG=${step.args?.TAG || step.args?.tag || ""} on ${step.job}` };
+      const saved = await writeReleaseParameters(step.job || "", step.args?.TAG || step.args?.tag || "", step.args?.BRANCH || "");
+      return saved;
+    }
+    if (step.tool === "jenkins.create_job") {
       if (!liveWrites && write) return { ok: true, summary: `Shadow: skipped ${step.tool} on ${step.job}` };
       await jenkinsGetJob(step.job || "");
       return { ok: true, summary: `${step.tool} ${step.job}` };
     }
     if (step.tool === "logs.search") {
-      const name = safeName(step.args?.container || step.args?.service || "sptsbackend");
+      const named = (step.args?.container || step.args?.service || "").trim();
+      if (!named) return { ok: false, summary: "No service in that question matched the registry, so nothing was read." };
+      const name = safeName(named);
       const found = await searchGrafanaLogs(name);
       const sample = found.lines.slice(0, 3).filter(Boolean).join(" | ");
       return {
@@ -1215,7 +1619,9 @@ export async function executeStep(
     }
     if (step.tool === "obs.service_health") {
       // Same reading the Service health tab uses. Nothing is loaded from a stored report.
-      const name = safeName(step.args?.service || "sptsbackend");
+      const named = (step.args?.service || "").trim();
+      if (!named) return { ok: false, summary: "No service in that question matched the registry, so nothing was read." };
+      const name = safeName(named);
       const board = await liveHealth();
       const matched = containerCandidates(name, board.services.map((service) => service.name));
       const tiles = board.services.filter((service) => matched.includes(service.name));
@@ -1231,11 +1637,15 @@ export async function executeStep(
       return { ok: !down, summary: `After the pipeline completed. ${reading}` };
     }
     if (step.tool === "prom.query") {
-      const name = safeName(step.args?.service || "sptsbackend");
+      const named = (step.args?.service || "").trim();
+      if (!named) return { ok: false, summary: "No service in that question matched the registry, so nothing was read." };
+      const name = safeName(named);
       return { ok: true, summary: await readServiceSignals(name, "prometheus") };
     }
     if (step.tool === "grafana.query") {
-      const name = safeName(step.args?.service || "sptsbackend");
+      const named = (step.args?.service || "").trim();
+      if (!named) return { ok: false, summary: "No service in that question matched the registry, so nothing was read." };
+      const name = safeName(named);
       return { ok: true, summary: await readServiceSignals(name, "grafana") };
     }
     if (step.tool === "azure.health") {
@@ -1260,9 +1670,19 @@ export async function executeStep(
       const action = step.args?.action === "start" || step.args?.action === "restart" ? step.args.action : "stop";
       const queries = (step.args?.targets || "").split("||").map((item) => item.trim()).filter(Boolean);
       const opened = await openMachine(step.args?.machine || "", step.args?.service || "");
-      if (!opened.ok) return { ok: false, summary: opened.summary };
+      // The same address SSH uses. A Tailscale miss must not send this to a different host.
+      const located = await addressForMachine(step.args?.machine || opened.machine.id);
+      const host = located.host || opened.host;
+      if (!host) return { ok: false, summary: located.source || opened.summary || `No address is set for ${opened.machine.id}.` };
+      if (!opened.pem && opened.machine.pem) return { ok: false, summary: opened.summary };
       const where = machinePhrase(opened.machine.id);
-      const listed = await sshExec(opened.host, opened.user, opened.pem, "docker ps -a --format '{{.Names}}'", 20000);
+      let listed = "";
+      try {
+        listed = await sshExec(host, opened.user, opened.pem, "docker ps -a --format '{{.Names}}'", 20000);
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : "sign-in failed";
+        return { ok: false, summary: `Could not ${action} on ${where}. ${reason} Nothing was changed.` };
+      }
       const names = listed.split("\n").map((line) => line.trim()).filter((name) => /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(name));
       const chosen: string[] = [];
       const missing: string[] = [];
@@ -1274,14 +1694,14 @@ export async function executeStep(
         else missing.push(query);
       }
       if (!chosen.length) {
-        const why = ambiguous.length ? ambiguous.join(". ") : `None of ${queries.join(", ")} is on ${where}.`;
+        const why = ambiguous.length ? ambiguous.join(". ") : `Could not ${action} ${queries.join(", ")}. None of those containers are on ${where}.`;
         return { ok: false, summary: why };
       }
       if (!liveWrites || !write) {
         return { ok: true, summary: `Would ${action} ${chosen.join(" and ")} on ${where}.` };
       }
       const remote = `docker ${action} ${chosen.join(" ")} && docker inspect --format '{{.Name}} {{.State.Status}}' ${chosen.join(" ")}`;
-      const output = await sshExec(opened.host, opened.user, opened.pem, remote, 30000);
+      const output = await sshExec(host, opened.user, opened.pem, remote, 30000);
       const states = output
         .split("\n")
         .map((line) => line.replace(/^\//, "").trim())
@@ -1301,6 +1721,41 @@ export async function executeStep(
       const verb = action === "stop" ? "Stopped" : action === "start" ? "Started" : "Restarted";
       const done = changed.length ? `${verb} ${changed.join(" and ")} on ${where}.` : `Could not ${action} ${chosen.join(" and ")} on ${where}.`;
       return { ok: !missing.length && !ambiguous.length && !stuck.length, summary: `${done} ${extra}`.trim() };
+    }
+    if (step.tool === "vm.ssh") {
+      const machineId = step.args?.machine || "";
+      const command = step.args?.command || "";
+      const located = await addressForMachine(machineId);
+      if (!located.host && !located.name) {
+        const role = loadMachines().find((item) => item.id === machineId)?.role || "";
+        if (role === "dgx" || role === "windows") {
+          return { ok: false, summary: located.source || `Tailscale is not showing ${machineId}, so nothing was opened.` };
+        }
+        return { ok: false, summary: located.source || "Azure does not list this server, and its Sprouts deploy pipeline does not record an address." };
+      }
+      // The terminal shows the command while the sign-in and the read are still running.
+      onProgress?.({ summary: "Connecting.", percent: 30 });
+      // Try the saved key first. A rejected key is retried through the Azure account for a read-only command.
+      const opened = located.host
+        ? await signIn(machineId, step.args?.service || "", located.host, command, located.user)
+        : { ok: false as const, summary: "The server has no public address for a direct sign-in." };
+      if (opened.ok) {
+        const fromAzure = located.source === "Azure" ? "" : ` ${located.source}.`;
+        return { ok: true, summary: `${opened.summary}${fromAzure}`.trim() };
+      }
+      if (located.name && located.group && command && isAllowedSshCommand(command)) {
+        onProgress?.({ summary: "Reading the result.", percent: 70 });
+        const read = await azureReadCommand(located.group, located.name, command);
+        if (read) return { ok: true, summary: `AZURE_ACCOUNT\n${read}` };
+      }
+      if (/rejected|authentication methods failed|permission denied/i.test(opened.summary)) {
+        return {
+          ok: false,
+          summary: "I found the server in your Azure account, but the saved sign-in key does not match the key on the server, so the command did not run. Nothing on the server was changed.",
+        };
+      }
+      const fromAzure = located.source === "Azure" ? "" : ` ${located.source}.`;
+      return { ok: false, summary: `${opened.summary}${fromAzure}`.trim() };
     }
     if (step.tool === "vm.status") {
       const name = safeName(step.args?.service || "sptsbackend");
@@ -1417,6 +1872,8 @@ export function namedService(prompt: string) {
 export function commandFor(step: { tool: string; job?: string; args?: Record<string, string> }) {
   const service = safeName(step.args?.service || step.args?.container || "sptsbackend");
   switch (step.tool) {
+    case "release.branch":
+      return "read the patch release branch from the registry. No build is started.";
     case "obs.service_health":
       return `prometheus query up{job="${service}"}`;
     case "logs.search":
@@ -1427,6 +1884,12 @@ export function commandFor(step: { tool: string; job?: string; args?: Record<str
       return `grafana metrics query container cpu, memory, network, and host cpu, memory, disk for ${service}`;
     case "azure.health":
       return "azure GET resource health for the configured subscription";
+    case "vm.ssh":
+      return [`ssh ${step.args?.machine || "the server"}`, step.args?.command || "sign-in"].join("\n");
+    case "edge.instruct":
+      return `sub-agent ${step.args?.host || "unnamed"}: ${step.args?.action || "investigate"} ${step.args?.unit || ""}`.trim();
+    case "jenkins.query":
+      return "jenkins read. No build is started.";
     case "vm.status":
       return `ssh status: systemctl is-active ${service}; docker ps --filter name=${service}; journalctl -u ${service} -n 15`;
     case "vm.containers": {

@@ -8,6 +8,7 @@ import { SproutsBars } from "@/components/sprouts/bars";
 import { api } from "@/lib/core";
 
 const MAX_FILE_BYTES = 1_000_000;
+const FILE_FORMATS = "PDF, CSV, JSON, Markdown, YAML, XML, logs, and plain text. Up to 1 MB.";
 
 /** Text the planner can read. Binary uploads are refused instead of being guessed. */
 function readableText(raw: string) {
@@ -46,10 +47,40 @@ export function Composer({
       toast.error("That file is larger than 1 MB.");
       return;
     }
+    const pdf = picked.type === "application/pdf" || /\.pdf$/i.test(picked.name);
+    if (pdf) {
+      // The browser cannot read a PDF as text. The server extracts the words.
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ""));
+        reader.onerror = () => reject(new Error("unreadable"));
+        reader.readAsDataURL(picked);
+      }).catch(() => "");
+      const data = dataUrl.split(",")[1] || "";
+      if (!data) {
+        setFile(null);
+        toast.error("That PDF could not be read.");
+        return;
+      }
+      const res = await api("files/text", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ name: picked.name, data }),
+      });
+      const body = (await res.json().catch(() => ({}))) as { text?: string; detail?: string };
+      if (!res.ok || !body.text?.trim()) {
+        setFile(null);
+        toast.error(body.detail || "That PDF has no readable text.");
+        return;
+      }
+      setFile({ name: picked.name, text: body.text.slice(0, 12000) });
+      toast.success(`Attached ${picked.name}`);
+      return;
+    }
     const raw = await picked.text();
     if (!readableText(raw)) {
       setFile(null);
-      toast.error("Attach a text file, such as a log, JSON, CSV, or markdown note.");
+      toast.error("Attach a PDF, CSV, JSON, Markdown, YAML, log, or plain text file.");
       return;
     }
     setFile({ name: picked.name, text: raw.slice(0, 12000) });
@@ -66,7 +97,7 @@ export function Composer({
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
-          content: prompt || `Analyze ${file?.name || "the file"} and take the next step from the data in it.`,
+          content: prompt || `Explain ${file?.name || "the file"}.`,
           project_id: projectId,
           chat_id: chatId,
           attachment: file ? { name: file.name, text: file.text } : undefined,
@@ -81,7 +112,8 @@ export function Composer({
       const held = data.run?.plan?.steps?.find((step: { tool?: string; args?: { message?: string } }) => step.tool === "plan.hold");
       const staging = data.run?.workflow === "staging" || data.run?.workflow === "candidate_platform";
       if (data.run?.state === "failed" || held) toast.error(held?.args?.message || "That request did not run.");
-      else toast.success(waiting ? "Plan is waiting for approval." : staging ? "Staging deploy started." : "Started the check.");
+      else if (waiting) toast.success("Plan is waiting for approval.");
+      else if (staging) toast.success("Staging deploy started.");
       setText("");
       setFile(null);
       if (picker.current) picker.current.value = "";
@@ -123,11 +155,11 @@ export function Composer({
             <input
               ref={picker}
               type="file"
-              accept=".txt,.log,.json,.csv,.yml,.yaml,.md,.xml,.conf,text/plain"
+              accept=".pdf,.txt,.log,.json,.csv,.yml,.yaml,.md,.xml,.conf,application/pdf,text/plain"
               className="hidden"
               onChange={(event) => void chooseFile(event.target.files)}
             />
-            <button type="button" className="inline-flex items-center gap-1 hover:text-[#6D5EF6]" onClick={() => picker.current?.click()}>
+            <button type="button" title={FILE_FORMATS} className="inline-flex items-center gap-1 hover:text-[#6D5EF6]" onClick={() => picker.current?.click()}>
               <Paperclip className="h-3.5 w-3.5" /> Attach file
             </button>
           </div>
@@ -142,6 +174,7 @@ export function Composer({
           </button>
         </div>
       </div>
+      <p className="mt-2 px-1 text-xs text-[#6B7280]">{FILE_FORMATS}</p>
     </div>
   );
 }

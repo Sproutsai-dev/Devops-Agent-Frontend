@@ -8,6 +8,8 @@ export type CatalogService = {
   stagingDeploy: string;
   patchBuild: string;
   prodJobs: string[];
+  acrRepo: string;
+  fullRelease: boolean;
 };
 
 let cached: CatalogService[] | null = null;
@@ -149,6 +151,8 @@ function parseServices(text: string): CatalogService[] {
         stagingDeploy: "",
         patchBuild: "",
         prodJobs: [],
+        acrRepo: "",
+        fullRelease: true,
       };
       services.push(current);
       listKey = "";
@@ -175,6 +179,8 @@ function parseServices(text: string): CatalogService[] {
     } else if (key === "staging_build_job") current.stagingBuild = value;
     else if (key === "staging_deploy_job") current.stagingDeploy = value;
     else if (key === "patch_build_job") current.patchBuild = value;
+    else if (key === "acr_repo") current.acrRepo = value;
+    else if (key === "full_release") current.fullRelease = value !== "false";
     else if (key === "prod_deploy_jobs") {
       if (value.startsWith("[")) {
         current.prodJobs = value

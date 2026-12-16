@@ -1,3 +1,41 @@
+export type ServiceList = { where: string; noun: string; names: string[] };
+
+/** A container list, whether it was saved as a paragraph or as one name per line. */
+export function parseRunningServices(text: string): ServiceList | null {
+  const clean = text.trim();
+  const lined = clean.match(/^(\d+) (services|containers) are running on (.+)\.\n([\s\S]+)$/);
+  if (lined) {
+    const names = lined[4].split("\n").map((name) => name.trim()).filter(Boolean);
+    if (names.length) return { where: lined[3].replace(/^the /i, ""), noun: lined[2], names };
+  }
+  // Older answers put every name after a colon, sometimes after a sign-in sentence.
+  const older = clean.match(/(\d+) (services|containers) are running: ([^.]+)/);
+  if (!older) return null;
+  const names = older[3].split(",").map((name) => name.trim()).filter(Boolean);
+  if (!names.length) return null;
+  const where = clean.match(/on the ([^.]+?)\./)?.[1] || clean.match(/\bon ([a-z0-9-]+)\b/)?.[1] || "the server";
+  return { where, noun: older[2], names };
+}
+
+/** The remote command, without the ssh prefix the trace adds. */
+export function remoteCommand(command: string) {
+  const lines = command.split("\n").map((line) => line.trim()).filter(Boolean);
+  const remote = lines.length > 1 ? lines.slice(1).join("\n") : lines[0] || "";
+  return remote.replace(/^ssh [^:]+:\s*/, "");
+}
+
+/** Older sign-in reports used labels. Show the same outcome as a sentence. */
+export function plainSignInReport(text: string) {
+  const clean = text.trim();
+  if (!clean.startsWith("Request:")) return clean;
+  const result = clean.match(/^Result: (.*)$/m)?.[1] || "";
+  if (/rejected|authentication|not accepted/i.test(result)) {
+    return "I reached the server, but the saved sign-in key does not match the key on the server, so I could not run the command. Nothing on the server was changed.";
+  }
+  if (/Successfully connected|Signed in/i.test(clean)) return "I signed in. The session is ready. What should I run?";
+  return "That sign-in did not finish.";
+}
+
 /** Turn a finished run into a plain-English investigation the operator can read. */
 
 export type ReportStep = {
@@ -47,8 +85,11 @@ function gap(summary: string) {
   if (/github is not connected/i.test(text)) {
     return "GitHub is not connected, so the repository could not be read.";
   }
-  if (/azure is not connected|acr is not connected|azure subscription is not configured/i.test(text)) {
-    return "Azure is not connected, so cost and resource health could not be read.";
+  if (/acr is not connected/i.test(text)) {
+    return "Azure Container Registry is not connected, so image tags could not be listed.";
+  }
+  if (/azure is not connected|azure subscription is not configured/i.test(text)) {
+    return "Azure is not connected, so that Azure check could not be read.";
   }
   if (/grafana metrics are not connected/i.test(text)) {
     return "Grafana metrics are not connected, so that chart could not be read.";
@@ -109,6 +150,12 @@ function explain(step: ReportStep, service: string): { title: string; detail: st
         : `Reading after the pipeline completed. ${summary}`,
     };
   }
+  if (step.tool === "release.branch") {
+    return {
+      title: "Read the patch release branch",
+      detail: summary || why,
+    };
+  }
   if (step.tool === "jenkins.build" || step.tool === "jenkins.set_tag" || step.tool === "jenkins.create_job") {
     return {
       title: `Deploy ${name}`,
@@ -141,6 +188,12 @@ function explain(step: ReportStep, service: string): { title: string; detail: st
       detail: down
         ? `This step asks Azure whether resources in the configured subscription are available. ${why}`
         : `Azure answered. ${summary}`,
+    };
+  }
+  if (step.tool === "vm.ssh") {
+    return {
+      title: "Sign in to the machine you named",
+      detail: summary || why,
     };
   }
   if (step.tool === "vm.containers") {
@@ -197,10 +250,16 @@ export function investigationWriteup(input: {
     conclusion = deployFailed.summary || `We could not deploy ${service}. Nothing was queued.`;
   } else if (deployFailed) {
     conclusion = "The deploy did not finish.";
+  } else if (recorded.some((step) => step.tool === "release.branch" && !failed(step))) {
+    conclusion = recorded.find((step) => step.tool === "release.branch")?.summary || "The patch release branch was read. Nothing was built.";
   } else if (recorded.some((step) => step.tool === "jenkins.build" && step.status === "succeeded")) {
-    conclusion = "The deploy finished successfully.";
+    const summary = recorded.find((step) => step.tool === "jenkins.build")?.summary || "";
+    conclusion = /would trigger|shadow/i.test(summary) ? summary : "The deploy finished successfully.";
+  } else if (recorded.some((step) => step.tool === "vm.ssh")) {
+    conclusion = recorded.find((step) => step.tool === "vm.ssh")?.summary || "The sign-in finished.";
   } else if (recorded.some((step) => step.tool === "vm.containers" && !failed(step))) {
-    conclusion = "The containers you named were changed. Nothing else was checked.";
+    const summary = recorded.find((step) => step.tool === "vm.containers")?.summary || "";
+    conclusion = /^would\b/i.test(summary) ? summary : "The containers you named were changed. Nothing else was checked.";
   } else if (recorded.some((step) => step.tool === "vm.containers")) {
     conclusion = "Not every container you named was changed.";
   } else if (!recorded.length) {

@@ -47,8 +47,9 @@ export function AssistantCard({
       return [chip];
     })
     .filter((chip, index, list) => chip && list.indexOf(chip) === index);
-  const workflow = String(payload?.workflow || run?.workflow || "investigation");
-  const service = String(payload?.service || run?.services?.[0] || "sptsbackend");
+  const workflow = String(payload?.workflow || run?.workflow || "");
+  const service = String(payload?.service || run?.services?.[0] || "");
+  const conversational = workflow === "reply" || workflow === "ssh" || !steps.length;
   const state = String(run?.state || payload?.state || "");
   const followUps = [
     { title: "Shorten the plan", prompt: `Shorten the ${workflow.replaceAll("_", " ")} plan for ${service}` },
@@ -67,14 +68,17 @@ export function AssistantCard({
 
   return (
     <article className="rounded-2xl border border-[#E8ECF4] bg-white p-5 shadow-[0_8px_30px_rgba(31,99,255,0.06)]">
+      {!conversational && (
       <p className="mb-1 text-xs font-medium text-[#6D5EF6]">
         {workflow.includes("investig") ? "Investigation" : "Release plan"}
       </p>
+      )}
       <p className="mb-3 text-sm whitespace-pre-wrap text-[#1F2937]">
         {isMachineDump(content)
           ? "I checked this request. The investigation report below explains each step in plain language."
           : content}
       </p>
+      {!conversational && (
       <div className="mb-2 flex items-start justify-between gap-2">
         <div>
           <h2 className="text-base font-semibold capitalize">{workflow.replaceAll("_", " ")}</h2>
@@ -84,6 +88,7 @@ export function AssistantCard({
           {state === "awaiting_approval" ? "Awaiting confirmation" : state === "succeeded" ? "Done" : state === "failed" ? "Incomplete" : state === "cancelled" ? "Cancelled" : state}
         </span>
       </div>
+      )}
       {chips.length > 0 && (
         <div className="mb-3 flex flex-wrap gap-2">
           {chips.map((c) => (
@@ -93,9 +98,9 @@ export function AssistantCard({
           ))}
         </div>
       )}
-      {run?.plan && <PlanCard run={run} onApproved={onApproved} />}
-      <p className="mt-4 mb-2 text-[11px] tracking-wide text-[#9CA3AF]">TRY A PROMPT</p>
-      <div className="flex flex-wrap gap-2">
+      {!conversational && run?.plan && <PlanCard run={run} onApproved={onApproved} />}
+      {!conversational && <p className="mt-4 mb-2 text-[11px] tracking-wide text-[#9CA3AF]">TRY A PROMPT</p>}
+      {!conversational && <div className="flex flex-wrap gap-2">
         {followUps.map((p) => (
           <button
             key={p.title}
@@ -106,7 +111,7 @@ export function AssistantCard({
             {p.title}
           </button>
         ))}
-      </div>
+      </div>}
     </article>
   );
 }

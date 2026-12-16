@@ -22,6 +22,7 @@ const TABS = [
   { id: "password", label: "Change password" },
   { id: "users", label: "Users", admin: true },
   { id: "integration", label: "Integrations", admin: true },
+  { id: "standards", label: "Standards", admin: true },
   { id: "control", label: "AI model", admin: true },
   { id: "notification", label: "Notifications" },
   { id: "email", label: "Email", admin: true },
@@ -77,6 +78,7 @@ function SettingsBody() {
           {tab === "users" && <UsersPanel />}
           {tab === "notification" && <NotificationPrefs />}
           {tab === "integration" && <IntegrationPanel />}
+          {tab === "standards" && <StandardsPanel />}
           {tab === "control" && <ControlPanel kill={Boolean(me?.kill_switch)} live={Boolean(me?.live_writes)} refresh={refresh} />}
           {tab === "email" && <EmailPanel />}
         </div>
@@ -355,8 +357,8 @@ function NotificationPrefs() {
 
 function IntegrationPanel() {
   const [connectors, setConnectors] = useState<Connector[]>([]);
-  const [urls, setUrls] = useState({ jenkinsUrl: "", prometheusUrl: "", grafanaMetricsUrl: "", grafanaLogsUrl: "", vmHost: "", acrName: "" });
-  const [status, setStatus] = useState<Record<string, { urlSet?: boolean; tokenSet?: boolean; oauthReady?: boolean }>>({});
+  const [urls, setUrls] = useState({ jenkinsUrl: "", prometheusUrl: "", grafanaMetricsUrl: "", grafanaLogsUrl: "", acrName: "" });
+  const [status, setStatus] = useState<Record<string, { urlSet?: boolean; tokenSet?: boolean; oauthReady?: boolean; tokenMask?: string; tokenLabel?: string; subscriptionMask?: string; subscriptionSet?: boolean }>>({});
   async function load() {
     const [c, i] = await Promise.all([api("connectors"), api("integrations")]);
     if (c.ok) setConnectors((await c.json()).connectors || []);
@@ -367,7 +369,6 @@ function IntegrationPanel() {
         prometheusUrl: data.integrations?.prometheusUrl || "",
         grafanaMetricsUrl: data.integrations?.grafanaMetricsUrl || "",
         grafanaLogsUrl: data.integrations?.grafanaLogsUrl || "",
-        vmHost: data.integrations?.vmHost || "",
         acrName: data.integrations?.acrName || "",
       });
       setStatus(data.status || {});
@@ -397,13 +398,13 @@ function IntegrationPanel() {
     { key: "jenkinsUrl", label: "Jenkins URL", connector: "jenkins", statusKey: "jenkins" },
     { key: "grafanaMetricsUrl", label: "Grafana metrics URL", connector: "grafana", statusKey: "grafana" },
     { key: "grafanaLogsUrl", label: "Grafana logs URL", connector: "grafana_logs", statusKey: "grafana_logs" },
-    { key: "vmHost", label: "VM host", connector: "vm", statusKey: "vm" },
+    { key: "prometheusUrl", label: "Prometheus URL", connector: "prometheus", statusKey: "prometheus" },
     { key: "acrName", label: "ACR name", connector: "azure", statusKey: "azure" },
   ];
   return (
     <div className="space-y-3">
       <p className="text-xs text-[#6B7280]">The connected URL is shown here. Tokens stay in App Secrets / Key Vault.</p>
-      <p className="text-xs text-[#6B7280]">The arrow opens that URL. A source counts as connected only after Test live gets an answer.</p>
+      <p className="text-xs text-[#6B7280]">The arrow opens that URL. The header counts a source when its URL or token is set, or when Test live gets an answer. VM host and Amaara are not in that count.</p>
       {fields.map((f) => {
         const st = status[f.statusKey] || {};
         const connector = connectors.find((c) => c.id === f.connector);
@@ -413,7 +414,7 @@ function IntegrationPanel() {
             <div className="mb-2 flex items-center justify-between">
               <h2 className="text-sm font-semibold">{f.label}</h2>
               <div className="flex gap-2">
-                {st.urlSet && <Badge variant="outline">{f.key === "vmHost" ? "Host set" : f.key === "acrName" ? "Name set" : "URL set"}</Badge>}
+                {st.urlSet && <Badge variant="outline">{f.key === "acrName" ? "Name set" : "URL set"}</Badge>}
                 {st.tokenSet && <Badge className="bg-[#ECFDF3] text-[#15803D]">Token set</Badge>}
                 {connector && <Badge variant="outline">{connector.status}</Badge>}
               </div>
@@ -423,7 +424,7 @@ function IntegrationPanel() {
                 className="flex-1"
                 value={urls[f.key]}
                 onChange={(e) => setUrls({ ...urls, [f.key]: e.target.value })}
-                placeholder={f.key === "vmHost" ? "hostname" : f.key === "acrName" ? "registry name" : "https://…"}
+                placeholder={f.key === "acrName" ? "registry name" : "https://…"}
               />
               {href && (
                 <a
@@ -437,9 +438,6 @@ function IntegrationPanel() {
                 </a>
               )}
             </div>
-            {f.key === "vmHost" && (
-              <p className="mt-2 text-xs text-[#6B7280]">This is the one machine the console signs in to over SSH. It is a host name, not a web address. It stays empty until a host is set.</p>
-            )}
             {f.key === "acrName" && (
               <p className="mt-2 text-xs text-[#6B7280]">Registry names from the Azure subscription. Test live checks that Azure sign-in.</p>
             )}
@@ -458,7 +456,12 @@ function IntegrationPanel() {
         secretPath="/api/v1/secrets/github"
         oauthReady={Boolean(status.github?.oauthReady)}
         tokenSet={Boolean(status.github?.tokenSet)}
-        note="No token is saved for this console. A token that belongs to another product is not used. Paste one here, or connect with GitHub."
+        tokenMask={status.github?.tokenMask || ""}
+        note={
+          status.github?.tokenSet
+            ? "A GitHub token is saved. It is shown masked. Paste a new token only to replace it."
+            : "No GitHub token is saved yet. Create one under GitHub Settings, Developer settings, Personal access tokens. A classic token needs the repo scope. Paste it here. A token from another product is not used."
+        }
         onSaved={() => void load()}
         onTest={() => void probe("github")}
       />
@@ -469,12 +472,19 @@ function IntegrationPanel() {
         secretPath="/api/v1/secrets/azure"
         oauthReady={Boolean(status.azure?.oauthReady)}
         tokenSet={Boolean(status.azure?.tokenSet)}
-        note="Sign in with Microsoft, or paste an Azure token. The service principal in the environment is the other way in."
+        tokenMask={status.azure?.tokenMask || ""}
+        tokenLabel={status.azure?.tokenLabel || "Token"}
+        subscriptionMask={status.azure?.subscriptionMask || ""}
+        note={
+          status.azure?.subscriptionSet || status.azure?.tokenSet
+            ? "The subscription and service principal already in the environment are shown masked. Test live checks that Azure accepts that sign-in. The field stays masked until you paste a replacement."
+            : "Sign in with Microsoft, or paste an Azure token. The service principal in the environment is the other way in."
+        }
         onSaved={() => void load()}
         onTest={() => void probe("azure")}
       />
       {[
-        { id: "edge", label: "Sub-agent", note: "One sub-agent runs on Amaara and on any other VM. The machine calls this console. There is no inbound connection." },
+        { id: "edge", label: "Sub-agent", note: "One sub-agent runs on each VM and calls this console. Amaara is not part of this source count. There is no inbound connection." },
       ].map((extra) => {
         const connector = connectors.find((c) => c.id === extra.id);
         return (
@@ -505,6 +515,9 @@ function ConnectSource({
   secretPath,
   oauthReady,
   tokenSet,
+  tokenMask = "",
+  tokenLabel = "Token",
+  subscriptionMask = "",
   onSaved,
   onTest,
 }: {
@@ -515,11 +528,18 @@ function ConnectSource({
   secretPath: string;
   oauthReady: boolean;
   tokenSet: boolean;
+  tokenMask?: string;
+  tokenLabel?: string;
+  subscriptionMask?: string;
   onSaved: () => void;
   onTest: () => void;
 }) {
   const [token, setToken] = useState("");
+  const [replacing, setReplacing] = useState(false);
+  // The mask is only a display. Saving it would store bullets in place of the real secret.
+  const shownToken = !replacing && tokenMask && !token ? tokenMask : token;
   async function save() {
+    if (!token.trim() || token === tokenMask) return;
     const res = await fetch(secretPath, {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -528,7 +548,8 @@ function ConnectSource({
     if (!res.ok) toast.error("Could not save the token");
     else {
       setToken("");
-      toast.success("Token saved. It is not shown again.");
+      setReplacing(false);
+      toast.success("Token saved. It is shown masked.");
       onSaved();
     }
   }
@@ -536,7 +557,10 @@ function ConnectSource({
     <article className="rounded-2xl border border-[#E3E7EE] bg-white p-4 text-[#1F2430]">
       <div className="mb-2 flex items-center justify-between gap-2">
         <h2 className="text-sm font-semibold">{title}</h2>
-        {tokenSet && <Badge className="bg-[#ECFDF3] text-[#15803D]">Token set</Badge>}
+        <div className="flex gap-2">
+          {subscriptionMask && <Badge className="bg-[#ECFDF3] text-[#15803D]">Subscription set</Badge>}
+          {tokenSet && <Badge className="bg-[#ECFDF3] text-[#15803D]">Token set</Badge>}
+        </div>
       </div>
       <p className="text-xs text-[#6B7280]">{note}</p>
       <div className="mt-3 flex flex-wrap items-center gap-2">
@@ -548,20 +572,118 @@ function ConnectSource({
         </Button>
       </div>
       {!oauthReady && <p className="mt-2 text-xs text-[#6B7280]">Add the client id and secret in .env before the sign-in button can start.</p>}
-      <div className="mt-3 flex flex-wrap gap-2">
+      {subscriptionMask && (
+        <label className="mt-3 block text-xs text-[#6B7280]">
+          Subscription
+          <Input className="mt-1" readOnly value={subscriptionMask} aria-label={`${title} subscription`} />
+        </label>
+      )}
+      <label className="mt-3 block text-xs text-[#6B7280]">
+        {tokenLabel}
+        <div className="mt-1 flex flex-wrap gap-2">
         <Input
-          type="password"
-          value={token}
+          type={shownToken === tokenMask && tokenMask ? "text" : "password"}
+          value={shownToken}
           autoComplete="off"
           placeholder="Paste a token"
-          aria-label={`${title} token`}
-          onChange={(e) => setToken(e.target.value)}
+          aria-label={`${title} ${tokenLabel}`}
+          onFocus={() => {
+            // Clear the mask only while replacing. Blur restores it if nothing new was typed.
+            if (tokenMask && !replacing) setReplacing(true);
+          }}
+          onBlur={() => {
+            if (!token.trim()) setReplacing(false);
+          }}
+          onChange={(e) => {
+            const next = e.target.value;
+            // A keystroke on the mask must not keep the bullets as part of the new secret.
+            if (!replacing && tokenMask && next.includes("•")) {
+              setReplacing(true);
+              setToken("");
+              return;
+            }
+            setReplacing(true);
+            setToken(next);
+          }}
         />
-        <Button size="sm" variant="outline" disabled={!token.trim()} onClick={() => void save()}>
+        <Button size="sm" variant="outline" disabled={!token.trim() || token === tokenMask} onClick={() => void save()}>
           Save token
         </Button>
-      </div>
+        </div>
+      </label>
     </article>
+  );
+}
+
+function StandardsPanel() {
+  const [patchBranch, setPatchBranch] = useState("");
+  const [extras, setExtras] = useState<{ name: string; value: string }[]>([]);
+  const [ready, setReady] = useState(false);
+  useEffect(() => {
+    // Load the saved branch. An empty field means no patch branch has been set.
+    api("settings/standards")
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { standards?: { patchBranch?: string; extras?: { name: string; value: string }[] } } | null) => {
+        setPatchBranch(data?.standards?.patchBranch || "");
+        setExtras(data?.standards?.extras || []);
+        setReady(true);
+      })
+      .catch(() => setReady(true));
+  }, []);
+  async function save() {
+    const res = await api("settings/standards", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ patchBranch, extras }),
+    });
+    const data = (await res.json().catch(() => ({}))) as { detail?: string; standards?: { patchBranch: string; extras: { name: string; value: string }[] } };
+    if (!res.ok) {
+      toast.error(data.detail || "Could not save the standard values");
+      return;
+    }
+    setPatchBranch(data.standards?.patchBranch || "");
+    setExtras(data.standards?.extras || []);
+    toast.success("Saved. Patch releases use this branch.");
+  }
+  if (!ready) return <SproutsBars />;
+  return (
+    <section className="rounded-2xl border border-[#E3E7EE] bg-white p-5 text-[#1F2430] dark:border-white/10 dark:bg-[#1C2230] dark:text-[#F4F5F7]">
+      <h1 className="text-sm font-semibold">Standard values</h1>
+      <p className="mb-4 text-xs text-[#6B7280]">Patch releases use the branch saved here. Nothing is deployed from this page.</p>
+      <label className="text-xs text-[#6B7280]">
+        Patch release branch
+        <Input className="mt-1" value={patchBranch} placeholder="release/1.2.3" onChange={(e) => setPatchBranch(e.target.value)} />
+      </label>
+      <div className="mt-4 space-y-2">
+        {extras.map((row, index) => (
+          <div key={index} className="flex gap-2">
+            <Input
+              value={row.name}
+              placeholder="Name"
+              aria-label="Standard value name"
+              onChange={(e) => setExtras(extras.map((item, i) => (i === index ? { ...item, name: e.target.value } : item)))}
+            />
+            <Input
+              value={row.value}
+              placeholder="Value"
+              aria-label="Standard value"
+              onChange={(e) => setExtras(extras.map((item, i) => (i === index ? { ...item, value: e.target.value } : item)))}
+            />
+            <Button size="sm" variant="outline" type="button" onClick={() => setExtras(extras.filter((_, i) => i !== index))}>
+              <Trash2 className="h-4 w-4" />
+            </Button>
+          </div>
+        ))}
+      </div>
+      <div className="mt-3 flex gap-2">
+        <Button size="sm" variant="outline" type="button" onClick={() => setExtras([...extras, { name: "", value: "" }])}>
+          Add a value
+        </Button>
+        <Button className="bg-[#6D5EF6]" type="button" onClick={() => void save()}>
+          Save
+        </Button>
+      </div>
+    </section>
   );
 }
 

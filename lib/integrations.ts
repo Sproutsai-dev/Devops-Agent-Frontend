@@ -1,6 +1,5 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { registryNames } from "./azure/inventory";
 import { secretPresent, storeGet, storeUpsert } from "./core.js";
 
 let siblingEnvFile: Record<string, string> | null = null;
@@ -25,6 +24,35 @@ function siblingEnv(name: string) {
     }
   }
   return siblingEnvFile[name] || "";
+}
+
+/** Last four characters only. The rest of a token or subscription id never leaves this process. */
+function maskSecret(value: string) {
+  const trimmed = value.trim();
+  if (!trimmed) return "";
+  if (trimmed.length < 8) return "••••••••";
+  return `••••••••${trimmed.slice(-4)}`;
+}
+
+/** A secret from this console or the operations-agent env file. Callers may only keep the mask. */
+function secretFromEnv(name: string) {
+  const own = process.env[name]?.trim();
+  if (own) return own;
+  try {
+    const text = readFileSync(resolve(process.cwd(), "../Devops-Agent-Backend/.env"), "utf8");
+    for (const line of text.split("\n")) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith("#") || !trimmed.includes("=")) continue;
+      const split = trimmed.indexOf("=");
+      if (trimmed.slice(0, split).trim() !== name) continue;
+      let value = trimmed.slice(split + 1).trim();
+      if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) value = value.slice(1, -1);
+      return value.trim();
+    }
+  } catch {
+    // The agent env is optional.
+  }
+  return "";
 }
 
 function connectedUrl(stored: string | undefined, envNames: string[]) {
@@ -71,7 +99,7 @@ export async function visibleIntegrations(): Promise<IntegrationConfig> {
     grafanaMetricsUrl: connectedUrl(stored.grafanaMetricsUrl, ["GRAFANA_METRICS_URL"]),
     grafanaLogsUrl: connectedUrl(stored.grafanaLogsUrl, ["GRAFANA_LOGS_URL"]),
     vmHost: connectedUrl(stored.vmHost, ["VM_TEST_HOST"]),
-    acrName: stored.acrName?.trim() || (await registryNames()).join(", "),
+    acrName: stored.acrName?.trim() || process.env.AZURE_ACR_NAME?.trim() || secretFromEnv("AZURE_ACR_NAME"),
   };
 }
 
@@ -105,18 +133,62 @@ export async function integrationStatus() {
     prometheus: { url: stored.prometheusUrl || "", urlSet: Boolean(connectedUrl(stored.prometheusUrl, ["PROMETHEUS_URL"])), tokenSet: false },
     grafana: { url: stored.grafanaMetricsUrl || "", urlSet: Boolean(connectedUrl(stored.grafanaMetricsUrl, ["GRAFANA_METRICS_URL"])), tokenSet: secretSet(["GRAFANA_METRICS_PASSWORD"]) },
     grafana_logs: { url: stored.grafanaLogsUrl || "", urlSet: Boolean(connectedUrl(stored.grafanaLogsUrl, ["GRAFANA_LOGS_URL"])), tokenSet: secretSet(["GRAFANA_LOGS_PASSWORD"]) },
-    github: {
-      url: stored.githubUrl || "https://api.github.com",
-      urlSet: Boolean(stored.githubUrl || (await secretPresent("GITHUB_TOKEN"))),
-      tokenSet: await secretPresent("GITHUB_TOKEN"),
-      oauthReady: secretSet(["GITHUB_CLIENT_ID"]) && secretSet(["GITHUB_CLIENT_SECRET"]),
-    },
-    vm: { url: stored.vmHost || "", urlSet: Boolean(stored.vmHost || process.env.VM_TEST_HOST), tokenSet: secretSet(["VM_TEST_HOST"]) },
-    azure: {
-      url: stored.acrName || "",
-      urlSet: Boolean(stored.acrName?.trim() || (await registryNames()).length),
-      tokenSet: (await secretPresent("AZURE_CLIENT_SECRET")) || (await secretPresent("AZURE_OAUTH_TOKEN")),
-      oauthReady: secretSet(["AZURE_TENANT_ID"]) && secretSet(["AZURE_CLIENT_ID"]) && secretSet(["AZURE_CLIENT_SECRET"]),
-    },
+    github: await githubStatus(stored.githubUrl),
+    azure: await azureStatus(stored.acrName),
+  };
+}
+
+/** Sources that belong in the header. VM host and Amaara are not part of this count. */
+export function countedSource(source: { id?: string; name?: string }) {
+  if (source.id === "vm") return false;
+  return !/amaara|amara/i.test(source.name || "");
+}
+
+/** A source is connected when a live probe said so, or its URL and token are already in the environment. */
+export function sourceIsConnected(source: { id?: string; status?: string }) {
+  if (source.status === "ok" || source.status === "connected") return true;
+  if (source.id === "jenkins") return Boolean(connectedUrl("", ["JENKINS_URL"]) && (secretFromEnv("JENKINS_ADMIN_TOKEN") || secretSet(["JENKINS_ADMIN_TOKEN"])));
+  if (source.id === "prometheus") return Boolean(connectedUrl("", ["PROMETHEUS_URL"]));
+  if (source.id === "grafana") return Boolean(connectedUrl("", ["GRAFANA_METRICS_URL"]));
+  if (source.id === "grafana_logs") return Boolean(connectedUrl("", ["GRAFANA_LOGS_URL"]));
+  if (source.id === "github") return Boolean(secretFromEnv("GITHUB_TOKEN"));
+  if (source.id === "azure") return Boolean(secretFromEnv("AZURE_SUBSCRIPTION_ID") && (secretFromEnv("AZURE_CLIENT_SECRET") || secretFromEnv("AZURE_OAUTH_TOKEN")));
+  return false;
+}
+
+/** GitHub token from the environment or Key Vault. The page receives the mask, never the token. */
+async function githubStatus(githubUrl?: string) {
+  const fromEnv = secretFromEnv("GITHUB_TOKEN");
+  const inVault = fromEnv ? false : await secretPresent("GITHUB_TOKEN");
+  const tokenMask = maskSecret(fromEnv) || (inVault ? "••••••••" : "");
+  return {
+    url: githubUrl || "https://api.github.com",
+    urlSet: Boolean(githubUrl || tokenMask),
+    tokenSet: Boolean(tokenMask),
+    tokenMask,
+    oauthReady: secretSet(["GITHUB_CLIENT_ID"]) && secretSet(["GITHUB_CLIENT_SECRET"]),
+  };
+}
+
+/** Service principal, pasted token, and subscription. Masks only. */
+async function azureStatus(acrName?: string) {
+  const pasted = secretFromEnv("AZURE_OAUTH_TOKEN");
+  const principal = secretFromEnv("AZURE_CLIENT_SECRET");
+  const subscription = secretFromEnv("AZURE_SUBSCRIPTION_ID");
+  const tokenInVault = pasted || principal ? false : (await secretPresent("AZURE_OAUTH_TOKEN")) || (await secretPresent("AZURE_CLIENT_SECRET"));
+  const subscriptionInVault = subscription ? false : await secretPresent("AZURE_SUBSCRIPTION_ID");
+  const tokenMask = maskSecret(pasted || principal) || (tokenInVault ? "••••••••" : "");
+  const subscriptionMask = maskSecret(subscription) || (subscriptionInVault ? "••••••••" : "");
+  // A pasted user token and the service principal secret are different. The label says which one is on screen.
+  const tokenLabel = pasted ? "Token" : "Service principal";
+  return {
+    url: acrName || process.env.AZURE_ACR_NAME?.trim() || secretFromEnv("AZURE_ACR_NAME"),
+    urlSet: Boolean(acrName?.trim() || process.env.AZURE_ACR_NAME?.trim() || secretFromEnv("AZURE_ACR_NAME")),
+    tokenSet: Boolean(tokenMask),
+    tokenMask,
+    tokenLabel,
+    subscriptionSet: Boolean(subscriptionMask),
+    subscriptionMask,
+    oauthReady: secretSet(["AZURE_TENANT_ID"]) && secretSet(["AZURE_CLIENT_ID"]) && secretSet(["AZURE_CLIENT_SECRET"]),
   };
 }

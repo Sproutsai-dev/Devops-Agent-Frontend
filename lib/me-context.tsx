@@ -1,6 +1,6 @@
 "use client";
 
-import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { api } from "@/lib/core";
 
 export type Me = {
@@ -28,10 +28,11 @@ export function MeProvider({ children }: { children: ReactNode }) {
   const [me, setMe] = useState<Me | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const seen = useRef(false);
 
   const refresh = useCallback(async () => {
-    // The shell keeps the dashboard hidden until this request finishes.
-    setLoading(true);
+    // A later refresh must not hide the page. Only the first load waits.
+    if (!seen.current) setLoading(true);
     try {
       const res = await api("me", { cache: "no-store" });
       if (res.status === 401) {
@@ -44,6 +45,7 @@ export function MeProvider({ children }: { children: ReactNode }) {
         return;
       }
       setMe(await res.json());
+      seen.current = true;
       setError(null);
     } catch {
       setError("Could not reach the operations API");
@@ -54,7 +56,8 @@ export function MeProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     void refresh();
-    const t = setInterval(() => void refresh(), 8000);
+    // The session is checked once a minute. The chat page does not need this on every answer.
+    const t = setInterval(() => void refresh(), 60_000);
     return () => clearInterval(t);
   }, [refresh]);
 

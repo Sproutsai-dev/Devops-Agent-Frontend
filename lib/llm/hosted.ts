@@ -35,7 +35,8 @@ function siblingSetting(name: string) {
         if (!trimmed || trimmed.startsWith("#") || !trimmed.includes("=")) continue;
         const split = trimmed.indexOf("=");
         const key = trimmed.slice(0, split).trim();
-        if (!key.startsWith("LLM_")) continue;
+        // LLM settings and the Bedrock token. The token is never returned to the client.
+        if (!key.startsWith("LLM_") && key !== "AWS_BEARER_TOKEN_BEDROCK") continue;
         let value = trimmed.slice(split + 1).trim();
         if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) value = value.slice(1, -1);
         if (value) siblingFile[key] = value;
@@ -45,6 +46,17 @@ function siblingSetting(name: string) {
     }
   }
   return siblingFile[name] || "";
+}
+
+/** Opus 4.6 inference profile. The account recognized this id; a 403 is an access failure, not a guess. */
+export const OPUS_46_MODEL = "global.anthropic.claude-opus-4-6-v1";
+
+export function bedrockTarget() {
+  const model = process.env.LLM_BEDROCK_MODEL || siblingSetting("LLM_BEDROCK_MODEL") || OPUS_46_MODEL;
+  const region = process.env.LLM_BEDROCK_REGION || siblingSetting("LLM_BEDROCK_REGION") || "ap-southeast-2";
+  const token = process.env.AWS_BEARER_TOKEN_BEDROCK || siblingSetting("AWS_BEARER_TOKEN_BEDROCK") || "";
+  const fallback = (process.env.LLM_ALLOW_FALLBACK || siblingSetting("LLM_ALLOW_FALLBACK") || "").toLowerCase();
+  return { model, region, token, allowFallback: fallback === "1" || fallback === "true" };
 }
 
 /** The model this console is configured to call. The value is a name, not a key. */
@@ -84,11 +96,17 @@ export async function resolveLlm(settings: LlmSettings): Promise<{ url: string; 
   return { url: chatUrl(url), token: key, model: process.env.LLM_HOSTED_MODEL || "hosted" };
 }
 
-export async function llmComplete(settings: LlmSettings, prompt: string): Promise<{ content: string } | { error: string }> {
+async function hostedComplete(
+  settings: LlmSettings,
+  prompt: string,
+  reason: string,
+  maxTokens = 1024,
+): Promise<{ content: string; model?: string; provider?: string } | { error: string; model?: string; provider?: string }> {
   const resolved = await resolveLlm(settings);
-  if ("error" in resolved) return resolved;
+  if ("error" in resolved) {
+    return { error: `${reason} The hosted model was not available. ${resolved.error}`, provider: "fallback" };
+  }
   const headers: Record<string, string> = { "content-type": "application/json" };
-  // Hosted gateway has no token. Direct mode attaches the stored vendor key.
   if (resolved.token) headers.authorization = `Bearer ${resolved.token}`;
   const res = await fetch(resolved.url, {
     method: "POST",
@@ -97,10 +115,47 @@ export async function llmComplete(settings: LlmSettings, prompt: string): Promis
       model: resolved.model,
       messages: [{ role: "user", content: prompt }],
       temperature: 0,
+      max_tokens: maxTokens,
     }),
-  });
-  if (!res.ok) return { error: `Hosted LLM returned ${res.status}` };
+  }).catch(() => null);
+  if (!res?.ok) {
+    return { error: `${reason} The hosted model returned ${res?.status || "no response"}.`, model: resolved.model, provider: "fallback" };
+  }
   const data = (await res.json()) as { choices?: { message?: { content?: string } }[] };
   const content = data.choices?.[0]?.message?.content || "";
-  return { content };
+  return { content, model: resolved.model, provider: "fallback" };
+}
+
+export async function llmComplete(settings: LlmSettings, prompt: string, maxTokens = 1024): Promise<{ content: string; model?: string; provider?: string } | { error: string; model?: string; provider?: string }> {
+  const bedrock = bedrockTarget();
+  const started = Date.now();
+  // Opus 4.6 answers when the bearer token works. A missing or rejected token uses the hosted model.
+  if (bedrock.token) {
+    try {
+      const url = `https://bedrock-runtime.${bedrock.region}.amazonaws.com/model/${encodeURIComponent(bedrock.model)}/invoke`;
+      const res = await fetch(url, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${bedrock.token}`,
+          "content-type": "application/json",
+          accept: "application/json",
+        },
+        body: JSON.stringify({
+          anthropic_version: "bedrock-2023-05-31",
+          max_tokens: maxTokens,
+          temperature: 0,
+          messages: [{ role: "user", content: prompt }],
+        }),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { content?: { text?: string }[] };
+        const content = (data.content || []).map((block) => block.text || "").join("").trim();
+        if (content) return { content, model: bedrock.model, provider: "bedrock" };
+      }
+      return hostedComplete(settings, prompt, `Claude Opus 4.6 failed (${res.status}) for ${bedrock.model} after ${Date.now() - started}ms.`, maxTokens);
+    } catch {
+      return hostedComplete(settings, prompt, `Claude Opus 4.6 did not answer for ${bedrock.model}.`, maxTokens);
+    }
+  }
+  return hostedComplete(settings, prompt, "Claude Opus 4.6 has no bearer token.", maxTokens);
 }

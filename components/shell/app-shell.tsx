@@ -72,19 +72,27 @@ function ShellFrame({ children }: { children: ReactNode }) {
   }, [path]);
 
   useEffect(() => {
-    void readJson<{ unread?: number }>("/api/v1/notifications").then((d) => setUnread(Number(d?.unread || 0)));
+    function loadUnread() {
+      void readJson<{ unread?: number }>("/api/v1/notifications").then((d) => setUnread(Number(d?.unread || 0)));
+    }
+    loadUnread();
+    // The notifications page fires this after Mark all as read so the bell dot clears without a navigation.
+    window.addEventListener("ops-notifications", loadUnread);
     // The count is sources whose last probe answered, out of the full catalogue.
     function loadSources() {
-      void readJson<{ connectors?: { status?: string }[] }>("/api/v1/connectors").then((d) => {
-        const list = d?.connectors || [];
+      void readJson<{ connectors?: { id?: string; name?: string; status?: string; configured?: boolean }[] }>("/api/v1/connectors").then((d) => {
+        const list = (d?.connectors || []).filter((item) => item.id !== "vm" && !/amaara|amara/i.test(item.name || ""));
         if (!list.length) return;
-        const connected = list.filter((item) => item.status === "ok" || item.status === "connected").length;
+        const connected = list.filter((item) => item.status === "ok" || item.status === "connected" || item.configured).length;
         setSources(`${connected} of ${list.length} sources`);
       });
     }
     loadSources();
     const timer = setInterval(loadSources, 60 * 1000);
-    return () => clearInterval(timer);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener("ops-notifications", loadUnread);
+    };
   }, [path, me?.kill_switch, notesOpen]);
 
   const role = me?.user.role ?? "admin";
@@ -267,7 +275,7 @@ function NotificationsPopover({ onClose, onChanged }: { onClose: () => void; onC
               </Link>
               <button
                 type="button"
-                className="mt-1 text-[11px] text-[#6B7280]"
+                className="mt-2 rounded-lg border border-[#E6E8EF] bg-white px-2.5 py-1 text-[11px] font-medium text-[#374151] shadow-sm"
                 onClick={(event) => {
                   event.preventDefault();
                   event.stopPropagation();

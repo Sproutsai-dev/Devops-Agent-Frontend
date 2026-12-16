@@ -12,6 +12,7 @@ import {
   listInbox,
   listPrompts,
   listRuns,
+  markAllNotificationsRead,
   markNotificationRead,
   packFor,
   persistKillSwitch,
@@ -293,6 +294,27 @@ async function handle(request: Request, ctx: { params: Promise<{ path: string[] 
       return Response.json({ chat, chats: chat ? [chat] : [] });
     }
     return Response.json({ chats: await listChats(principal, url.searchParams.get("project_id") || undefined) });
+  }
+
+  if (joined === "files/text" && request.method === "POST") {
+    const body = await request.json().catch(() => ({}));
+    const data = String(body.data || "");
+    if (!data) return jsonError("Attach a PDF.", 400);
+    let bytes: Buffer;
+    try {
+      bytes = Buffer.from(data, "base64");
+    } catch {
+      return jsonError("That PDF could not be read.", 400);
+    }
+    if (!bytes.length || bytes.length > 1_000_000) return jsonError("That file is larger than 1 MB.", 400);
+    try {
+      const { pdfText } = await import("../../../../lib/pdf-text");
+      const text = await pdfText(new Uint8Array(bytes));
+      if (!text) return jsonError("That PDF has no readable text. A scanned page needs a text layer.", 400);
+      return Response.json({ name: String(body.name || "upload.pdf").slice(0, 180), text: text.slice(0, 12000) });
+    } catch {
+      return jsonError("That PDF could not be read.", 400);
+    }
   }
 
   if (joined === "chats" && request.method === "POST") {
@@ -771,6 +793,10 @@ async function handle(request: Request, ctx: { params: Promise<{ path: string[] 
     return Response.json({ ok: true });
   }
 
+  if (joined === "notifications/read-all" && request.method === "POST") {
+    return Response.json(markAllNotificationsRead(principal));
+  }
+
   const notifRead = joined.match(/^notifications\/([^/]+)\/read$/);
   if (notifRead && request.method === "POST") {
     const notification = markNotificationRead(notifRead[1], principal);
@@ -781,7 +807,11 @@ async function handle(request: Request, ctx: { params: Promise<{ path: string[] 
   if (joined === "connectors") {
     const denied = adminOnly(principal);
     if (denied) return denied;
-    return Response.json({ connectors: listConnectors() });
+    const { countedSource, sourceIsConnected } = await import("../../../../lib/integrations");
+    const connectors = listConnectors()
+      .filter((item) => countedSource(item))
+      .map((item) => ({ ...item, configured: sourceIsConnected(item) }));
+    return Response.json({ connectors });
   }
 
   const connectorTest = joined.match(/^connectors\/([^/]+)\/test$/);
@@ -809,6 +839,24 @@ async function handle(request: Request, ctx: { params: Promise<{ path: string[] 
     const updated = setConnectorStatus(connectorDisc[1], "disconnected");
     if (!updated) return jsonError("not found", 404);
     return Response.json({ connector: updated });
+  }
+
+  if (joined === "settings/standards" && request.method === "GET") {
+    const denied = adminOnly(principal);
+    if (denied) return denied;
+    const { getStandards } = await import("../../../../lib/standards");
+    return Response.json({ standards: getStandards() });
+  }
+
+  if (joined === "settings/standards" && request.method === "POST") {
+    const denied = adminOnly(principal);
+    if (denied) return denied;
+    const body = await request.json();
+    const { saveStandards, recordHistory } = await import("../../../../lib/engine/runtime");
+    const saved = await saveStandards({ patchBranch: body.patchBranch, extras: body.extras });
+    if ("error" in saved) return jsonError(saved.error, 400);
+    recordHistory({ kind: "key", title: "Standard values updated", detail: "The patch release branch was saved.", href: "/settings?tab=standards" });
+    return Response.json(saved);
   }
 
   if (joined === "settings/llm" && request.method === "GET") {

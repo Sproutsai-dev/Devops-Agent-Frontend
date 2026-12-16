@@ -136,6 +136,45 @@ export async function listChats(principal: Principal, projectId?: string): Promi
     : ((await sql("select * from ops_chats where owner_id=$1 order by created_at desc", [principal.userId])) as Chat[]);
 }
 
+/** The file body saved after "Attached file:" in a run. Empty when that run did not keep the upload. */
+function fileTextFromPrompt(prompt: string, name: string) {
+  const marker = `\nAttached file: ${name}.\n`;
+  const at = prompt.indexOf(marker);
+  if (at < 0) return "";
+  const rest = prompt.slice(at + marker.length);
+  const note = "The text below is only context for the question above. Do not start a health check, a log search, or a metrics query unless that question asked for one.\n";
+  return rest.startsWith(note) ? rest.slice(note.length) : rest;
+}
+
+/** Older questions stored only the file name. Copy the upload out of the run so the chat can open it. */
+async function keepUploadedFiles(messages: ChatMessage[]) {
+  for (let index = 0; index < messages.length; index += 1) {
+    const message = messages[index];
+    if (message.role !== "user") continue;
+    const named = message.content.match(/\n\nAttached: (.+)$/);
+    if (!named) continue;
+    const current = message.payload?.file;
+    if (current && typeof current === "object" && typeof (current as { text?: unknown }).text === "string") continue;
+    const name = named[1].trim();
+    const next = messages.slice(index + 1).find((item) => item.role === "assistant" && item.payload?.run_id);
+    const runId = String(next?.payload?.run_id || "");
+    if (!name || !runId) continue;
+    const rows = await sql<{ payload: unknown }>("select payload from ops_runs where run_id=$1", [runId]);
+    const raw = rows[0]?.payload;
+    const stored = (typeof raw === "string" ? JSON.parse(raw) : raw) as { run?: { prompt?: string } } | null;
+    const text = fileTextFromPrompt(stored?.run?.prompt || "", name);
+    if (!text) continue;
+    const question = message.content.replace(/\n\nAttached: [\s\S]+$/, "").trim();
+    const file = { name, text };
+    await sql(
+      "update ops_messages set content=$2, payload=coalesce(payload, '{}'::jsonb) || jsonb_build_object('file', $3::jsonb) where id=$1",
+      [message.id, question, JSON.stringify(file)],
+    );
+    message.content = question;
+    message.payload = { ...(message.payload || {}), file };
+  }
+}
+
 export async function getChat(principal: Principal, chatId: string) {
   const rows = await sql<Chat>("select * from ops_chats where id=$1", [chatId]);
   const chat = rows[0];
@@ -147,6 +186,7 @@ export async function getChat(principal: Principal, chatId: string) {
     ...m,
     payload: typeof m.payload === "string" ? (JSON.parse(m.payload) as Record<string, unknown>) : m.payload,
   }));
+  await keepUploadedFiles(messages);
   return { chat, messages };
 }
 
@@ -227,6 +267,20 @@ export async function storeReportByRun(runId: string, report: string) {
   await sql("update ops_chats set report=$2 where run_id=$1", [runId, report]);
 }
 
+/** Write this run's answer onto its own message, so a later question cannot replace it. */
+export async function saveTurnAnswer(runId: string, content: string, report: string, state: string) {
+  await sql(
+    `update ops_messages set content=$2, payload=coalesce(payload, '{}'::jsonb) || jsonb_build_object('report', $3::text, 'state', $4::text)
+     where id = (
+       select id from ops_messages
+       where role='assistant' and payload->>'run_id'=$1
+       order by created_at desc
+       limit 1
+     )`,
+    [runId, content, report, state],
+  );
+}
+
 export async function getChatByRun(principal: Principal, runId: string) {
   const rows = await sql<Chat>("select * from ops_chats where run_id=$1 order by created_at desc limit 1", [runId]);
   const chat = rows[0];
@@ -236,30 +290,23 @@ export async function getChatByRun(principal: Principal, runId: string) {
 
 export type AttachedFile = { name: string; text: string };
 
-/** Turn an uploaded file into the facts the planner is allowed to act on. */
+/** Turn an uploaded file into the facts the planner is allowed to act on. The chat stores the file beside the question. */
 export function promptFromAttachment(content: string, attachment?: AttachedFile) {
   const question = content.trim();
-  if (!attachment?.text?.trim()) return { shown: question, prompt: question, note: "" };
-  // Keep the run prompt bounded. The chat bubble shows the file name, not the whole dump.
+  if (!attachment?.text?.trim()) return { shown: question, prompt: question, note: "", file: undefined as AttachedFile | undefined };
+  // Keep the run prompt bounded. The message keeps the same excerpt so the chat can open it later.
   const excerpt = attachment.text.replace(/\u0000/g, "").slice(0, 12000);
-  const lower = excerpt.toLowerCase();
-  const signals: string[] = [];
-  if (/\b(error|exception|fail|failed|down|timeout|unavailable)\b/.test(lower)) signals.push("errors");
-  if (/\b(slow|latency|timeout)\b/.test(lower)) signals.push("slow");
-  if (/\b(prod|production)\b/.test(lower)) signals.push("prod");
-  if (/\b(test|staging)\b/.test(lower)) signals.push("test");
-  const lead = question || `Analyze ${attachment.name} and take the next step from the data in it.`;
-  const note = signals.length
-    ? `I read ${attachment.name}. It shows ${signals.join(", ")}.`
-    : `I read ${attachment.name} and used the text in it.`;
+  const name = attachment.name.slice(0, 180) || "upload.txt";
+  // The question stays first. The file is context and must not become its own operation.
+  const lead = question || `Explain ${name}.`;
+  const note = `I read ${name}.`;
   const prompt = [
     lead,
-    `Attached file: ${attachment.name}.`,
-    signals.length ? `Extracted signals: ${signals.join(", ")}.` : "Extracted the file text below.",
-    "Decide the next operation from this file. Investigate a named service when the file shows an error, a failure, or slowness. Do not invent hosts, images, or commands that are not in the file.",
+    `Attached file: ${name}.`,
+    "The text below is only context for the question above. Do not start a health check, a log search, or a metrics query unless that question asked for one.",
     excerpt,
   ].join("\n");
-  return { shown: `${lead}\n\nAttached: ${attachment.name}`, prompt, note };
+  return { shown: lead, prompt, note, file: { name, text: excerpt } };
 }
 
 /** Create or continue a chat, start the run, and store the investigation report on that chat. */
@@ -278,14 +325,18 @@ export async function startChatTurn(
   } else {
     chat = await createChat(principal, brief.shown, opts.projectId);
   }
-  await addMessage(chat.id, "user", brief.shown, opts.attachment ? { file: opts.attachment.name } : undefined);
+  // The question text stays the sentence. The file itself is stored on the message so the chat can open it.
+  await addMessage(chat.id, "user", brief.shown, brief.file ? { file: brief.file } : undefined);
   const packed = await startPrompt(brief.prompt, principal, opts.origin || "");
   const run = packed.run;
   // The running container is mentioned only when the plan actually reads it.
   const consumerSteps = run.plan?.steps || [];
   const consumerMachine = consumerSteps.find((step) => step.args?.machine)?.args?.machine || "";
   const usesContainer = consumerSteps.some((step) => step.tool === "vm.inspect" || step.tool === "vm.clone");
-  const chips = [
+  const conversational = run.workflow === "reply" || run.workflow === "ssh";
+  const chips = conversational
+    ? []
+    : [
     `Company: SproutsAI`,
     `Title: ${run.workflow.replaceAll("_", " ")}`,
     `Service: ${run.services.join(", ") || "not named"}`,
@@ -306,6 +357,8 @@ export async function startChatTurn(
           ? `Next step is ${run.workflow.replaceAll("_", " ")} on ${run.services.join(", ")}. Nothing runs until you approve it.`
           : `Next step is ${run.workflow.replaceAll("_", " ")} on ${run.services.join(", ")}. The report below is that check.`
       }`
+    : run.workflow === "reply"
+      ? run.report || "I can't do that from here."
     : run.plan?.steps.find((step) => step.tool === "plan.hold")
       ? run.plan.steps.find((step) => step.tool === "plan.hold")?.args?.message ||
         "That staging deploy did not start."
@@ -317,6 +370,10 @@ export async function startChatTurn(
         : `A new consumer on the ${machinePhrase(consumerMachine)} uses the run commands from its Jenkins pipeline.`
       : run.state === "awaiting_approval"
       ? `Here's a draft plan for ${run.workflow.replaceAll("_", " ")} on ${run.services.join(", ")}. Nothing runs until you approve it.`
+      : run.workflow === "ssh"
+        ? ""
+      : run.workflow === "question"
+        ? "Reading only what you asked. No deploy is included."
       : run.workflow === "container_control"
         ? `Changing the containers you named on the ${machinePhrase(consumerMachine)}. Health, logs, and metrics are not part of this.`
       : run.state === "running"

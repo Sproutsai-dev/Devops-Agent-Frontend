@@ -165,6 +165,107 @@ nextjs-portal {
 .sprouts-bars span:nth-child(2) {
   animation-delay: 0.12s;
 }
+.ops-processing {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  width: fit-content;
+  border-radius: 16px;
+  border: 1px solid #e3e7ee;
+  background: #fff;
+  padding: 14px 18px;
+  box-shadow: 0 8px 30px rgba(109, 94, 246, 0.08);
+}
+
+.ops-processing-orb {
+  position: relative;
+  width: 36px;
+  height: 36px;
+  flex: none;
+}
+
+.ops-processing-orb span {
+  position: absolute;
+  inset: 0;
+  border-radius: 999px;
+  border: 2px solid transparent;
+  border-top-color: #6d5ef6;
+  border-right-color: #c4b5fd;
+  animation: ops-spin 0.9s linear infinite;
+}
+
+.ops-processing-orb span:last-child {
+  inset: 7px;
+  border-top-color: #8b7cf7;
+  border-right-color: transparent;
+  animation-duration: 1.3s;
+  animation-direction: reverse;
+}
+
+.ops-processing strong {
+  display: block;
+  font-size: 14px;
+  font-weight: 600;
+  color: #1f2937;
+}
+
+.ops-processing-dots {
+  display: flex;
+  gap: 5px;
+  margin-top: 6px;
+}
+
+.ops-processing-dots i {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: #6d5ef6;
+  animation: ops-dot 1s ease-in-out infinite;
+}
+
+.ops-processing-dots i:nth-child(2) {
+  animation-delay: 0.15s;
+}
+
+.ops-terminal-cursor {
+  display: inline-block;
+  width: 7px;
+  height: 12px;
+  margin-left: 4px;
+  background: #86efac;
+  vertical-align: text-bottom;
+  animation: ops-cursor 1s steps(1) infinite;
+}
+
+@keyframes ops-cursor {
+  50% {
+    opacity: 0;
+  }
+}
+
+.ops-processing-dots i:nth-child(3) {
+  animation-delay: 0.3s;
+}
+
+@keyframes ops-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes ops-dot {
+  0%,
+  80%,
+  100% {
+    transform: translateY(0);
+    opacity: 0.35;
+  }
+  40% {
+    transform: translateY(-4px);
+    opacity: 1;
+  }
+}
+
 .sprouts-bars span:nth-child(3) {
   animation-delay: 0.24s;
 }

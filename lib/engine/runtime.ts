@@ -4,10 +4,12 @@
  */
 import { createHash } from "node:crypto";
 import { sql } from "../db";
-import { commandFor, executeStep, jenkinsCatalog, jenkinsConsumerCommands, jenkinsJobNames, jobForService, liveHealth, namedService, probeConnector } from "../connectors/live";
-import { matchCatalog, pickStagingJob } from "../service-catalog";
+import { acrTagNames, commandFor, executeStep, jenkinsCatalog, jenkinsConsumerCommands, jenkinsJobNames, jobForService, liveHealth, namedService, probeConnector } from "../connectors/live";
+import { catalogServices, matchCatalog, pickStagingJob } from "../service-catalog";
 import { configuredModel, defaultLlmSettings, llmComplete, type LlmSettings } from "../llm/hosted";
-import { containerAction, containerQueries } from "../container-request";
+import { containerQueries } from "../container-request";
+import { planPrompt } from "../planner";
+import { applyStandards, getStandards, patchReleaseBranch, type Standards } from "../standards";
 import { loadMachines, selectMachine } from "../machines";
 
 export type Role = "admin" | "member";
@@ -45,6 +47,8 @@ export type Run = {
   gate?: string;
   report?: string;
   shadow: boolean;
+  scope?: import("../intent").RequestScope;
+  modelNote?: string;
 };
 
 export type Event = { seq: number; type: string; payload: Record<string, unknown>; ts: number };
@@ -163,6 +167,15 @@ if (!g.__opsStore) {
   };
 }
 const store = g.__opsStore;
+
+/** Open approvals only. This does not approve or reject any of them. */
+export function pendingApprovalLines() {
+  const open = Object.entries(store.approvals)
+    .filter(([, rows]) => rows.some((row) => row.status === "pending"))
+    .map(([id]) => id);
+  if (!open.length) return "There are no open approvals. Nothing was approved.";
+  return `Open approvals: ${open.join(", ")}. Nothing was approved.`;
+}
 if (!store.connectors || store.connectors.some((c) => (c.note || "").includes("Sample") || (c.note || "").includes("sample"))) {
   store.connectors = defaultConnectors();
 }
@@ -231,6 +244,8 @@ export async function ensureReady() {
       delete loaded.hostedTokenSecret;
       store.llm = { ...defaultLlmSettings(), ...loaded };
     }
+    const savedStandards = (value as { standards?: Standards } | undefined)?.standards;
+    if (savedStandards) applyStandards(savedStandards);
     // Writes stay on. Pause/shadow toggles were confusing operators and the red banner never cleared.
     store.liveWrites = true;
     store.killSwitch = false;
@@ -276,7 +291,7 @@ async function persistSettings() {
     await sql(
       `insert into ops_settings (key, value) values ($1, $2::jsonb)
        on conflict (key) do update set value = excluded.value, updated_at = now()`,
-      ["ops", JSON.stringify({ llm: store.llm, liveWrites: store.liveWrites, killSwitch: store.killSwitch })],
+      ["ops", JSON.stringify({ llm: store.llm, liveWrites: store.liveWrites, killSwitch: store.killSwitch, standards: getStandards() })],
     );
   } catch {
     // Persistence is best-effort on this VM without DATABASE_URL.
@@ -302,38 +317,6 @@ function emit(runId: string, type: string, payload: Record<string, unknown>) {
   const event = { seq: list.length + 1, type, payload, ts: Date.now() };
   globalStore.events[runId] = [...list, event];
   return event;
-}
-
-export function routePrompt(prompt: string) {
-  const p = prompt.toLowerCase();
-  if (p.includes("cost") || (p.includes("pdf") && p.includes("november")))
-    return { workflow: "cost_report", agent: "operations", mode: "report" };
-  if (/\b(another|second|spin|clone)\b/.test(p) && p.includes("consumer"))
-    return { workflow: "consumer_create", agent: "operations", mode: "operation" };
-  // A stop, start, or restart is the whole plan. It does not become an investigation.
-  if (containerAction(prompt)) return { workflow: "container_control", agent: "operations", mode: "operation" };
-  if (p.includes("why") || p.includes("slow") || p.includes("investigate") || p.includes("errors for") || p.includes("root cause") || p.includes("health") || p.includes("logs") || p.includes("metrics") || p.includes("cpu") || p.includes("grafana") || p.includes("azure"))
-    return { workflow: "investigate", agent: "operations", mode: "investigation" };
-  if (p.includes("rollback")) return { workflow: "rollback", agent: "release", mode: "workflow" };
-  if (p.includes("cherry-pick") || p.includes("cherry pick")) return { workflow: "cherry_pick", agent: "release", mode: "workflow" };
-  if (p.includes("create patch") || p.includes("pipeline")) return { workflow: "pipeline_create", agent: "release", mode: "workflow" };
-  if (p.includes("patch")) return { workflow: "patch_release", agent: "release", mode: "workflow" };
-  if (p.includes("candidate") || p.includes("frauddetection")) return { workflow: "candidate_platform", agent: "release", mode: "workflow" };
-  if (p.includes("staging")) return { workflow: "staging", agent: "release", mode: "workflow" };
-  if (p.includes("gtm")) return { workflow: "individual_prod_deploy", agent: "release", mode: "workflow" };
-  if (p.includes("full production") || p.includes("production release") || p.includes("0.01.29"))
-    return { workflow: "full_production_release", agent: "release", mode: "workflow" };
-  if (p.includes("full release") || p.includes("gold")) return { workflow: "single_service_release", agent: "release", mode: "workflow" };
-  if (p.includes("delete old images") || p.includes("cleanup")) return { workflow: "acr_cleanup", agent: "operations", mode: "operation" };
-  return { workflow: "unspecified", agent: "operations", mode: "operation" };
-}
-
-function serviceFrom(prompt: string, workflow: string) {
-  const named = namedService(prompt);
-  if (named) return named;
-  // A staging deploy with no named service must not fall through to SproutsBackend.
-  if (workflow === "staging" || workflow === "candidate_platform") return "";
-  return "sptsbackend";
 }
 
 /** Staging and the candidate-platform staging deploy run now. Patch, production, VM, and Azure writes still wait. */
@@ -374,6 +357,77 @@ async function stagingSteps(prompt: string, service: string): Promise<Step[]> {
   ];
 }
 
+function holdStep(message: string): Step {
+  return { id: 1, tool: "plan.hold", tier: "T1", args: { message } };
+}
+
+/** Next patch number for a release, from the tags already in the registry. */
+function nextPatchTag(tags: string[], release: string) {
+  const prefix = `${release}.`;
+  let max = 0;
+  for (const tag of tags) {
+    if (!tag.startsWith(prefix)) continue;
+    const patch = Number(tag.slice(prefix.length));
+    if (Number.isInteger(patch) && patch > max) max = patch;
+  }
+  return `${release}.${String(max + 1).padStart(2, "0")}`;
+}
+
+function numberReleaseSteps(steps: Omit<Step, "id">[]): Step[] {
+  return steps.map((step, index) => ({ ...step, id: index + 1 }));
+}
+
+/** Patch and production releases pass TAG and BRANCH. Nothing here starts Jenkins; approval still has to allow it. */
+async function releaseParameterSteps(workflow: string, prompt: string): Promise<Step[]> {
+  if (workflow === "patch_release") {
+    const catalog = matchCatalog(prompt);
+    const branch = patchReleaseBranch();
+    const fromBranch = branch.match(/^release\/(\d+\.\d+\.\d+)$/)?.[1] || "";
+    const release = prompt.match(/\b(\d+\.\d+\.\d+)\b/)?.[1] || fromBranch;
+    if (!catalog?.patchBuild) return [holdStep("No patch pipeline is registered for that service, so nothing was queued.")];
+    if (!branch || !release) return [holdStep("Set the patch release branch in Settings before a patch release. Nothing was queued.")];
+    const explicit = prompt.match(/\b(\d+\.\d+\.\d+\.\d+)\b/)?.[1] || "";
+    let tag = explicit;
+    if (!tag) {
+      if (!catalog.acrRepo) return [holdStep(`${catalog.name} has no image repository, so the patch tag was not chosen and nothing was queued.`)];
+      try {
+        tag = nextPatchTag(await acrTagNames(catalog.acrRepo), release);
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : "the registry did not answer";
+        return [holdStep(`The next image tag for ${catalog.name} was not read (${reason}), so nothing was queued.`)];
+      }
+    }
+    const passed = { service: catalog.name, TAG: tag, BRANCH: branch };
+    const steps: Omit<Step, "id">[] = [{ tool: "jenkins.build", tier: "T1", job: catalog.patchBuild, args: passed }];
+    for (const job of catalog.prodJobs) {
+      steps.push({ tool: "jenkins.set_tag", tier: "T1", job, args: { ...passed, tag } });
+      steps.push({ tool: "jenkins.build", tier: "T1", job, args: passed });
+    }
+    steps.push({ tool: "obs.verify_release", tier: "T1", args: { service: catalog.name } });
+    return numberReleaseSteps(steps);
+  }
+  const release = prompt.match(/\b(\d+\.\d+\.\d+)\b/)?.[1] || "";
+  if (!release) return [holdStep("Name the production release, for example 0.01.29. Nothing was queued.")];
+  const tag = `release-${release}`;
+  const branch = `release/${release}`;
+  const jobs: string[] = [];
+  for (const service of catalogServices()) {
+    if (!service.fullRelease) continue;
+    for (const job of service.prodJobs) {
+      if (/gtm/i.test(job) || jobs.includes(job)) continue;
+      jobs.push(job);
+    }
+  }
+  if (!jobs.length) return [holdStep("No production pipelines are registered, so nothing was queued.")];
+  const steps: Omit<Step, "id">[] = [];
+  for (const job of jobs) {
+    steps.push({ tool: "jenkins.set_tag", tier: "T1", job, args: { TAG: tag, tag, BRANCH: branch } });
+    steps.push({ tool: "jenkins.build", tier: "T1", job, args: { TAG: tag, BRANCH: branch } });
+  }
+  steps.push({ tool: "obs.verify_release", tier: "T1", args: { service: "production" } });
+  return numberReleaseSteps(steps);
+}
+
 const ADMIN_ONLY = new Set([
   "patch_release",
   "cherry_pick",
@@ -384,6 +438,7 @@ const ADMIN_ONLY = new Set([
   "pipeline_create",
   "cost_report",
   "acr_cleanup",
+  "action",
 ]);
 
 async function modelMachine(prompt: string) {
@@ -448,138 +503,6 @@ async function consumerSteps(prompt: string, service: string): Promise<Step[]> {
   ];
 }
 
-/** Only the readings the question asked for. Azure and a second metrics host are not added to every question. */
-function investigationSteps(prompt: string, service: string): Step[] {
-  const text = prompt.toLowerCase();
-  const broad = /\b(why|slow|investigate|root cause)\b/.test(text);
-  const steps: Step[] = [];
-  const add = (tool: string, args: Record<string, string>) => {
-    steps.push({ id: steps.length + 1, tool, tier: "T0", args });
-  };
-  if (broad || /\b(health|healthy|up|down|status)\b/.test(text)) add("obs.service_health", { service });
-  if (broad || /\b(logs?|errors?)\b/.test(text)) add("logs.search", { container: service, service });
-  if (broad || /\b(metric|metrics|cpu|memory|prometheus|slow)\b/.test(text)) add("prom.query", { service });
-  if (/\bgrafana\b/.test(text)) add("grafana.query", { service });
-  if (/\bazure\b/.test(text)) add("azure.health", { service });
-  if (broad || /\b(vm|server|ssh|machine|container)\b/.test(text)) {
-    add("vm.status", { service, machine: selectMachine(prompt).id });
-  }
-  if (!steps.length) add("obs.service_health", { service });
-  return steps;
-}
-
-/** Stop, start, or restart only the containers named in the prompt, on the server named in the prompt. */
-function containerSteps(prompt: string): Step[] {
-  const action = containerAction(prompt);
-  const targets = containerQueries(prompt);
-  const machine = selectMachine(prompt);
-  if (!action || !targets.length) {
-    return [
-      {
-        id: 1,
-        tool: "plan.hold",
-        tier: "T0",
-        args: { message: "Name the container to stop, start, or restart, and which server it is on.", machine: machine.id },
-      },
-    ];
-  }
-  return [
-    {
-      id: 1,
-      tool: "vm.containers",
-      tier: "T1",
-      args: { action, machine: machine.id, targets: targets.join("||"), service: targets[0] },
-    },
-  ];
-}
-
-function stepsFor(workflow: string, service: string, prompt = ""): Step[] {
-  switch (workflow) {
-    case "consumer_create":
-      return [];
-    case "staging":
-      return [];
-    case "candidate_platform":
-      return [
-        { id: 1, tool: "jenkins.build", tier: "T1", job: "candidate-platform/FraudDetectionCV-CP-Staging-Build" },
-        { id: 2, tool: "jenkins.build", tier: "T1", job: "candidate-platform/FraudDetectionCV-CP-Staging-Deploy" },
-        { id: 3, tool: "obs.verify_release", tier: "T0" },
-      ];
-    case "patch_release":
-      return [
-        { id: 1, tool: "acr.list_tags", tier: "T0" },
-        { id: 2, tool: "jenkins.build", tier: "T1", job: "Patch Release/Patch Release-Resume-Match-Build", args: { TAG: "0.01.28.03" } },
-        { id: 3, tool: "jenkins.set_tag", tier: "T1", job: "NLP-prod/ResumeMatch-Prod-Deploy" },
-        { id: 4, tool: "jenkins.set_tag", tier: "T1", job: "NLP-prod/ResumeMatch-Prod-Deepseek-Deploy" },
-        { id: 5, tool: "jenkins.build", tier: "T1", job: "NLP-prod/ResumeMatch-Prod-Deploy" },
-        { id: 6, tool: "jenkins.build", tier: "T1", job: "NLP-prod/ResumeMatch-Prod-Deepseek-Deploy" },
-        { id: 7, tool: "obs.verify_release", tier: "T0" },
-      ];
-    case "single_service_release":
-      return [
-        { id: 1, tool: "vm.check", tier: "T0" },
-        { id: 2, tool: "acr.get_digest", tier: "T0" },
-        { id: 3, tool: "vm.run_script", tier: "T1", args: { script: "gold_single.sh" } },
-        { id: 4, tool: "jenkins.set_tag", tier: "T1", job: "NLP-prod/Assessment-Service-Prod-Deploy", args: { tag: "GOLD" } },
-        { id: 5, tool: "jenkins.build", tier: "T1", job: "NLP-prod/Assessment-Service-Prod-Deploy" },
-        { id: 6, tool: "obs.verify_release", tier: "T0" },
-      ];
-    case "individual_prod_deploy":
-      return [
-        { id: 1, tool: "jenkins.build", tier: "T1", job: "production/Sprouts-GTM-Backend-Prod-Deploy" },
-        { id: 2, tool: "obs.verify_release", tier: "T0" },
-      ];
-    case "full_production_release":
-      return [
-        { id: 1, tool: "vm.read", tier: "T0", args: { script_check: "azure-release.sh" } },
-        { id: 2, tool: "vm.run_script", tier: "T1", args: { script: "release_branch.sh" } },
-        { id: 3, tool: "vm.run_script", tier: "T1", args: { script: "azure-release.sh" } },
-        { id: 4, tool: "jenkins.build", tier: "T1", job: "Release/Prod-Deployments-Trigger" },
-      ];
-    case "cherry_pick":
-      return [
-        { id: 1, tool: "git.find_commits", tier: "T0" },
-        { id: 2, tool: "git.cherry_pick", tier: "T1" },
-        { id: 3, tool: "git.push_release", tier: "T1" },
-      ];
-    case "rollback":
-      return [
-        { id: 1, tool: "jenkins.set_tag", tier: "T1", job: "NLP-prod/Assessment-Service-Prod-Deploy" },
-        { id: 2, tool: "jenkins.build", tier: "T1", job: "NLP-prod/Assessment-Service-Prod-Deploy" },
-      ];
-    case "pipeline_create":
-      return [
-        { id: 1, tool: "jenkins.create_job", tier: "T1", job: "Patch Release/PatchRelease-LinkedinParser-Build" },
-        { id: 2, tool: "jenkins.create_job", tier: "T1", job: "Patch Release/PatchRelease-ParserConsumer-Build" },
-      ];
-    case "acr_cleanup":
-      return [
-        { id: 1, tool: "acr.list_tags", tier: "T0" },
-        { id: 2, tool: "acr.untag", tier: "T2" },
-      ];
-    case "cost_report":
-      return [
-        { id: 1, tool: "cost.query", tier: "T0" },
-        { id: 2, tool: "report.render", tier: "T0" },
-      ];
-    case "container_control":
-      return containerSteps(prompt);
-    case "investigate":
-      return investigationSteps(prompt, service);
-    default:
-      return [
-        {
-          id: 1,
-          tool: "plan.hold",
-          tier: "T0",
-          args: {
-            message: "That request did not match a deploy, a container change, or a question about health, logs, or why a service is slow. Nothing was checked.",
-          },
-        },
-      ];
-  }
-}
-
 export function capabilities(role: Role) {
   const admin = role === "admin";
   return {
@@ -602,8 +525,34 @@ export function capabilities(role: Role) {
 }
 
 export async function startPrompt(prompt: string, principal: Principal, origin = "") {
-  const intent = routePrompt(prompt);
-  const service = serviceFrom(prompt, intent.workflow);
+  // Claude designs the plan from the question. A code sequence is not substituted.
+  const planned = await planPrompt(prompt, globalStore.llm);
+  if (planned.workflow === "reply") {
+    const run_id = nextId("R");
+    const run: Run = {
+      run_id,
+      workflow: "reply",
+      agent: planned.agent,
+      mode: "question",
+      prompt,
+      requested_by: principal.userId,
+      requested_by_name: principal.name || principal.email,
+      requester_role: principal.role,
+      state: "succeeded",
+      services: [],
+      report: planned.reply || "I can't do that from here.",
+      shadow: !globalStore.liveWrites,
+      scope: planned.scope,
+      modelNote: planned.modelNote,
+    };
+  globalStore.runs[run_id] = run;
+  emit(run_id, "run.created", { workflow: "reply" });
+    emit(run_id, "run.finished", { state: "succeeded" });
+    await persistRun(run_id);
+    return pack(run_id);
+  }
+  const intent = { workflow: planned.workflow, agent: planned.agent, mode: planned.mode };
+  const service = planned.service;
   if (principal.role === "member" && ADMIN_ONLY.has(intent.workflow)) {
     const run_id = nextId("R");
     const run: Run = {
@@ -627,12 +576,8 @@ export async function startPrompt(prompt: string, principal: Principal, origin =
   }
   const named = intent.workflow === "consumer_create" ? namedService(prompt) : service;
   const targets = intent.workflow === "container_control" ? containerQueries(prompt) : [];
-  const steps =
-    intent.workflow === "staging"
-      ? await stagingSteps(prompt, service)
-      : intent.workflow === "consumer_create"
-        ? await consumerSteps(prompt, named)
-        : stepsFor(intent.workflow, service || "sptsbackend", prompt);
+  // The steps are the ones Claude returned. Staging, patch, and consumer sequences are not substituted.
+  const steps = planned.steps;
   const max = steps.reduce((m, s) => (s.tier > m ? s.tier : m), "T0" as Step["tier"]);
   const plan = {
     steps,
@@ -666,6 +611,8 @@ export async function startPrompt(prompt: string, principal: Principal, origin =
     plan,
     gate: needsConfirm ? "requester" : needsAdmin ? "admin" : undefined,
     shadow: principal.stage === "preview" ? true : !globalStore.liveWrites,
+    scope: planned.scope,
+    modelNote: planned.modelNote,
   };
   globalStore.runs[run_id] = run;
   emit(run_id, "run.created", { workflow: intent.workflow });
@@ -674,6 +621,16 @@ export async function startPrompt(prompt: string, principal: Principal, origin =
     // Read steps run first. A failed check does not ask an admin to approve a write.
     const reads = steps.filter((step) => step.tier === "T0");
     for (const step of reads) {
+      const current = step as Step;
+      if (run.scope && !run.scope.allowedTools.includes(current.tool)) {
+        current.status = "failed";
+        current.summary = `${current.tool} was rejected. It is outside ${run.scope.operation}.`;
+        run.state = "failed";
+        run.report = current.summary;
+        emit(run_id, "run.finished", { state: "failed" });
+        await persistRun(run_id);
+        return pack(run_id);
+      }
       step.command = commandFor(step);
       const result = await executeStep(step, globalStore.liveWrites);
       step.status = result.ok ? "succeeded" : "failed";
@@ -761,6 +718,13 @@ async function finish(runId: string) {
   let failed = 0;
   for (const step of run.plan.steps) {
     // The trace shows this line before the source answers.
+    if (run.scope?.allowedTools.length && !run.scope.allowedTools.includes(step.tool)) {
+      step.status = "failed";
+      step.summary = `${step.tool} was rejected. It is outside ${run.scope.operation}.`;
+      failed += 1;
+      emit(runId, "step.finished", { id: step.id, status: "failed", summary: step.summary });
+      continue;
+    }
     step.command = commandFor(step);
     emit(runId, "step.started", { id: step.id, tool: step.tool, tier: step.tier, command: step.command });
     emit(runId, "tool.called", { tool: step.tool, tier: step.tier, job: step.job, command: step.command });
@@ -773,7 +737,13 @@ async function finish(runId: string) {
     step.status = result.ok ? "succeeded" : "failed";
     step.summary = result.summary;
     if (!result.ok) failed += 1;
-    emit(runId, "step.finished", { id: step.id, ok: result.ok, summary: step.summary });
+    // The terminal shows a short line. The full output stays on the step for the report.
+    const trace = result.summary.startsWith("AZURE_ACCOUNT")
+      ? "The result is in the report."
+      : result.summary.length > 280
+        ? `${result.summary.slice(0, 240).trim()}…`
+        : result.summary;
+    emit(runId, "step.finished", { id: step.id, ok: result.ok, summary: trace });
     // A failed deploy must not be followed by a "release is healthy" check.
     if (!result.ok && (step.tool === "jenkins.build" || step.tool === "plan.hold")) {
       for (const later of run.plan.steps) {
@@ -786,15 +756,42 @@ async function finish(runId: string) {
     }
   }
   run.state = failed ? "failed" : "succeeded";
+  if (run.workflow === "ssh") {
+    const { classifyIntent, operationReport } = await import("../intent");
+    const { machinePhrase } = await import("../labels");
+    const happened = run.plan.steps.map((step) => step.summary || "").filter(Boolean).join(" ");
+    const target = run.services[0] || "";
+    const label = target === "sprouts-prod-app" ? "the SproutsAI production application server" : `the ${machinePhrase(target)}`;
+    run.report = operationReport({
+      prompt: run.prompt,
+      scope: run.scope || classifyIntent(run.prompt),
+      targetLabel: label,
+      ok: failed === 0 && run.plan.steps.every((step) => step.status === "succeeded"),
+      summary: happened || "The sign-in did not finish.",
+      modelNote: run.modelNote || "",
+    });
+    emit(runId, "run.finished", { state: run.state });
+    await persistRun(runId);
+    try {
+      const { saveTurnAnswer, storeReportByRun } = await import("../workspace");
+      await storeReportByRun(runId, run.report || "");
+      // Keep this answer on its own message. The next question must not overwrite it.
+      await saveTurnAnswer(runId, run.report || "", run.report || "", run.state);
+    } catch {
+      // Chat row may not exist for legacy runs.
+    }
+    return;
+  }
   // Plain language only. The writeup uses the step summaries and does not invent metrics.
   const { investigationWriteup } = await import("../report-text");
-  const writeup = investigationWriteup({
+  const written = investigationWriteup({
     service: run.services[0] || "the service",
-    prompt: run.prompt,
+    prompt: run.prompt.split("\nAttached file:")[0].trim(),
     steps: run.plan.steps
       .filter((step) => step.status && step.status !== "skipped")
       .map((step) => ({ tool: step.tool, status: step.status, summary: step.summary })),
-  }).text;
+  });
+  const writeup = written.text;
   // The VM readings come from the sub-agent. The console cannot collect them itself.
   const { subAgentEvidence } = await import("../fleet");
   const evidence = await subAgentEvidence(run.prompt, run.services[0] || "");
@@ -811,8 +808,9 @@ async function finish(runId: string) {
   recordHistory({ kind: "run", title: `${workflow} ${run.state}`, detail: run.prompt, href: "/inbox" });
   await persistRun(runId);
   try {
-    const { storeReportByRun } = await import("../workspace");
+    const { saveTurnAnswer, storeReportByRun } = await import("../workspace");
     await storeReportByRun(runId, run.report || "");
+    await saveTurnAnswer(runId, written.lead, run.report || "", run.state);
   } catch {
     // Chat row may not exist for legacy runs.
   }
@@ -1022,6 +1020,20 @@ export function listNotifications() {
   return globalStore.notifications;
 }
 
+export function markAllNotificationsRead(principal: Principal) {
+  // The page only lists the last three days. Mark every copy of those ids so a duplicate cannot stay unread.
+  const ids = new Set(
+    globalStore.notifications
+      .filter((note) => withinThreeDays(note.ts) && (note.audience !== "admin" || principal.role === "admin"))
+      .map((note) => note.id),
+  );
+  let marked = 0;
+  for (const id of ids) {
+    if (markNotificationRead(id, principal)) marked += 1;
+  }
+  return { marked };
+}
+
 export function markNotificationRead(id: string, principal: Principal) {
   // Older notices can share an id. Mark every copy, or the bell keeps showing the unread one.
   const items = globalStore.notifications.filter((note) => note.id === id);
@@ -1101,6 +1113,13 @@ export function setConnectorStatus(id: string, status: Connector["status"]) {
 
 export function getLlmSettings() {
   return globalStore.llm;
+}
+
+export async function saveStandards(input: { patchBranch?: unknown; extras?: unknown }) {
+  const saved = applyStandards(input);
+  if ("error" in saved) return saved;
+  await persistSettings();
+  return saved;
 }
 
 export async function updateLlmSettings(patch: Partial<LlmSettings>) {
