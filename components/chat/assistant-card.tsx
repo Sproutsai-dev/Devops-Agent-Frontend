@@ -56,6 +56,20 @@ export function AssistantCard({
   const workflow = String(payload?.workflow || run?.workflow || "");
   const service = String(payload?.service || run?.services?.[0] || "");
   const shellWrite = steps.some((step) => step.tool === "vm.ssh" && step.tier === "T1");
+  // Lines from the run, else from the message. Blank or malformed entries are dropped, never shown as empty bullets.
+  const rawConfidence: unknown[] = Array.isArray(run?.confidence) && run.confidence.length
+    ? run.confidence
+    : Array.isArray(payload?.confidence) ? (payload.confidence as unknown[]) : [];
+  const confidence = rawConfidence
+    .map((line) => {
+      if (typeof line === "string") return line.trim();
+      if (line && typeof line === "object") {
+        const item = line as { kind?: string; chosen?: { name?: string }; confidence?: number; rule?: string };
+        return item.kind ? `${item.kind.replaceAll("_", " ")}: ${item.chosen?.name || "none"} (confidence ${item.confidence ?? "?"}${item.rule ? `, ${item.rule.replaceAll("_", " ")}` : ""})` : "";
+      }
+      return "";
+    })
+    .filter(Boolean);
   const conversational = (workflow === "reply" || workflow === "ssh" || !steps.length) && !shellWrite;
   const state = String(run?.state || payload?.state || "");
   const onlyHold = steps.length > 0 && steps.every((step) => step.tool === "plan.hold");
@@ -130,12 +144,12 @@ export function AssistantCard({
           <p className="mt-2 text-[#6B7280]">Ask me to fix it in this chat and I will start from this failure.</p>
         </div>
       )}
-      {!conversational && run?.confidence && run.confidence.length > 0 && (
-        <details className="mt-3 text-xs text-[#6B7280]">
+      {!conversational && confidence.length > 0 && (
+        <details className="mt-3 text-xs text-[#6B7280]" open>
           <summary className="cursor-pointer">How the targets were chosen</summary>
           <ul className="mt-1 list-disc pl-5">
-            {run.confidence.map((line) => (
-              <li key={line}>{line}</li>
+            {confidence.map((line, index) => (
+              <li key={`${index}-${line}`}>{line}</li>
             ))}
           </ul>
         </details>

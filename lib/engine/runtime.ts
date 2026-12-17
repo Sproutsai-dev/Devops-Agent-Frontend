@@ -819,7 +819,7 @@ function workflowForDecision(decision: Decision, steps: Step[]) {
   }
   if (decision.intent === "containers") return "container_control";
   if (decision.intent === "ssh") return "ssh";
-  if (["logs", "metrics", "health", "azure", "cost", "jenkins_read"].includes(decision.intent)) return "investigate";
+  if (["logs", "metrics", "health", "azure", "cost", "cost_review", "jenkins_read"].includes(decision.intent)) return "investigate";
   return "question";
 }
 

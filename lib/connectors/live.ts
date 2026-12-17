@@ -91,7 +91,7 @@ export async function azureArmToken(): Promise<string | null> {
 }
 
 /** Resolve a connector credential from this process or the backend env file. Never log the value. */
-async function envOrVault(...names: string[]) {
+export async function envOrVault(...names: string[]) {
   for (const name of names) {
     const value = process.env[name] || siblingEnv(name);
     if (value) return value;
@@ -541,25 +541,128 @@ export async function queryGrafana(expr: string) {
   return n ? `Grafana returned ${n} series${latest != null ? `, latest ${latest}` : ""}.` : "Grafana returned no series for this query.";
 }
 
+type AzureResourceRow = { name: string; group: string; type: string; location: string };
+
+/** Short label for an ARM type, e.g. Microsoft.Compute/virtualMachines -> Compute/virtualMachines. */
+function azureTypeLabel(type: string) {
+  return type.replace(/^Microsoft\./i, "");
+}
+
+/**
+ * Every resource the console can see. The service principal is often scoped to one group (the Key Vaults),
+ * while the signed-in Azure CLI account sees the whole subscription, so both are read and the fuller list wins.
+ */
+async function azureResourceList(token: string | null, sub: string, group: string): Promise<{ rows: AzureResourceRow[]; source: string }> {
+  const [principal, account] = await Promise.all([azureResourcesFromPrincipal(token, sub, group), azureResourcesFromAccount(group)]);
+  return account.rows.length > principal.rows.length ? account : principal;
+}
+
+async function azureResourcesFromPrincipal(token: string | null, sub: string, group: string): Promise<{ rows: AzureResourceRow[]; source: string }> {
+  if (token && sub) {
+    try {
+      const scope = group ? `subscriptions/${sub}/resourceGroups/${encodeURIComponent(group)}` : `subscriptions/${sub}`;
+      let url: string | undefined = `https://management.azure.com/${scope}/resources?api-version=2021-04-01`;
+      const rows: AzureResourceRow[] = [];
+      for (let page = 0; url && page < 20; page += 1) {
+        const res: Response = await fetch(url, { headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(10000) });
+        if (!res.ok) break;
+        const data = (await res.json()) as { value?: { id?: string; name?: string; type?: string; location?: string }[]; nextLink?: string };
+        for (const item of data.value || []) {
+          const fromId = /\/resourceGroups\/([^/]+)/i.exec(item.id || "")?.[1] || "";
+          rows.push({ name: item.name || "unnamed", group: fromId, type: item.type || "", location: item.location || "" });
+        }
+        url = data.nextLink;
+      }
+      if (rows.length) return { rows, source: "the service principal" };
+    } catch {
+      // The CLI account is read as well.
+    }
+  }
+  return { rows: [], source: "" };
+}
+
+async function azureResourcesFromAccount(group: string): Promise<{ rows: AzureResourceRow[]; source: string }> {
+  const args = ["resource", "list", "--query", "[].{name:name,group:resourceGroup,type:type,location:location}", "-o", "json"];
+  if (group) args.splice(2, 0, "--resource-group", group);
+  const out = await azOutput(args, 30000);
+  if (!out.trim().startsWith("[")) return { rows: [], source: "" };
+  try {
+    const parsed = JSON.parse(out) as Partial<AzureResourceRow>[];
+    return {
+      rows: parsed.map((row) => ({ name: row.name || "unnamed", group: row.group || "", type: row.type || "", location: row.location || "" })),
+      source: "the signed-in Azure account",
+    };
+  } catch {
+    return { rows: [], source: "" };
+  }
+}
+
+/** Resource inventory (by type and by group) plus resource health, for the subscription or one group. */
 export async function azureResourceHealth(group = "") {
   const token = await azureArmToken();
   const sub = await envOrVault("AZURE_SUBSCRIPTION_ID");
-  if (!token || !sub) throw new Error("Azure subscription is not configured");
-  const scope = group
-    ? `subscriptions/${sub}/resourceGroups/${encodeURIComponent(group)}`
-    : `subscriptions/${sub}`;
-  const res = await fetch(
-    `https://management.azure.com/${scope}/providers/Microsoft.ResourceHealth/availabilityStatuses?api-version=2022-10-01`,
-    { headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(8000) },
-  );
-  if (!res.ok) throw new Error(`Azure resource health ${res.status}`);
-  const data = (await res.json()) as { value?: { properties?: { availabilityState?: string } }[] };
-  const rows = data.value || [];
-  const bad = rows.filter((row) => row.properties?.availabilityState && row.properties.availabilityState !== "Available");
   const where = group ? `resource group ${group}` : "the subscription";
-  if (!rows.length) return `Azure answered for ${where}. No resource-health rows came back.`;
-  if (!bad.length) return `Azure resource health for ${where}: ${rows.length} resources, all available.`;
-  return `Azure resource health for ${where}: ${bad.length} of ${rows.length} resources are not Available.`;
+  const [inventory, health] = await Promise.all([
+    azureResourceList(token, sub, group),
+    (async () => {
+      if (!token || !sub) return null;
+      const scope = group ? `subscriptions/${sub}/resourceGroups/${encodeURIComponent(group)}` : `subscriptions/${sub}`;
+      const res = await fetch(
+        `https://management.azure.com/${scope}/providers/Microsoft.ResourceHealth/availabilityStatuses?api-version=2022-10-01`,
+        { headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(8000) },
+      ).catch(() => null);
+      if (!res?.ok) return null;
+      const data = (await res.json().catch(() => ({}))) as { value?: { name?: string; properties?: { availabilityState?: string } }[] };
+      return data.value || [];
+    })(),
+  ]);
+  const { rows, source } = inventory;
+  if (!rows.length && health === null) throw new Error("Azure did not return resources. Check the subscription and the Azure sign-in.");
+
+  const lines: string[] = [];
+  if (rows.length) {
+    const groups = new Map<string, AzureResourceRow[]>();
+    const types = new Map<string, number>();
+    // Azure group names are not case-sensitive: METANTZ and metantz are one group.
+    const groupName = new Map<string, string>();
+    for (const row of rows) {
+      const raw = row.group || "(no group)";
+      const key = groupName.get(raw.toLowerCase()) || raw;
+      groupName.set(raw.toLowerCase(), key);
+      groups.set(key, [...(groups.get(key) || []), row]);
+      const label = azureTypeLabel(row.type);
+      types.set(label, (types.get(label) || 0) + 1);
+    }
+    lines.push(`Azure lists ${rows.length} resources in ${groups.size} resource group${groups.size === 1 ? "" : "s"} for ${where} (read through ${source}).`);
+    lines.push("");
+    lines.push("Services by type:");
+    for (const [label, count] of [...types.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))) {
+      lines.push(`- ${label}: ${count}`);
+    }
+    lines.push("");
+    lines.push("Resources by group:");
+    for (const [name, list] of [...groups.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+      const location = [...new Set(list.map((row) => row.location).filter(Boolean))].join(", ");
+      lines.push(`- ${name}${location ? ` (${location})` : ""}: ${list.length}`);
+      for (const row of [...list].sort((a, b) => a.type.localeCompare(b.type) || a.name.localeCompare(b.name))) {
+        lines.push(`  - ${row.name} (${azureTypeLabel(row.type)})`);
+      }
+    }
+  } else {
+    lines.push(`Azure answered for ${where}, but no resource list came back.`);
+  }
+  lines.push("");
+  if (health === null) lines.push("Resource health could not be read.");
+  else if (!health.length) lines.push("Resource health: Azure returned no health rows for these resources.");
+  else {
+    const bad = health.filter((row) => row.properties?.availabilityState && row.properties.availabilityState !== "Available");
+    lines.push(
+      bad.length
+        ? `Resource health: ${bad.length} of ${health.length} resources are not Available (${bad.slice(0, 10).map((row) => row.name || "unnamed").join(", ")}).`
+        : `Resource health: ${health.length} resources report Available.`,
+    );
+  }
+  return lines.join("\n");
 }
 
 /** SSH for a task. The remote command runs until it exits. There is no time limit. */
@@ -1858,6 +1961,13 @@ export async function executeStep(
     if (step.tool === "azure.health") {
       return { ok: true, summary: await azureResourceHealth(step.args?.group || step.args?.resourceGroup || "") };
     }
+    if (step.tool === "azure.cost_review") {
+      // Inventory, cost, prices and host usage over the window, joined into savings with a PDF. Read-only.
+      const { azureCostReview } = await import("../azure/cost-review");
+      const days = Number(step.args?.days || 90);
+      const review = await azureCostReview({ days: Number.isFinite(days) ? days : 90, group: step.args?.group || "", pdf: step.args?.pdf !== "no" });
+      return { ok: review.ok, summary: review.summary };
+    }
     if (step.tool === "cost.query") {
       const now = new Date();
       const month = `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, "0")}`;
@@ -2106,10 +2216,12 @@ export function commandFor(step: { tool: string; job?: string; args?: Record<str
       return `prometheus query container cpu, memory, network, and host cpu, memory, disk for ${service}`;
     case "grafana.query":
       return `grafana metrics query container cpu, memory, network, and host cpu, memory, disk for ${service}`;
+    case "azure.cost_review":
+      return `azure inventory, VM sizes, disks, public IPs, storage, Cost Management actual cost by resource, retail prices, and host CPU and memory (p95 over ${step.args?.days || 90} days) from Grafana`;
     case "azure.health":
       return step.args?.group
-        ? `azure GET resource health for resource group ${step.args.group}`
-        : "azure GET resource health for the configured subscription";
+        ? `azure GET resources and resource health for resource group ${step.args.group}`
+        : "azure GET resources and resource health for the configured subscription";
     case "vm.ssh":
       return [`ssh ${step.args?.machine || "the server"}`, step.args?.command || "sign-in"].join("\n");
     case "edge.instruct":
@@ -2383,7 +2495,7 @@ async function metricsDatasource() {
   return metricsUidCache;
 }
 
-async function queryGrafanaSeries(expr: string, timeoutMs = 8000): Promise<SeriesBody> {
+export async function queryGrafanaSeries(expr: string, timeoutMs = 8000): Promise<SeriesBody> {
   const target = await metricsDatasource();
   if (!target) throw new Error("Grafana metrics are not connected");
   const res = await fetch(

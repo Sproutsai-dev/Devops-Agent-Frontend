@@ -211,11 +211,28 @@ export function answerRemediation(principal: Principal, id: string, approved: bo
 }
 
 /** One line per scored target, for the plan card and the report. */
+const KIND_LABELS: Record<string, string> = {
+  intent: "What you asked for",
+  resource_group: "Azure scope",
+  machine: "Machine",
+  service: "Service",
+  job: "Jenkins job",
+  tag: "Image tag",
+  datasource: "Data source",
+};
+
 export function confidenceLines(decision: Decision) {
-  return decision.resolutions.map((item) => {
-    const name = item.chosen?.name || (item.outcome === "ask" ? "asked you" : "none");
-    return `${item.kind}: ${name} (${item.confidence}, ${item.rule.replaceAll("_", " ")})`;
-  });
+  return (decision.resolutions || [])
+    .map((item) => {
+      const kind = String(item?.kind || "").trim();
+      if (!kind) return "";
+      const raw = item.chosen?.name || (item.outcome === "ask" ? "asked you" : "none");
+      const name = kind === "resource_group" && raw === "subscription" ? "the whole subscription" : raw;
+      const label = KIND_LABELS[kind] || kind.replaceAll("_", " ");
+      const rule = String(item.rule || "").replaceAll("_", " ");
+      return `${label}: ${name} (confidence ${item.confidence ?? "?"}${rule ? `, ${rule}` : ""})`;
+    })
+    .filter(Boolean);
 }
 
 /** Error classes the report and the fix loop use. */

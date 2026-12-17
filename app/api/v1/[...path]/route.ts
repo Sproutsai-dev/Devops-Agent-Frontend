@@ -709,6 +709,22 @@ async function handle(request: Request, ctx: { params: Promise<{ path: string[] 
     return Response.json(result, { status: result.ok ? 200 : 400 });
   }
 
+  // Generated PDF reports (Azure cost review). Signed-in users only; the file name is checked, never a path.
+  const reportFile = joined.match(/^reports\/([a-zA-Z0-9_.-]+\.pdf)$/);
+  if (reportFile && request.method === "GET") {
+    const { readFile } = await import("node:fs/promises");
+    const { join } = await import("node:path");
+    const dir = process.env.REPORTS_DIR || join(process.cwd(), ".data", "reports");
+    try {
+      const bytes = await readFile(join(dir, reportFile[1]));
+      return new Response(new Uint8Array(bytes), {
+        headers: { "content-type": "application/pdf", "content-disposition": `attachment; filename="${reportFile[1]}"`, ...NO_STORE },
+      });
+    } catch {
+      return jsonError("missing", 404);
+    }
+  }
+
   if (joined === "grafana/servers" && request.method === "GET") {
     const { listGrafanaServers } = await import("../../../../lib/connectors/live");
     return Response.json(await listGrafanaServers());

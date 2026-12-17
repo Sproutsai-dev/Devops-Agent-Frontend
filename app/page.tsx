@@ -7,6 +7,7 @@ import { Composer } from "@/components/chat/composer";
 import { Recents } from "@/components/chat/recents";
 import { Suspense } from "react";
 import { SproutsBars } from "@/components/sprouts/bars";
+import { ProcessingCard } from "@/components/chat/processing";
 import { readJson } from "@/lib/api";
 import { useStage } from "@/lib/stage-context";
 import { displayServerName } from "@/lib/server-name";
@@ -28,6 +29,31 @@ function HomeBody() {
   const [releases, setReleases] = useState(0);
   const [failed, setFailed] = useState(0);
   const [booting, setBooting] = useState(true);
+  // The question just sent. While it is set the page shows the chat view, before the plan comes back.
+  const [pending, setPending] = useState("");
+  const router = useRouter();
+
+  async function startFromChip(prompt: string) {
+    setPending(prompt);
+    try {
+      const res = await api("chats", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ content: prompt, project_id: projectId }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.chat?.id) {
+        toast.error(data.detail || "Could not start this chat.");
+        setPending("");
+        return;
+      }
+      if (data.run?.state === "awaiting_approval") toast.success("Plan is waiting for approval.");
+      router.push(`/chats/${data.chat.id}`);
+    } catch {
+      toast.error("Could not reach the operations API.");
+      setPending("");
+    }
+  }
 
   useEffect(() => {
     let gone = false;
@@ -78,16 +104,34 @@ function HomeBody() {
   return (
     <div className="flex h-full min-h-0">
       {openRecents && <Recents />}
-      <div className="flex flex-1 flex-col overflow-auto">
-        <div className="mx-auto flex w-full max-w-4xl flex-1 flex-col px-6 py-8">
-          <h1 className="mb-2 text-center text-3xl font-semibold tracking-tight text-[#1F2430]">What can I help you with?</h1>
-          <p className="mb-6 text-center text-sm text-[#6B7280]">
-            Ask about releases, incidents, costs or health. Reads and staging run now. Patch, production, VM, and Azure wait for an admin.
-          </p>
-          <Composer projectId={projectId} />
+      <div className={pending ? "flex min-h-0 flex-1 flex-col" : "flex flex-1 flex-col overflow-auto"}>
+        {/* Same parent and slot order in both views, so the composer stays mounted when the chat view opens. */}
+        <div className={pending ? "flex min-h-0 w-full flex-1 flex-col" : "mx-auto flex w-full max-w-4xl flex-1 flex-col px-6 py-8"}>
+          {pending ? (
+            <div className="flex-1 overflow-auto px-4 py-6">
+              <div className="mx-auto max-w-2xl space-y-4">
+                <div className="flex justify-end">
+                  <div className="max-w-[80%] rounded-2xl bg-[#6D5EF6] px-4 py-2 text-sm text-white">{pending}</div>
+                </div>
+                <ProcessingCard />
+              </div>
+            </div>
+          ) : (
+            <div>
+              <h1 className="mb-2 text-center text-3xl font-semibold tracking-tight text-[#1F2430]">What can I help you with?</h1>
+              <p className="mb-6 text-center text-sm text-[#6B7280]">
+                Ask about releases, incidents, costs or health. Reads and staging run now. Patch, production, VM, and Azure wait for an admin.
+              </p>
+            </div>
+          )}
+          <div className={pending ? "border-t border-[#E3E7EE] bg-[#F7F8FB] px-4 py-3" : ""}>
+            <Composer projectId={projectId} onSending={setPending} onStop={() => setPending("")} />
+          </div>
+          {!pending && (
+          <>
           <div className="mt-4 flex flex-wrap justify-center gap-2">
             {prompts.map((prompt) => (
-              <Chip key={prompt.id} title={prompt.title} prompt={prompt.prompt} projectId={projectId} />
+              <Chip key={prompt.id} title={prompt.title} onPick={() => void startFromChip(prompt.prompt)} />
             ))}
           </div>
 
@@ -137,6 +181,8 @@ function HomeBody() {
               <p className="text-sm text-[#6B7280]">Nothing is waiting{stage ? ` in ${displayServerName(stage)}` : ""}.</p>
             )}
           </div>
+          </>
+          )}
         </div>
       </div>
     </div>
@@ -167,31 +213,12 @@ export default function HomePage() {
   );
 }
 
-function Chip({ title, prompt, projectId }: { title: string; prompt: string; projectId?: string }) {
-  const [busy, setBusy] = useState(false);
-  const router = useRouter();
+function Chip({ title, onPick }: { title: string; onPick: () => void }) {
   return (
     <button
       type="button"
-      disabled={busy}
-      className="rounded-full border border-[#E6E8EF] bg-white px-3 py-1.5 text-sm text-[#374151] hover:bg-[#F3F0FF] disabled:opacity-50 dark:border-white/10 dark:bg-[#1C2230]"
-      onClick={async () => {
-        setBusy(true);
-        const res = await api("chats", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ content: prompt, project_id: projectId }),
-        });
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok || !data.chat?.id) {
-          toast.error(data.detail || "Could not start this chat.");
-          setBusy(false);
-          return;
-        }
-        toast.success(data.run?.state === "awaiting_approval" ? "Plan is waiting for approval." : "Started the check.");
-        router.push(`/chats/${data.chat.id}`);
-        setBusy(false);
-      }}
+      className="rounded-full border border-[#E6E8EF] bg-white px-3 py-1.5 text-sm text-[#374151] hover:bg-[#F3F0FF] dark:border-white/10 dark:bg-[#1C2230]"
+      onClick={onPick}
     >
       {title}
     </button>

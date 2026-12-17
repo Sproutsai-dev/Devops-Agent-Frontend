@@ -21,6 +21,7 @@
 /build
 
 # misc
+/.data/reports/
 .DS_Store
 *.pem
 

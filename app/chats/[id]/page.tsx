@@ -43,7 +43,49 @@ function reportFor(run: Run) {
         steps: run.plan.steps.map((step) => ({ tool: step.tool, status: step.status, summary: step.summary })),
       })
     : writeupFromStored(run.report, run.services?.[0] || "the service", run.prompt);
-  return <ReportCard writeup={fromRun} fallback={run.report} />;
+  const pdf = (run.plan?.steps || []).map((step) => (step.summary || "").match(/PDF report: \/api\/v1\/(reports\/[a-zA-Z0-9_.-]+\.pdf)/)?.[1]).find(Boolean);
+  return (
+    <>
+      {pdf ? <PdfDownload path={pdf} /> : null}
+      <ReportCard writeup={fromRun} fallback={run.report} />
+    </>
+  );
+}
+
+/** The cost review's PDF. Fetched with the console session, then saved under its own file name. */
+function PdfDownload({ path }: { path: string }) {
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState("");
+  return (
+    <div className="mb-2 flex items-center gap-3">
+      <button
+        type="button"
+        disabled={busy}
+        className="rounded-lg bg-[#6D5EF6] px-3 py-1.5 text-sm text-white disabled:opacity-50"
+        onClick={async () => {
+          setBusy(true);
+          setFailed("");
+          try {
+            const res = await api(path);
+            if (!res.ok) throw new Error(res.status === 404 ? "The PDF is no longer on the console." : `Download failed (${res.status}).`);
+            const url = URL.createObjectURL(await res.blob());
+            const link = document.createElement("a");
+            link.href = url;
+            link.download = path.split("/").pop() || "report.pdf";
+            link.click();
+            setTimeout(() => URL.revokeObjectURL(url), 5000);
+          } catch (err) {
+            setFailed(err instanceof Error ? err.message : "Download failed.");
+          } finally {
+            setBusy(false);
+          }
+        }}
+      >
+        {busy ? "Preparing PDF…" : "Download PDF report"}
+      </button>
+      {failed ? <span className="text-xs text-[#B42318]">{failed}</span> : null}
+    </div>
+  );
 }
 
 function ReportCard({ writeup, fallback }: { writeup: Writeup | null; fallback: string | null }) {

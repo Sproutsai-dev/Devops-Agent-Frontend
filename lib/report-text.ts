@@ -255,9 +255,9 @@ function explain(step: ReportStep, service: string): { title: string; detail: st
   }
   if (step.tool === "azure.health") {
     return {
-      title: `Read Azure resource health for the subscription`,
+      title: `List Azure resources and their health`,
       detail: down
-        ? `This step asks Azure whether resources in the configured subscription are available. ${why}`
+        ? `This step lists the resources in the configured subscription and asks Azure whether they are available. ${why}`
         : `Azure answered. ${summary}`,
     };
   }
@@ -286,6 +286,12 @@ function explain(step: ReportStep, service: string): { title: string; detail: st
     return {
       title: `Check the release machine for ${name}`,
       detail: down ? why : summary || `The release machine check for ${name} completed.`,
+    };
+  }
+  if (step.tool === "azure.cost_review") {
+    return {
+      title: "Review Azure cost, VM usage and savings",
+      detail: down ? `This step reads the Azure inventory, cost and host metrics. ${why}` : summary,
     };
   }
   if (step.tool === "cost.query" || step.tool === "report.render") {

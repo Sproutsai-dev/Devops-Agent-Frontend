@@ -34,6 +34,7 @@ export const STEP_LABELS: Record<string, string> = {
   "git.cherry_pick": "Cherry-pick the commits",
   "git.push_release": "Push the release branch",
   "cost.query": "Query Azure cost",
+  "azure.cost_review": "Review Azure cost and VM usage for savings",
   "report.render": "Render the cost report",
 };
 
