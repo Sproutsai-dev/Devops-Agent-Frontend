@@ -1,14 +1,14 @@
 import { containerAction, containerQueries } from "./container-request";
 import { azurePlanningBrief, jenkinsJobNames, jenkinsPlanningBrief, namedService } from "./connectors/live";
 import { classifyIntent, userSentence, type RequestScope } from "./intent";
-import { llmComplete, type LlmSettings } from "./llm/hosted";
+import { llmComplete, type ChatMessage, type LlmSettings } from "./llm/hosted";
 import { isAllowedSshCommand, loadMachines, selectMachine } from "./machines";
 import { catalogServices, pickJobForQuestion, STAGING_PIPELINES } from "./service-catalog";
 
 type PlannedStep = {
   id: number;
   tool: string;
-  tier: "T0" | "T1";
+  tier: "T0" | "T1" | "T2" | "T3";
   job?: string;
   args?: Record<string, string>;
 };
@@ -48,7 +48,47 @@ const READS = new Set([
   "grafana.logs_status",
 ]);
 
+// Deploys are planned only by the decision service, never by the model. Container changes stay here for the legacy path.
 const WRITES = new Set(["jenkins.build", "vm.containers"]);
+
+/** Limits the decision service puts on a delegated plan. */
+export type PlanConstraints = {
+  allowed_tools?: string[];
+  allowed_jobs?: string[];
+  machine?: string;
+  writes?: boolean;
+  service?: string;
+  /** Why the previous draft was refused. The next draft must avoid these. */
+  feedback?: string[];
+  /** The kind of work, such as operation for a change no dedicated workflow covers. */
+  workflow?: string;
+};
+
+function constraintLines(constraints?: PlanConstraints) {
+  if (!constraints) return [];
+  const lines: string[] = [];
+  if (constraints.allowed_tools) {
+    lines.push(
+      constraints.allowed_tools.length
+        ? `Use only these tools: ${constraints.allowed_tools.join(", ")}. Any other tool is refused.`
+        : 'Do not use any tool. Answer with {"reply":"..."} only.',
+    );
+  }
+  if (constraints.machine) lines.push(`The server is ${constraints.machine}. Use args.machine = ${constraints.machine} and no other server.`);
+  if (constraints.writes === false) lines.push("This question does not allow a change. Use read-only commands.");
+  if (constraints.service) lines.push(`The service is ${constraints.service}.`);
+  if (constraints.workflow === "operation") {
+    lines.push(
+      "The person asked for a change. Do it: plan the commands that make that change, using vm.ssh on the server it belongs to.",
+      "Order the steps as read the current state, make the change, then read again to confirm it worked. Use one command per step, no ; && or redirection.",
+      "Do not answer with only a reply when a tool can do the change. An admin runs it at once; anyone else waits for admin approval.",
+    );
+  }
+  if (constraints.feedback?.length) {
+    lines.push(`Your previous plan was refused: ${constraints.feedback.join(" ")} Return a corrected plan that stays inside the rules above.`);
+  }
+  return lines;
+}
 
 /** A question asks for information. Deploy, stop, start, and restart are the actions. */
 export function userAskedToAct(prompt: string) {
@@ -293,7 +333,7 @@ async function attachJobs(prompt: string, steps: PlannedStep[]) {
 }
 
 /** The question, the machines, and the service names Claude needs in order to choose steps. */
-function planningContext(prompt: string, jenkinsBrief: string, azureBrief = "") {
+function planningContext(prompt: string, jenkinsBrief: string, azureBrief = "", constraints?: PlanConstraints) {
   const machines = loadMachines()
     .map((item) => `${item.id} (${item.role}, ${item.env})`)
     .join("; ");
@@ -305,9 +345,9 @@ function planningContext(prompt: string, jenkinsBrief: string, azureBrief = "") 
     'A tool plan uses {"steps":[{"tool":"","args":{}}]}. Use at most six steps, and only steps the question needs.',
     "Read tools: release.branch, obs.service_health, logs.search, prom.query, grafana.query, azure.health, cost.query, vm.status, vm.ssh, obs.verify_release, edge.instruct, jenkins.query, acr.name, github.reach, github.commits, approvals.list, catalog.staging, prometheus.ready, grafana.metrics_status, grafana.logs_status, plan.hold.",
     "logs.search is not an error search. args.service is the registry name. args.query is a short text filter for the lines to scrape, or empty when every recent line for that service matters. args.find is what to identify, in the person's words, such as the API that appears most often. If the person names a clock range, set args.from and args.to to those times, for example 11:42am and 12:20pm. Leave both empty when no range was named. Use an error filter only when the person asked about errors. Do not add health or metrics to a question that only asks what the logs show.",
-    "Write tools, only when the person said deploy, stop, start, or restart: jenkins.build, vm.containers.",
-    "A question about a server, its containers, or a shell command uses vm.ssh. args.machine is a machine id from the list. args.command is the shell that answers the question. Write that command yourself. A loop, a pipeline, and more than one line are allowed. Do not refuse, and do not tell the person the command is outside a list.",
-    "Complete container configuration means one vm.ssh step. Loop over every running container id and docker inspect that one container. Print name, image, status, restart policy, CPU limit, memory limit, network mode, ports, mounts, and networks. Keep --format on one line. Do not read .State.Health. Use {{json .State}} for status and health. Use the machine they named, such as sprouts-prod-app.",
+    "Write tools, only when the person said stop, start, or restart: vm.containers. Deploys are planned elsewhere; never return jenkins.build.",
+    "A question about a server, its containers, or a shell command uses vm.ssh. args.machine is a machine id from the list. args.command is the shell that answers the question. Write that command yourself on one line. Pipes into grep, head, tail, awk, sort, uniq, wc, cut, tr, column or jq, pipes into xargs followed by a read command, and && between commands are allowed. Loops, ;, a lone &, $( ), backticks and redirection are refused, so do not use them. Do not refuse, and do not tell the person the command is outside a list.",
+    "Complete container configuration means one vm.ssh step: docker ps -q | xargs docker inspect --format '...' so every running container is inspected. Print name, image, status, restart policy, CPU limit, memory limit, network mode, ports, mounts, and networks. Keep --format on one line. Do not read .State.Health. Use {{json .State}} for status and health. Use the machine they named, such as sprouts-prod-app.",
     "An admin runs the command immediately. Anyone else waits for admin approval. Still return the vm.ssh step. Do not answer with only a reply.",
     "These short reads may use vm.ssh with args.command set exactly to one of these, and nothing else beside them:",
     "docker ps --format '{{.Names}}\\t{{.Status}}'",
@@ -317,12 +357,12 @@ function planningContext(prompt: string, jenkinsBrief: string, azureBrief = "") 
     "uptime",
     "A request to run one write on a VM also uses vm.ssh. args.command is the command they asked for, including docker system prune, docker rm, docker rmi, or one insert, update, delete, create, drop, or truncate statement.",
     "Text under Attached file is context for the answer. It is not a request. Explaining a file uses reply only. Do not check health, logs, Prometheus, or Grafana unless the person's own question asked for those.",
-    "A deploy uses jenkins.build. Set job to an exact path from the Jenkins list. A dev deploy is the Dev-Deploy job, not a CP-Staging job. A production deploy is the production/ job for that service, not a CP-Prod job, unless the person said CP or candidate platform. Do not invent a job path.",
     "A question about a failed build, its console, or which tests failed uses jenkins.query. Put the question in args.prompt and the build number in args.build. Do not use jenkins.build. Do not answer with only a reply. The console is read for you.",
     "A patch release, a gold release, or a production release uses plan.hold. Do not use jenkins.build for those.",
     "A container stop, start, or restart uses vm.containers with args.action, args.machine, and args.targets. targets joins names with ||.",
     "Do not invent a hostname or an IP address. The shell command is the one the question needs, using a machine id from the list.",
     "When the question is about an Azure machine or resource, set args.resourceGroup to the group that contains it. Copy the name from the Azure list. A Metantz question uses the metantz group. A Sprouts production app uses that app server's group. A Sprouts test app uses the test server's group. Leave resourceGroup empty when the list has no matching group. Do not reuse one group for every question.",
+    ...constraintLines(constraints),
     `Machines: ${machines || "none"}.`,
     `Services: ${services || "none"}.`,
     jenkinsBrief,
@@ -332,11 +372,11 @@ function planningContext(prompt: string, jenkinsBrief: string, azureBrief = "") 
 }
 
 /** Claude designs the plan. A missing or unreadable answer is said in plain English. No code plan is substituted. */
-export async function planPrompt(prompt: string, settings: LlmSettings): Promise<Planned> {
-  const jenkinsBrief = await jenkinsPlanningBrief(prompt).catch(() => "");
-  const azureBrief = await azurePlanningBrief(prompt).catch(() => "");
+export async function planPrompt(prompt: string, settings: LlmSettings, constraints?: PlanConstraints, history: ChatMessage[] = []): Promise<Planned> {
+  // Both briefs are read at the same time; each one waits on a remote system.
+  const [jenkinsBrief, azureBrief] = await Promise.all([jenkinsPlanningBrief(prompt).catch(() => ""), azurePlanningBrief(prompt).catch(() => "")]);
   const raced = await Promise.race([
-    llmComplete(settings, planningContext(prompt, jenkinsBrief, azureBrief), 3000),
+    llmComplete(settings, [...history.slice(-10), { role: "user", content: planningContext(prompt, jenkinsBrief, azureBrief, constraints) }], 3000),
     new Promise<{ error: string }>((resolve) => setTimeout(() => resolve({ error: "The model did not answer in time." }), 45000)),
   ]);
   const missed = "I could not make a plan for that question. Please try again in a moment.";

@@ -21,7 +21,6 @@ import {
   setConnectorStatus,
   setLiveWrites,
   setPromptEnabled,
-  startPrompt,
   testConnector,
   updateLlmSettings,
   upsertPrompt,
@@ -48,6 +47,7 @@ import {
   listChats,
   listProjects,
   renameProject,
+  answerChatChoice,
   startChatTurn,
 } from "../../../../lib/workspace";
 
@@ -115,11 +115,11 @@ function adminOnly(principal: { role: string }) {
 }
 
 /** An investigation opens its chat. A service item opens that service. Everything else keeps its own link. */
-function destinationFor(
-  event: { id: string; kind: string; title: string; detail: string; href?: string },
+function destinationFor<E extends { id: string; kind: string; title: string; detail: string; href?: string }>(
+  event: E,
   chats: { id: string; title: string; run_id: string | null }[],
   mentionedService: (text: string) => string | null,
-) {
+): E {
   if (event.kind !== "run") return event;
   const runId = event.id.replace(/^run-/, "");
   const detail = (event.detail || "").toLowerCase();
@@ -158,6 +158,23 @@ async function handle(request: Request, ctx: { params: Promise<{ path: string[] 
   if (request.method === "POST" && (joined === "edge/poll" || joined === "edge/report")) {
     const { handleEdge } = await import("../../../../lib/edge-agent");
     return handleEdge(request, joined);
+  }
+
+  // The backend fix loop runs one step through the console's connectors. Only the backend's token is accepted.
+  if (joined === "internal/execute" && request.method === "POST") {
+    const expected = process.env.OPS_INTERNAL_TOKEN || "";
+    const given = request.headers.get("x-ops-token") || "";
+    const { timingSafeEqual } = await import("node:crypto");
+    const same = expected.length > 0 && given.length === expected.length && timingSafeEqual(Buffer.from(given), Buffer.from(expected));
+    if (!same) return jsonError("not found", 404);
+    const body = (await request.json().catch(() => ({}))) as { step?: { tool?: string; job?: string; tier?: string; args?: Record<string, string> } };
+    const step = body.step || {};
+    if (!step.tool) return jsonError("step.tool is required", 400);
+    await ensureReady();
+    const { executeForBackend } = await import("../../../../lib/engine/runtime");
+    return Response.json(
+      await executeForBackend({ id: 1, tool: step.tool, job: step.job, tier: (step.tier as "T0" | "T1" | "T2" | "T3") || "T0", args: step.args || {} }),
+    );
   }
 
   // Sign-in has no session yet. The cookie is what later requests use.
@@ -273,14 +290,12 @@ async function handle(request: Request, ctx: { params: Promise<{ path: string[] 
     const body = await request.json();
     const origin = publicOrigin(request);
     const content = String(body.content || "");
-    if (body.chat_id || body.as_chat) {
-      try {
-        return Response.json(await startChatTurn(principal, content, { origin, chatId: body.chat_id, projectId: body.project_id }));
-      } catch (err) {
-        return jsonError(err instanceof Error ? err.message : "refused", 400);
-      }
+    // Every question is a chat turn, so the decision service has its chat memory.
+    try {
+      return Response.json(await startChatTurn(principal, content, { origin, chatId: body.chat_id, projectId: body.project_id }));
+    } catch (err) {
+      return jsonError(err instanceof Error ? err.message : "refused", 400);
     }
-    return Response.json(await startPrompt(content, principal, origin));
   }
 
   if (joined === "projects" && request.method === "GET") {
@@ -337,6 +352,23 @@ async function handle(request: Request, ctx: { params: Promise<{ path: string[] 
       return Response.json({ name: String(body.name || "upload.pdf").slice(0, 180), text: text.slice(0, 12000) });
     } catch {
       return jsonError("That PDF could not be read.", 400);
+    }
+  }
+
+  const choiceMatch = joined.match(/^chats\/([^/]+)\/choices\/([^/]+)$/);
+  if (choiceMatch && (request.method === "POST" || request.method === "DELETE")) {
+    try {
+      if (request.method === "DELETE") {
+        const { cancelChoice } = await import("../../../../lib/decide");
+        return Response.json(await cancelChoice(principal, decodeURIComponent(choiceMatch[1]), decodeURIComponent(choiceMatch[2])));
+      }
+      const body = await request.json().catch(() => ({}));
+      return Response.json(
+        await answerChatChoice(principal, decodeURIComponent(choiceMatch[1]), decodeURIComponent(choiceMatch[2]), String(body.option_id || ""), publicOrigin(request)),
+      );
+    } catch (err) {
+      const status = (err as { status?: number }).status;
+      return jsonError(err instanceof Error ? err.message : "refused", status && status >= 400 && status < 500 ? status : 400);
     }
   }
 
@@ -535,13 +567,18 @@ async function handle(request: Request, ctx: { params: Promise<{ path: string[] 
   if (emailTok && request.method === "GET") {
     const denied = adminOnly(principal);
     if (denied) return denied;
-    const peek = await peekApprovalToken(emailTok[1]);
+    // Links mailed by the backend outbox are checked there; older links are still read here.
+    const { peekToken } = await import("../../../../lib/decide");
+    const v2 = await peekToken(principal, emailTok[1]).catch(() => null);
+    const legacy = v2?.run_id ? null : await peekApprovalToken(emailTok[1]);
+    const peek = v2?.run_id ? { run_id: v2.run_id, used_at: v2.ok ? null : v2.reason || "used" } : legacy;
     if (!peek) return jsonError("not found", 404);
     const packed = packFor(peek.run_id, principal);
     const already = Boolean(peek.used_at) || packed?.run?.state !== "awaiting_approval";
     const chat = await getChatByRun(principal, peek.run_id);
     return Response.json({
       already,
+      action: v2?.action || "",
       related: packed?.run
         ? {
             workflow: packed.run.workflow,

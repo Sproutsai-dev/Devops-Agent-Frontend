@@ -19,7 +19,8 @@ export async function principalFrom(request: Request): Promise<Principal | Respo
         role: signedIn.role,
         name: signedIn.name,
         email: signedIn.email,
-        stage: "preview",
+        // The deployment decides the stage. Signing in with a password is not a preview.
+        stage: process.env.OPS_STAGE === "preview" ? "preview" : "production",
       };
     }
   } catch {

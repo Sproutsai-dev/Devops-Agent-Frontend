@@ -1,4 +1,4 @@
-import { timingSafeEqual } from "node:crypto";
+import { createHmac, timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { formatIst } from "./time";
@@ -6,7 +6,18 @@ import { formatIst } from "./time";
 /** Reads plus the instructions the main agent can hand to a VM it cannot reach. */
 const ACTIONS = new Set(["ping", "hostname", "docker_ps", "service_status", "health_report", "investigate", "command"]);
 
-type EdgeJob = { id: string; action: string; unit: string; command: string; question: string };
+type EdgeJob = {
+  id: string;
+  host: string;
+  action: string;
+  unit: string;
+  command: string;
+  question: string;
+  /** True only for a change an admin approved. The sub-agent refuses a write without it. */
+  approved: boolean;
+  /** HMAC-SHA256 of the instruction with this host's token, so a write cannot be forged or replayed on another host. */
+  signature: string;
+};
 type EdgeCommand = { command: string; ok: boolean; output: string };
 type EdgeMetrics = { cpu?: string; memory?: string; disk?: string; load?: string; containers?: string; container_stats?: string; services?: string };
 type EdgeReport = { host: string; ok: boolean; detail: string; output: string; metrics: EdgeMetrics; commands: EdgeCommand[]; at: number };
@@ -42,11 +53,38 @@ export function agentToken() {
   }
 }
 
-function authorized(request: Request) {
-  const expected = agentToken();
-  const given = (request.headers.get("authorization") || "").replace(/^Bearer\s+/i, "").trim();
+/**
+ * The token for one host. Each server can have its own (NODE_AGENT_TOKEN_<HOST> or Devops-Sub-Agent/tokens/<host>),
+ * so a token copied from one VM cannot drive another. The shared token is used when no host token is set.
+ */
+export function hostToken(host: string) {
+  const name = hostKey(host);
+  const envName = `NODE_AGENT_TOKEN_${name.toUpperCase().replace(/[^A-Z0-9]/g, "_")}`;
+  if (name && process.env[envName]?.trim()) return process.env[envName]!.trim();
+  if (name && /^[a-z0-9._-]+$/.test(name)) {
+    try {
+      return readFileSync(resolve(process.cwd(), "../Devops-Sub-Agent/tokens", name), "utf8").trim();
+    } catch {
+      // No per-host token file.
+    }
+  }
+  return agentToken();
+}
+
+function same(expected: string, given: string) {
   if (!expected || !given || expected.length !== given.length) return false;
   return timingSafeEqual(Buffer.from(expected), Buffer.from(given));
+}
+
+function authorized(request: Request, host = "") {
+  const given = (request.headers.get("authorization") || "").replace(/^Bearer\s+/i, "").trim();
+  return same(host ? hostToken(host) : agentToken(), given);
+}
+
+/** The same canonical JSON the sub-agent verifies: sorted keys, no spaces. */
+export function signJob(job: Omit<EdgeJob, "signature" | "question">) {
+  const body = JSON.stringify({ action: job.action, approved: job.approved, command: job.command, host: job.host, id: job.id, unit: job.unit });
+  return createHmac("sha256", hostToken(job.host)).update(body).digest("hex");
 }
 
 /** The newest report, or the report from one host when a name is given. */
@@ -63,16 +101,18 @@ export function listEdgeHosts() {
 }
 
 /** Leave one instruction for the next time this host calls in. */
-export function queueEdgeJob(host: string, action: string, unit = "", extra?: { command?: string; question?: string }) {
+export function queueEdgeJob(host: string, action: string, unit = "", extra?: { command?: string; question?: string; approved?: boolean }) {
   const name = hostKey(host);
   if (!name || !ACTIONS.has(action)) return false;
-  box().jobs[name] = {
+  const job = {
     id: `edge-${Date.now()}`,
+    host: name,
     action,
     unit: unit.slice(0, 80),
     command: (extra?.command || "").slice(0, 2000),
-    question: (extra?.question || "").slice(0, 500),
+    approved: Boolean(extra?.approved),
   };
+  box().jobs[name] = { ...job, question: (extra?.question || "").slice(0, 500), signature: signJob(job) };
   return true;
 }
 
@@ -91,7 +131,6 @@ function metricsFrom(body: { metrics?: EdgeMetrics }) {
 
 /** Any deployed sub-agent dials these two paths. There is no browser session on that call. */
 export async function handleEdge(request: Request, joined: string) {
-  if (!authorized(request)) return Response.json({ detail: "Refused." }, { status: 401, headers: { "cache-control": "private, no-store" } });
   const body = (await request.json().catch(() => ({}))) as {
     host?: string;
     ok?: boolean;
@@ -102,6 +141,7 @@ export async function handleEdge(request: Request, joined: string) {
   };
   const host = clip(body.host, 80);
   if (!host) return Response.json({ detail: "A host name is required." }, { status: 400, headers: { "cache-control": "private, no-store" } });
+  if (!authorized(request, host)) return Response.json({ detail: "Refused." }, { status: 401, headers: { "cache-control": "private, no-store" } });
   if (joined === "edge/poll") {
     const job = box().jobs[hostKey(host)] || null;
     delete box().jobs[hostKey(host)];

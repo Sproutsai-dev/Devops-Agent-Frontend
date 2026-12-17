@@ -313,7 +313,26 @@ export async function startChatTurn(
   }
   // The question text stays the sentence. The file itself is stored on the message so the chat can open it.
   await addMessage(chat.id, "user", brief.shown, brief.file ? { file: brief.file } : undefined);
-  const packed = await startPrompt(brief.prompt, principal, opts.origin || "");
+  const packed = await startPrompt(brief.prompt, principal, opts.origin || "", chat.id, `${chat.id}:${Date.now()}`);
+  return finishChatTurn(principal, chat, brief.note || "", packed);
+}
+
+/** The person answered a choice card. The next decision becomes the next assistant message. */
+export async function answerChatChoice(principal: Principal, chatId: string, choiceId: string, optionId: string, origin = "") {
+  const found = await getChat(principal, chatId);
+  if (!found) throw new Error("missing chat");
+  const { answerChoice } = await import("./engine/runtime");
+  const packed = await answerChoice(principal, chatId, choiceId, optionId, origin);
+  return finishChatTurn(principal, found.chat, "", packed);
+}
+
+async function finishChatTurn(
+  principal: Principal,
+  chat: Chat,
+  note: string,
+  packed: Awaited<ReturnType<typeof import("./engine/runtime").startPrompt>>,
+) {
+  const brief = { note };
   const run = packed.run;
   // The running container is mentioned only when the plan actually reads it.
   const consumerSteps = run.plan?.steps || [];
@@ -323,7 +342,7 @@ export async function startChatTurn(
   const writeCommand = writeStep?.args?.command || "";
   const writeWhere = writeStep?.args?.machine || "";
   const deployJob = (run.plan?.steps || []).find((step) => step.tool === "jenkins.build")?.job || "";
-  const conversational = (run.workflow === "reply" || run.workflow === "ssh") && !writeCommand;
+  const conversational = (run.workflow === "reply" || run.workflow === "ssh" || run.workflow === "choice") && !writeCommand;
   const chips = conversational
     ? []
     : [
@@ -347,6 +366,10 @@ export async function startChatTurn(
           ? `Next step is ${run.workflow.replaceAll("_", " ")} on ${run.services.join(", ")}. Nothing runs until you approve it.`
           : `Next step is ${run.workflow.replaceAll("_", " ")} on ${run.services.join(", ")}. The report below is that check.`
       }`
+    : run.workflow === "choice"
+      ? run.report || "Which one do you mean?"
+    : run.workflow === "fix"
+      ? "Investigating the last failure. Each round, what it found, and each command it ran appear below."
     : run.workflow === "reply"
       ? run.report || "I can't do that from here."
     : run.plan?.steps.find((step) => step.tool === "plan.hold")
@@ -381,8 +404,13 @@ export async function startChatTurn(
     state: run.state,
     gate: run.gate,
     company: "SproutsAI",
+    ...(run.choice ? { choice: run.choice } : {}),
+    ...(run.confidence?.length ? { confidence: run.confidence } : {}),
   });
   await attachRun(chat.id, run.run_id, run.report);
+  // The decision service keeps the chat's last turns, so "it" and "again" resolve against them.
+  const { recordTurn } = await import("./decide");
+  await recordTurn(principal, chat.id, "assistant", assistant.slice(0, 2000), run.run_id);
   const latest = await getChat(principal, chat.id);
   return { chat: latest?.chat || chat, messages: latest?.messages || [], ...packed };
 }

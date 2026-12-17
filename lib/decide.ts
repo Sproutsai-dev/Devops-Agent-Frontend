@@ -1,0 +1,251 @@
+/**
+ * Client for the backend decision service. The backend decides what a question means, scores
+ * every target, and authorizes each step. The console asks it before planning and before each step.
+ *
+ * DECIDE_MODE=on (default) routes every chat question through the backend.
+ * DECIDE_MODE=off keeps the older in-process planner, with writes removed.
+ */
+import { backendAs } from "./core.js";
+import type { Principal } from "./engine/runtime";
+
+export type DecisionStep = {
+  id: number;
+  tool: string;
+  tier: "T0" | "T1" | "T2" | "T3";
+  job?: string;
+  args?: Record<string, string>;
+  confidence?: number;
+};
+
+export type ChoiceOption = { id: string; name: string; score: number; why: string; extra?: Record<string, unknown> };
+
+export type Choice = {
+  choice_id: string;
+  kind: string;
+  question: string;
+  reason: string;
+  options: ChoiceOption[];
+};
+
+export type Resolution = {
+  kind: string;
+  outcome: "pick" | "ask" | "none";
+  confidence: number;
+  rule: string;
+  chosen: { name: string; score: number; why: string } | null;
+  candidates: { name: string; score: number; why: string }[];
+  filtered_out: { name: string; reason: string }[];
+  reason: string;
+};
+
+export type Decision = {
+  id: string;
+  chat_id: string;
+  kind: "plan" | "choice" | "reply" | "delegate" | "refused" | "remediate";
+  status: string;
+  intent: string;
+  confidence: number;
+  steps: DecisionStep[];
+  plan_hash: string;
+  needs_approval: boolean;
+  choice: Choice | null;
+  reply: string;
+  constraints: Record<string, unknown> & { allowed_tools?: string[]; allowed_jobs?: string[]; machine?: string; writes?: boolean; service?: string };
+  workflow: string;
+  resolutions: Resolution[];
+  slots: Record<string, unknown>;
+  remediation_id?: string;
+  remediation?: Remediation;
+};
+
+export type Remediation = {
+  id: string;
+  chat_id: string;
+  status: "running" | "awaiting_approval" | "fixed" | "stopped" | "stopping";
+  round: number;
+  commands: number;
+  stop_reason: string;
+  pending_steps?: DecisionStep[];
+  rounds: {
+    round: number;
+    cause: string;
+    confidence: number;
+    outcome: string;
+    error: string;
+    steps: DecisionStep[];
+    rejected: { step: string; tool: string; reason: string }[];
+    results: (DecisionStep & { ok: boolean; summary?: string; error?: { class?: string; message?: string } })[];
+  }[];
+};
+
+export type FailureRecord = {
+  run_id: string;
+  step_id: number;
+  tool: string;
+  job?: string;
+  args?: Record<string, string>;
+  system: "jenkins" | "vm" | "grafana" | "azure" | "acr" | "other";
+  target: string;
+  error_class: string;
+  message: string;
+  output: string;
+  service?: string;
+  machine?: string;
+  at: string;
+};
+
+export function decideMode() {
+  return (process.env.DECIDE_MODE || "on").toLowerCase() !== "off";
+}
+
+export class BackendUnavailable extends Error {}
+
+async function call<T>(principal: Principal, path: string, init: RequestInit = {}): Promise<T> {
+  let res: Response;
+  try {
+    res = await backendAs(principal, path, init);
+  } catch (err) {
+    throw new BackendUnavailable(err instanceof Error ? err.message : "The decision service did not answer.");
+  }
+  if (res.status >= 500 || res.status === 401) {
+    throw new BackendUnavailable(`The decision service answered ${res.status}.`);
+  }
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const detail = typeof body?.detail === "string" ? body.detail : `Request failed (${res.status}).`;
+    const error = new Error(detail) as Error & { status?: number };
+    error.status = res.status;
+    throw error;
+  }
+  return body as T;
+}
+
+const post = (body: unknown): RequestInit => ({ method: "POST", body: JSON.stringify(body) });
+
+export function decide(principal: Principal, chatId: string, question: string, clientTurnId = "") {
+  return call<Decision>(principal, "internal/decide", post({ chat_id: chatId, question, client_turn_id: clientTurnId }));
+}
+
+export function choose(principal: Principal, chatId: string, choiceId: string, optionId: string) {
+  return call<Decision>(principal, `internal/chats/${encodeURIComponent(chatId)}/choices/${encodeURIComponent(choiceId)}`, post({ option_id: optionId }));
+}
+
+export function cancelChoice(principal: Principal, chatId: string, choiceId: string) {
+  return call<Decision>(principal, `internal/chats/${encodeURIComponent(chatId)}/choices/${encodeURIComponent(choiceId)}`, { method: "DELETE" });
+}
+
+export function submitSteps(principal: Principal, decisionId: string, steps: DecisionStep[]) {
+  return call<{ ok: boolean; rejected: { step: string; tool: string; reason: string }[]; plan_hash: string; steps?: DecisionStep[] }>(
+    principal,
+    `internal/decisions/${encodeURIComponent(decisionId)}/steps`,
+    post({ steps }),
+  );
+}
+
+/** Add read-only follow-up steps to a running plan. The backend checks them and renews the plan hash. */
+export function extendRun(principal: Principal, runId: string, steps: DecisionStep[]) {
+  return call<{ ok: boolean; rejected: { step: string; tool: string; reason: string }[]; plan_hash: string; steps: DecisionStep[]; added: DecisionStep[] }>(
+    principal,
+    `internal/runs/${encodeURIComponent(runId)}/extend`,
+    post({ steps }),
+  );
+}
+
+export function registerRun(principal: Principal, runId: string, decisionId: string) {
+  return call<{ state: string; plan_hash: string }>(principal, "internal/runs/register", post({ run_id: runId, decision_id: decisionId }));
+}
+
+/** Ask before a step runs. A write that cannot be authorized does not run (fail closed). */
+export async function authorizeStep(principal: Principal, runId: string, stepId: number, planHash: string, step: DecisionStep) {
+  try {
+    return await call<{ ok: boolean; reason: string; write?: boolean; live_writes?: boolean }>(
+      principal,
+      `internal/runs/${encodeURIComponent(runId)}/authorize`,
+      post({ step_id: stepId, plan_hash: planHash, step: { tool: step.tool, job: step.job || "", args: step.args || {}, tier: step.tier } }),
+    );
+  } catch (err) {
+    return { ok: false, unreachable: true, reason: err instanceof Error ? err.message : "The decision service did not answer." };
+  }
+}
+
+export function gateAction(principal: Principal, runId: string, action: "approve" | "reject") {
+  return call<{ state: string }>(principal, `internal/runs/${encodeURIComponent(runId)}/decision`, post({ action }));
+}
+
+export function closeGate(principal: Principal, runId: string, state: string) {
+  return call<{ ok: boolean }>(principal, `internal/runs/${encodeURIComponent(runId)}/close`, post({ state })).catch(() => ({ ok: false }));
+}
+
+export function approvalMail(
+  principal: Principal,
+  runId: string,
+  admins: { user_id: string; email: string }[],
+  origin: string,
+  summary: { title: string; requester: string; question: string; why?: string },
+) {
+  return call<{ queued: string[] }>(principal, `internal/runs/${encodeURIComponent(runId)}/approval-mail`, post({ admins, origin, ...summary }));
+}
+
+export function peekToken(principal: Principal, token: string) {
+  return call<{ ok: boolean; reason?: string; run_id?: string; action?: string }>(principal, "internal/approvals/peek", post({ token }));
+}
+
+export function consumeToken(principal: Principal, token: string) {
+  return call<{ state: string; run_id: string }>(principal, "internal/approvals/consume", post({ token }));
+}
+
+export function recordTurn(principal: Principal, chatId: string, role: "user" | "assistant", text: string, runId = "") {
+  return call(principal, `internal/chats/${encodeURIComponent(chatId)}/turns`, post({ role, text, run_id: runId })).catch(() => undefined);
+}
+
+export function recordFailure(principal: Principal, chatId: string, failure: FailureRecord | null) {
+  return call(principal, `internal/chats/${encodeURIComponent(chatId)}/failure`, { method: "PUT", body: JSON.stringify({ failure }) }).catch(() => undefined);
+}
+
+export function getRemediation(principal: Principal, id: string) {
+  return call<Remediation>(principal, `internal/remediations/${encodeURIComponent(id)}`);
+}
+
+export function answerRemediation(principal: Principal, id: string, approved: boolean) {
+  return call<Remediation>(principal, `internal/remediations/${encodeURIComponent(id)}/approval`, post({ approved }));
+}
+
+/** One line per scored target, for the plan card and the report. */
+export function confidenceLines(decision: Decision) {
+  return decision.resolutions.map((item) => {
+    const name = item.chosen?.name || (item.outcome === "ask" ? "asked you" : "none");
+    return `${item.kind}: ${name} (${item.confidence}, ${item.rule.replaceAll("_", " ")})`;
+  });
+}
+
+/** Error classes the report and the fix loop use. */
+export function classifyError(tool: string, summary: string): { system: FailureRecord["system"]; error_class: string } {
+  const text = summary.toLowerCase();
+  const system: FailureRecord["system"] = tool.startsWith("jenkins")
+    ? "jenkins"
+    : tool.startsWith("vm.") || tool.startsWith("edge.")
+      ? "vm"
+      : tool.startsWith("logs.") || tool.startsWith("grafana") || tool.startsWith("prom")
+        ? "grafana"
+        : tool.startsWith("azure") || tool.startsWith("cost")
+          ? "azure"
+          : tool.startsWith("acr")
+            ? "acr"
+            : "other";
+  const error_class = /timed? ?out|timeout/.test(text)
+    ? "timeout"
+    : /401|403|unauthori[sz]ed|forbidden|permission denied|access denied/.test(text)
+      ? "auth"
+      : /404|not found|no such|does not exist/.test(text)
+        ? "not_found"
+        : /not set|not configured|not connected|is missing|no credentials/.test(text)
+          ? "config"
+        : /5\d\d|bad gateway|unavailable|connection refused|econnrefused|did not answer/.test(text)
+          ? "unreachable"
+          : /exited|unhealthy|crash|oom|restarting/.test(text)
+            ? "unhealthy"
+            : /failure|failed|error/.test(text)
+              ? "failed"
+              : "unknown";
+  return { system, error_class };
+}

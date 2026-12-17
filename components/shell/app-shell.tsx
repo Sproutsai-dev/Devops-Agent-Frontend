@@ -240,7 +240,8 @@ function NotificationsPopover({ onClose, onChanged }: { onClose: () => void; onC
   }
 
   useEffect(() => {
-    void load();
+    // Loaded after the first paint; the state updates come from the response, not from the effect body.
+    queueMicrotask(() => void load());
   }, []);
 
   async function mark(id: string) {
