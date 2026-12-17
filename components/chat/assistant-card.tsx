@@ -54,6 +54,7 @@ export function AssistantCard({
   const shellWrite = steps.some((step) => step.tool === "vm.ssh" && step.tier === "T1");
   const conversational = (workflow === "reply" || workflow === "ssh" || !steps.length) && !shellWrite;
   const state = String(run?.state || payload?.state || "");
+  const onlyHold = steps.length > 0 && steps.every((step) => step.tool === "plan.hold");
   const finding = parseApiFinding(content);
   // Release plan is only a deploy. A health check is an investigation. Every other plan is an execution.
   const planTitle = /^(staging|patch_release|full_production_release|individual_prod_deploy|single_service_release|production_deploy|full_release)$/.test(workflow)
@@ -97,7 +98,7 @@ export function AssistantCard({
           <p className="text-xs text-[#6B7280]">SproutsAI</p>
         </div>
         <span className="text-xs text-[#9CA3AF]">
-          {state === "awaiting_approval" ? "Awaiting confirmation" : state === "succeeded" ? "Done" : state === "failed" ? "Incomplete" : state === "cancelled" ? "Cancelled" : state}
+          {onlyHold ? "Nothing queued" : state === "awaiting_approval" ? "Awaiting confirmation" : state === "succeeded" ? "Done" : state === "failed" ? "Incomplete" : state === "cancelled" ? "Cancelled" : state}
         </span>
       </div>
       )}
@@ -111,8 +112,8 @@ export function AssistantCard({
         </div>
       )}
       {!conversational && run?.plan && <PlanCard run={run} onApproved={onApproved} />}
-      {!conversational && <p className="mt-4 mb-2 text-[11px] tracking-wide text-[#9CA3AF]">TRY A PROMPT</p>}
-      {!conversational && <div className="flex flex-wrap gap-2">
+      {!conversational && state !== "running" && <p className="mt-4 mb-2 text-[11px] tracking-wide text-[#9CA3AF]">TRY A PROMPT</p>}
+      {!conversational && state !== "running" && <div className="flex flex-wrap gap-2">
         {followUps.map((p) => (
           <button
             key={p.title}

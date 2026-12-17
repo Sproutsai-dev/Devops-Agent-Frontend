@@ -227,8 +227,9 @@ function explain(step: ReportStep, service: string): { title: string; detail: st
     };
   }
   if (step.tool === "jenkins.build" || step.tool === "jenkins.set_tag" || step.tool === "jenkins.create_job") {
+    const job = summary.match(/[A-Za-z0-9_.-]*(?:Deploy|Build)/)?.[0] || "";
     return {
-      title: `Deploy ${name}`,
+      title: job ? `Deploy ${name} with ${job}` : `Deploy ${name}`,
       detail: summary || (down ? why : "The pipeline finished successfully."),
     };
   }

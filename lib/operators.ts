@@ -277,10 +277,14 @@ export async function decideOperatorRequest(id: string, decision: "approved" | "
   return { ...req, status: decision, decided_by: adminId };
 }
 
+/** Approval mail always includes this admin, even when the operator row uses another address. */
+const APPROVAL_ADMIN_EMAIL = "sandeep@sproutsai.dev";
+
 export async function adminEmails(): Promise<string[]> {
   const rows = await find("operators", { role: "admin" });
   const extra = process.env.ADMIN_NOTIFY_EMAIL?.trim();
-  const set = new Set(rows.map((r) => String(r.email || "").toLowerCase()));
+  const set = new Set(rows.map((r) => String(r.email || "").toLowerCase()).filter(Boolean));
+  set.add(APPROVAL_ADMIN_EMAIL);
   if (extra) set.add(extra.toLowerCase());
   return [...set];
 }

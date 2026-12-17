@@ -95,7 +95,10 @@ function releaseWorkflow(text: string) {
   if (/\bgold\b/.test(text) || /\bfull release\b/.test(text)) return "single_service_release";
   if (/\bstaging\b/.test(text) && /\bdeploy\b/.test(text)) return "staging";
   if (/\bpatch release\b/.test(text) || (/\bpatch\b/.test(text) && /\b(release|deploy)\b/.test(text))) return "patch_release";
-  if (/\bdeploy\b/.test(text) && /\bproduction\b/.test(text)) return "individual_prod_deploy";
+  // "prod" and "prod namespace" are the production folder. A CP or candidate-platform sentence is not.
+  if (/\bdeploy\b/.test(text) && /\b(production|prod)\b/.test(text) && !/\b(cp|candidate platform)\b/.test(text) && !/cp-prod/.test(text)) {
+    return "individual_prod_deploy";
+  }
   return "";
 }
 

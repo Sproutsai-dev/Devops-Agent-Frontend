@@ -37,7 +37,9 @@ export function PlanCard({
   // Approve is an admin action. The person who asked can still reject their own request.
   const canApprove = run.gate !== "admin" || me?.user.role !== "member";
   if (!plan) return null;
-  const waiting = run.state === "awaiting_approval";
+  // A stop that queued nothing is not an approval. Do not ask the admin to confirm it.
+  const onlyHold = plan.steps.length > 0 && plan.steps.every((step) => step.tool === "plan.hold");
+  const waiting = run.state === "awaiting_approval" && !onlyHold;
   const confirmed = run.state === "succeeded";
 
   async function decide(kind: "approve" | "cancel") {

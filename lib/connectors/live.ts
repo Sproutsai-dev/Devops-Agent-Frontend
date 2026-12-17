@@ -899,7 +899,7 @@ function replacePipelineScript(xml: string, script: string) {
 type LocatedMachine = { host: string; source: string; user: string; name: string; group: string };
 
 /** Azure public address first. A deploy pipeline is used only when Azure has no virtual machine for this server. */
-async function addressForMachine(machineId: string): Promise<LocatedMachine> {
+async function addressForMachine(machineId: string, group = ""): Promise<LocatedMachine> {
   const machine = loadMachines().find((item) => item.id === machineId);
   if (!machine) return { host: "", source: "", user: "", name: "", group: "" };
   // DGX and Windows have no PEM. Bring Tailscale up, then use the live tailnet address.
@@ -911,7 +911,7 @@ async function addressForMachine(machineId: string): Promise<LocatedMachine> {
     return { host, source: "Tailscale", user: machine.user || "", name: "", group: "" };
   }
   if (machine.host) return { host: machine.host, source: "the address saved for this server", user: machine.user || "", name: "", group: "" };
-  const azure = await addressFromAzure(machine.host_hints || [], machine.id);
+  const azure = await addressFromAzure(machine.host_hints || [], machine.id, group);
   // A public address from Azure is enough. Jenkins is only the fallback when that address is missing.
   if (azure.host) {
     return { host: azure.host, source: "Azure", user: azure.user || machine.user || "", name: azure.name, group: azure.group };
@@ -993,15 +993,18 @@ async function vmsFromAzureAccount() {
 }
 
 /** Prefer the closest name. A short hint must not beat the full server name. */
-function pickAzureVm(vms: AzureVm[], hints: string[], id: string) {
+function pickAzureVm(vms: AzureVm[], hints: string[], id: string, group = "") {
   const needles = [id, ...hints].map((item) => item.toLowerCase().replace(/ /g, "-")).filter((item) => item.length > 4);
+  const want = group.toLowerCase();
   let best: { vm: AzureVm; score: number } | null = null;
   for (const vm of vms) {
     const name = (vm.name || "").toLowerCase();
     if (!name) continue;
     for (const hint of needles) {
       if (name !== hint && !name.includes(hint)) continue;
-      if (!best || hint.length > best.score) best = { vm, score: hint.length };
+      // The group Claude named wins when two servers share a name.
+      const score = hint.length + (want && (vm.group || "").toLowerCase() === want ? 50 : 0);
+      if (!best || score > best.score) best = { vm, score };
     }
   }
   return best?.vm;
@@ -1041,10 +1044,10 @@ function appPipelineJobs(machine: { env: string; role: string }) {
 }
 
 /** Public address and admin account of the Azure VM whose name matches this machine. Private addresses are not used. */
-async function addressFromAzure(hints: string[], id: string) {
+async function addressFromAzure(hints: string[], id: string, preferredGroup = "") {
   const empty = { host: "", user: "", name: "", group: "" };
   const fromAccount = await vmsFromAzureAccount();
-  const accountVm = pickAzureVm(fromAccount, hints, id);
+  const accountVm = pickAzureVm(fromAccount, hints, id, preferredGroup);
   // The signed-in Azure account is the source. The service principal list is only a backup.
   if (accountVm?.name) {
     const host = (accountVm.public || "").split(",")[0].trim();
@@ -1060,7 +1063,7 @@ async function addressFromAzure(hints: string[], id: string) {
   const body = (await listed.json()) as {
     value?: { name?: string; id?: string; properties?: { osProfile?: { adminUsername?: string }; networkProfile?: { networkInterfaces?: { id?: string }[] } } }[];
   };
-  const vm = pickAzureVm(body.value || [], hints, id);
+  const vm = pickAzureVm(body.value || [], hints, id, preferredGroup);
   const nicId = vm?.properties?.networkProfile?.networkInterfaces?.[0]?.id;
   const user = vm?.properties?.osProfile?.adminUsername || "";
   const name = vm?.name || "";
@@ -1446,19 +1449,71 @@ export async function azureCost(month: string) {
   return { summary: total != null ? `Actual cost ${total} for ${month}` : `Cost query returned for ${month}` };
 }
 
+/** Image tags from the signed-in Azure account. The registry's own group is used. No group is hardcoded. */
 export async function acrTagNames(repo: string) {
-  const token = await azureArmToken();
-  const sub = await envOrVault("AZURE_SUBSCRIPTION_ID");
-  const rg = await envOrVault("AZURE_ACR_RESOURCE_GROUP");
-  const registry = await envOrVault("AZURE_ACR_NAME");
-  if (!token || !sub || !rg || !registry) throw new Error("ACR is not connected (AZURE_ACR_NAME / AZURE_ACR_RESOURCE_GROUP)");
-  const res = await fetch(
-    `https://management.azure.com/subscriptions/${sub}/resourceGroups/${rg}/providers/Microsoft.ContainerRegistry/registries/${registry}/listTags?api-version=2019-05-01&repository=${encodeURIComponent(repo)}`,
-    { method: "POST", headers: { authorization: `Bearer ${token}` } },
-  );
-  if (!res.ok) throw new Error(`ACR ${res.status}`);
-  const data = (await res.json()) as { tags?: { name: string }[] };
-  return (data.tags || []).map((item) => item.name);
+  const registry = (await envOrVault("AZURE_ACR_NAME")).replace(/[^A-Za-z0-9.-]/g, "");
+  const name = repo.replace(/[^A-Za-z0-9._/-]/g, "");
+  if (!registry) throw new Error("The container registry name is not set, so image tags were not read.");
+  if (!name) throw new Error("No image repository was named, so tags were not read.");
+  const stdout = await azOutput(["acr", "repository", "show-tags", "-n", registry, "--repository", name, "-o", "json"], 30000);
+  if (!stdout.trim().startsWith("[")) {
+    throw new Error(`Image tags for ${name} were not read from ${registry}. The signed-in Azure account did not return them.`);
+  }
+  try {
+    const tags = JSON.parse(stdout) as unknown[];
+    return tags.filter((item): item is string => typeof item === "string");
+  } catch {
+    throw new Error(`Image tags for ${name} were not read from ${registry}.`);
+  }
+}
+
+const azureBriefCache = { at: 0, text: "" };
+
+/** Groups, machines, and registries the signed-in Azure account can see. Claude copies a group from this list. */
+export async function azurePlanningBrief(prompt: string) {
+  if (!/\b(azure|resources?|metanz\w*|acr|registr(?:y|ies)|vms?|virtual machines?|servers?|groups?)\b/i.test(prompt)) return "";
+  if (azureBriefCache.text && Date.now() - azureBriefCache.at < 5 * 60 * 1000) return azureBriefCache.text;
+  const [groups, machines, registries, resources] = await Promise.all([
+    azOutput(["group", "list", "--query", "[].{name:name,location:location}", "-o", "json"], 20000),
+    azOutput(["vm", "list", "-d", "--query", "[].{name:name,group:resourceGroup}", "-o", "json"], 25000),
+    azOutput(["acr", "list", "--query", "[].{name:name,group:resourceGroup}", "-o", "json"], 20000),
+    azOutput(["resource", "list", "--query", "[].{name:name,group:resourceGroup,type:type}", "-o", "json"], 30000),
+  ]);
+  // Logic block: keep every group in the brief, with a few of its resources, so Claude can match Metantz or Sprouts.
+  let resourceLines = "";
+  if (resources.trim().startsWith("[")) {
+    try {
+      const rows = JSON.parse(resources) as { name?: string; group?: string; type?: string }[];
+      const byGroup = new Map<string, string[]>();
+      for (const row of rows) {
+        const group = row.group || "";
+        if (!group) continue;
+        const listed = byGroup.get(group) || [];
+        if (listed.length >= 12) continue;
+        const kind = (row.type || "").split("/").pop() || "";
+        listed.push(kind ? `${row.name || "unnamed"} (${kind})` : row.name || "unnamed");
+        byGroup.set(group, listed);
+      }
+      resourceLines = [...byGroup.entries()].map(([group, listed]) => `${group}: ${listed.join(", ")}`).join("\n");
+    } catch {
+      resourceLines = "";
+    }
+  }
+  const text = [
+    "Azure resource groups from the signed-in account. When a step needs a group, set args.resourceGroup to a name copied from this list.",
+    "Use the group that contains the resource the question is about. A Metantz machine uses the metantz group. A Sprouts production app uses that app server's group. A Sprouts test app uses the test server's group. Do not reuse one group for every question, and do not invent a group.",
+    groups.trim().startsWith("[") ? `Resource groups:\n${groups.trim().slice(0, 4000)}` : "",
+    machines.trim().startsWith("[") ? `Virtual machines:\n${machines.trim().slice(0, 4000)}` : "",
+    registries.trim().startsWith("[") ? `Container registries:\n${registries.trim().slice(0, 2000)}` : "",
+    resourceLines ? `Resources:\n${resourceLines.slice(0, 6000)}` : "",
+  ]
+    .filter(Boolean)
+    .join("\n");
+  if (text.includes("Resource groups:")) {
+    azureBriefCache.at = Date.now();
+    azureBriefCache.text = text;
+  }
+  return text;
 }
 
 export async function acrTags(repo: string) {
@@ -1814,7 +1869,7 @@ export async function executeStep(
       const queries = (step.args?.targets || "").split("||").map((item) => item.trim()).filter(Boolean);
       const opened = await openMachine(step.args?.machine || "", step.args?.service || "");
       // The same address SSH uses. A Tailscale miss must not send this to a different host.
-      const located = await addressForMachine(step.args?.machine || opened.machine.id);
+      const located = await addressForMachine(step.args?.machine || opened.machine.id, step.args?.resourceGroup || "");
       const host = located.host || opened.host;
       if (!host) return { ok: false, summary: located.source || opened.summary || `No address is set for ${opened.machine.id}.` };
       if (!opened.pem && opened.machine.pem) return { ok: false, summary: opened.summary };
@@ -1873,7 +1928,7 @@ export async function executeStep(
         "{{json .State}}",
       );
       if (step.args && command !== step.args.command) step.args.command = command;
-      const located = await addressForMachine(machineId);
+      const located = await addressForMachine(machineId, step.args?.resourceGroup || "");
       if (!located.host && !located.name) {
         const role = loadMachines().find((item) => item.id === machineId)?.role || "";
         if (role === "dgx" || role === "windows") {

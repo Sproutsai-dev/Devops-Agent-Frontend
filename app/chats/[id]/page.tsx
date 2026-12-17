@@ -63,7 +63,7 @@ function ReportCard({ writeup, fallback }: { writeup: Writeup | null; fallback: 
         {writeup.steps.map((step, index) => {
           const finding = parseApiFinding(step.detail);
           return (
-            <li key={step.title} className="leading-6">
+            <li key={`${index}-${step.title}`} className="leading-6">
               <p className="font-medium">
                 {index + 1}. {step.title}
               </p>

@@ -351,7 +351,8 @@ async function stagingSteps(prompt: string, service: string): Promise<Step[]> {
 }
 
 function holdStep(message: string): Step {
-  return { id: 1, tool: "plan.hold", tier: "T1", args: { message } };
+  // Nothing was queued. A stop is not a write, so it must not ask an admin to approve it.
+  return { id: 1, tool: "plan.hold", tier: "T0", args: { message } };
 }
 
 /** Next patch number for a release, from the tags already in the registry. */
@@ -403,13 +404,16 @@ async function releaseParameterSteps(workflow: string, prompt: string): Promise<
   if (workflow === "single_service_release" || workflow === "individual_prod_deploy") {
     const catalog = matchCatalog(prompt);
     if (!catalog?.prodJobs.length) return [holdStep("No production pipeline is registered for that service, so nothing was queued.")];
-    const namedRelease = prompt.match(/\b(\d+\.\d+\.\d+)\b/)?.[1] || "";
-    const passed = namedRelease
-      ? { service: catalog.name, TAG: `release-${namedRelease}`, BRANCH: `release/${namedRelease}` }
+    // A four-part image tag is used as written. A three-part release still uses release-X.Y.Z.
+    const explicitTag = prompt.match(/\b(\d+\.\d+\.\d+\.\d+)\b/)?.[1] || "";
+    const namedRelease = explicitTag ? "" : prompt.match(/\b(\d+\.\d+\.\d+)\b/)?.[1] || "";
+    const tag = explicitTag || (namedRelease ? `release-${namedRelease}` : "");
+    const passed = tag
+      ? { service: catalog.name, TAG: tag, tag, ...(namedRelease ? { BRANCH: `release/${namedRelease}` } : {}) }
       : { service: catalog.name };
     const one: Omit<Step, "id">[] = [];
     for (const job of catalog.prodJobs) {
-      if (namedRelease) one.push({ tool: "jenkins.set_tag", tier: "T1", job, args: { ...passed, tag: `release-${namedRelease}` } });
+      if (tag) one.push({ tool: "jenkins.set_tag", tier: "T1", job, args: { ...passed, tag } });
       one.push({ tool: "jenkins.build", tier: "T1", job, args: passed });
     }
     one.push({ tool: "obs.verify_release", tier: "T1", args: { service: catalog.name } });
@@ -552,20 +556,17 @@ export async function startPrompt(prompt: string, principal: Principal, origin =
   };
   plan.hash = hashPlan(plan);
   const run_id = nextId("R");
-  // Staging deploys and the test app VM run now. Prod, patch, database VMs, and Azure still wait.
+  // Staging deploys and the test app VM run now. An admin's Jenkins deploy also runs now. A member still waits.
   const asked = prompt.toLowerCase();
   // sprouts-test-app is the staging app VM. Prod, database, and Metantz VMs still wait.
   const onTestApp =
     intent.workflow === "consumer_create" &&
     !/\b(prod|production|metantz|database|mongo|postgres|redis)\b/.test(asked) &&
     !/\bdb\b/.test(asked);
-  // A named container stop runs now. Prod releases still wait for approval.
-  // An admin running a shell command or a non-production Jenkins deploy does not wait. A member's write waits.
+  // An admin runs a Jenkins deploy or a shell command now, including patch and production. A member still waits.
   const elevated = steps.filter((item) => item.tier !== "T0");
-  const releaseWait = new Set(["patch_release", "cherry_pick", "single_service_release", "full_production_release", "individual_prod_deploy", "rollback"]);
   const adminRunsNow =
     principal.role === "admin" &&
-    !releaseWait.has(intent.workflow) &&
     elevated.length > 0 &&
     elevated.every((item) => item.tool === "vm.ssh" || item.tool === "jenkins.build" || item.tool === "jenkins.set_tag" || item.tool === "obs.verify_release");
   const needsAdmin = !adminRunsNow && max !== "T0" && !RUNS_WITHOUT_ADMIN.has(intent.workflow) && intent.workflow !== "container_control" && !onTestApp;

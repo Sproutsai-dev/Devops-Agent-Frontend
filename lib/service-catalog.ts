@@ -101,11 +101,20 @@ function jobKind(prompt: string) {
   return { wantsDev, wantsStaging, wantsProd };
 }
 
-function jobFits(job: string, kind: { wantsDev: boolean; wantsStaging: boolean; wantsProd: boolean }) {
+function wantsCandidatePlatform(prompt: string) {
+  return /\b(cp|candidate platform)\b/i.test(prompt) || /cp-prod/i.test(prompt);
+}
+
+function jobFits(job: string, kind: { wantsDev: boolean; wantsStaging: boolean; wantsProd: boolean }, prompt: string) {
   const name = job.toLowerCase();
   if (kind.wantsDev) return /dev-deploy/.test(name) && !/prod|patch|gold|preprod|cp-staging/.test(name);
   if (kind.wantsStaging) return /staging-deploy|cp-staging/.test(name) && !/prod|patch|gold|preprod/.test(name);
-  if (kind.wantsProd) return /prod/.test(name);
+  // A production deploy stays in the production folder. CP-Prod is only for a candidate-platform question.
+  if (kind.wantsProd) {
+    if (!/prod/.test(name) || /patch|gold|preprod/.test(name)) return false;
+    const candidate = /cp-prod/.test(name);
+    return wantsCandidatePlatform(prompt) ? candidate : !candidate;
+  }
   return !/prod|patch|gold|preprod/.test(name);
 }
 
@@ -114,20 +123,26 @@ export function pickJobForQuestion(prompt: string, jobs: string[], proposed = ""
   const kind = jobKind(prompt);
   const text = prompt.toLowerCase();
   const exact = jobs.find((job) => job === proposed || job.endsWith(`/${proposed}`) || jobLeaf(job) === proposed.toLowerCase());
-  if (exact && jobFits(exact, kind)) return exact;
+  if (exact && jobFits(exact, kind, prompt)) return exact;
   const tokens = text.split(/[^a-z0-9]+/).filter((part) => part.length >= 5 && !JOB_NOISE.has(part) && !GENERIC.has(part));
+  const asked = text.replace(/[^a-z0-9]/g, "");
+  const catalog = kind.wantsProd ? matchCatalog(prompt) : null;
   let best = "";
   let bestScore = 0;
   for (const job of jobs) {
-    if (!jobFits(job, kind)) continue;
+    if (!jobFits(job, kind, prompt)) continue;
     const name = job.toLowerCase();
     const compact = name.replace(/[^a-z0-9]/g, "");
+    const leafCompact = jobLeaf(job).replace(/[^a-z0-9]/g, "");
     let score = 0;
     for (const token of tokens) {
       if (name.includes(token) || compact.includes(token)) score += token.length;
     }
     if (/\bsprouts\b/.test(text) && /\bfrontend\b/.test(text) && compact.includes("sproutsfrontend")) score += 20;
     if (/\bsprouts\b/.test(text) && /\bbackend\b/.test(text) && compact.includes("sproutsbackend")) score += 20;
+    // "sprouts backend prod deploy" matches SproutsBackend-Prod-Deploy and does not match the CP job.
+    if (leafCompact && asked.includes(leafCompact)) score += 50;
+    if (catalog?.prodJobs.some((item) => item.toLowerCase() === name)) score += 40;
     if (kind.wantsDev && /dev-deploy/.test(name)) score += 15;
     if (kind.wantsStaging && /staging-deploy|cp-staging/.test(name)) score += 15;
     if (score > bestScore) {
@@ -143,7 +158,7 @@ export function jobsForQuestion(prompt: string, jobs: string[], limit = 6) {
   const kind = jobKind(prompt);
   const tokens = prompt.toLowerCase().split(/[^a-z0-9]+/).filter((part) => part.length >= 5 && !JOB_NOISE.has(part));
   return jobs
-    .filter((job) => jobFits(job, kind))
+    .filter((job) => jobFits(job, kind, prompt))
     .map((job) => {
       const name = job.toLowerCase().replace(/[^a-z0-9]/g, "");
       const score = tokens.reduce((sum, token) => sum + (name.includes(token) ? token.length : 0), 0);
