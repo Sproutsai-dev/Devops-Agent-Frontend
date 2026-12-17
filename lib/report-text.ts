@@ -220,6 +220,12 @@ function explain(step: ReportStep, service: string): { title: string; detail: st
       detail: summary || why,
     };
   }
+  if (step.tool === "jenkins.query") {
+    return {
+      title: "Read the Jenkins console",
+      detail: summary || why,
+    };
+  }
   if (step.tool === "jenkins.build" || step.tool === "jenkins.set_tag" || step.tool === "jenkins.create_job") {
     return {
       title: `Deploy ${name}`,
@@ -319,6 +325,8 @@ export function investigationWriteup(input: {
   } else if (recorded.some((step) => step.tool === "jenkins.build" && step.status === "succeeded")) {
     const summary = recorded.find((step) => step.tool === "jenkins.build")?.summary || "";
     conclusion = /would trigger|shadow/i.test(summary) ? summary : "The deploy finished successfully.";
+  } else if (recorded.some((step) => step.tool === "jenkins.query")) {
+    conclusion = "The Jenkins console was read. No new build was started.";
   } else if (recorded.some((step) => step.tool === "vm.ssh")) {
     conclusion = recorded.find((step) => step.tool === "vm.ssh")?.summary || "The sign-in finished.";
   } else if (recorded.some((step) => step.tool === "vm.containers" && !failed(step))) {

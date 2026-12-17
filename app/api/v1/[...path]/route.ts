@@ -85,6 +85,26 @@ function safeUpstreamUrl(upstream: string, segments: string[], search: string): 
   return target;
 }
 
+function answeredHere(joined: string): boolean {
+  // Logic block: the console owns the session, chats, and runs. The API's copies are empty or omit session.
+  if (joined === "me" || joined === "grafana/servers" || joined === "conversations") return true;
+  const head = joined.split("/")[0];
+  return (
+    head === "chats" ||
+    head === "projects" ||
+    head === "runs" ||
+    head === "operators" ||
+    head === "operator-requests" ||
+    head === "documents" ||
+    head === "emails" ||
+    head === "integrations" ||
+    head === "files" ||
+    head === "approvals" ||
+    head === "fleet" ||
+    head === "reports"
+  );
+}
+
 function jsonError(detail: string, status: number) {
   return Response.json({ detail }, { status, headers: NO_STORE });
 }
@@ -189,8 +209,11 @@ async function handle(request: Request, ctx: { params: Promise<{ path: string[] 
   // setup, so a refused connection must not turn into an empty 500 — the console runtime
   // below already implements chats, projects, operators, and inbox.
   // After one refusal, skip the dead port for 30s so every tile does not wait on it.
+  // These routes are answered in this process. Forwarding them made the API log 404 for chats
+  // and runs, and the API's /me has no session flag, so a path change after a prompt signed the operator out.
+  const consoleOnly = answeredHere(joined);
   const upstreamSkipped = Boolean(upstreamGate.__opsUpstreamDownUntil && upstreamGate.__opsUpstreamDownUntil > Date.now());
-  if (upstream && !upstreamSkipped) {
+  if (upstream && !upstreamSkipped && !consoleOnly) {
     const target = safeUpstreamUrl(upstream, path, url.search);
     if (!target) return jsonError("invalid path", 400);
     try {

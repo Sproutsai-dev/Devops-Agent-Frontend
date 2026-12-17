@@ -3,7 +3,7 @@
  * Jenkins deploys use the deployment plan. Every other question is planned by Claude.
  */
 import { createHash } from "node:crypto";
-import { sql } from "../db";
+import { find, insert, patch } from "../db";
 import { acrTagNames, commandFor, executeStep, jenkinsJobNames, liveHealth, namedService, probeConnector } from "../connectors/live";
 import { catalogServices, matchCatalog, pickStagingJob } from "../service-catalog";
 import { defaultLlmSettings, type LlmSettings } from "../llm/hosted";
@@ -200,11 +200,9 @@ async function persistRun(runId: string) {
     approvals: store.approvals[runId] || [],
   };
   try {
-    await sql(
-      `insert into ops_runs (run_id, payload) values ($1, $2::jsonb)
-       on conflict (run_id) do update set payload = excluded.payload, updated_at = now()`,
-      [runId, JSON.stringify(payload)],
-    );
+    const existing = await find("runs", { run_id: runId });
+    if (existing[0]) await patch("runs", { run_id: runId }, { payload });
+    else await insert("runs", { id: runId, run_id: runId, payload });
   } catch {
     // Persistence is best-effort when the table is not migrated yet.
   }
@@ -212,16 +210,17 @@ async function persistRun(runId: string) {
 
 async function hydrateRuns() {
   try {
-    const rows = await sql<{ run_id: string; payload: unknown }>("select run_id, payload from ops_runs");
+    const rows = await find("runs");
     for (const row of rows) {
       const payload = (typeof row.payload === "string" ? JSON.parse(row.payload) : row.payload) as {
         run?: Run;
         events?: Event[];
         approvals?: Store["approvals"][string];
       };
+      const runId = String(row.run_id || "");
       if (payload?.run) store.runs[payload.run.run_id] = payload.run;
-      if (payload?.events) store.events[row.run_id] = payload.events;
-      if (payload?.approvals) store.approvals[row.run_id] = payload.approvals;
+      if (payload?.events) store.events[runId] = payload.events;
+      if (payload?.approvals) store.approvals[runId] = payload.approvals;
     }
   } catch {
     // Table may not exist on first boot.
@@ -230,10 +229,7 @@ async function hydrateRuns() {
 
 export async function ensureReady() {
   try {
-    const rows = await sql<{ value: LlmSettings & { liveWrites?: boolean; killSwitch?: boolean; llm?: LlmSettings } }>(
-      "select value from ops_settings where key = $1",
-      ["ops"],
-    );
+    const rows = await find("settings", { key: "ops" });
     const raw = rows[0]?.value as unknown;
     const value = (typeof raw === "string" ? JSON.parse(raw) : raw) as
       | (LlmSettings & { liveWrites?: boolean; killSwitch?: boolean; llm?: LlmSettings })
@@ -285,15 +281,13 @@ async function hydrateNotifications() {
 }
 
 async function persistSettings() {
-  // JSON string so both Postgres and local PGlite accept jsonb.
   try {
-    await sql(
-      `insert into ops_settings (key, value) values ($1, $2::jsonb)
-       on conflict (key) do update set value = excluded.value, updated_at = now()`,
-      ["ops", JSON.stringify({ llm: store.llm, liveWrites: store.liveWrites, killSwitch: store.killSwitch, standards: getStandards() })],
-    );
+    const value = { llm: store.llm, liveWrites: store.liveWrites, killSwitch: store.killSwitch, standards: getStandards() };
+    const existing = await find("settings", { key: "ops" });
+    if (existing[0]) await patch("settings", { key: "ops" }, { value });
+    else await insert("settings", { id: "ops", key: "ops", value });
   } catch {
-    // Persistence is best-effort on this VM without DATABASE_URL.
+    // Persistence is best-effort when MongoDB is down.
   }
 }
 
@@ -566,10 +560,15 @@ export async function startPrompt(prompt: string, principal: Principal, origin =
     !/\b(prod|production|metantz|database|mongo|postgres|redis)\b/.test(asked) &&
     !/\bdb\b/.test(asked);
   // A named container stop runs now. Prod releases still wait for approval.
-  // An admin running a shell write does not wait. A member's write waits for an admin.
+  // An admin running a shell command or a non-production Jenkins deploy does not wait. A member's write waits.
   const elevated = steps.filter((item) => item.tier !== "T0");
-  const adminRunsWrite = principal.role === "admin" && elevated.length > 0 && elevated.every((item) => item.tool === "vm.ssh");
-  const needsAdmin = !adminRunsWrite && max !== "T0" && !RUNS_WITHOUT_ADMIN.has(intent.workflow) && intent.workflow !== "container_control" && !onTestApp;
+  const releaseWait = new Set(["patch_release", "cherry_pick", "single_service_release", "full_production_release", "individual_prod_deploy", "rollback"]);
+  const adminRunsNow =
+    principal.role === "admin" &&
+    !releaseWait.has(intent.workflow) &&
+    elevated.length > 0 &&
+    elevated.every((item) => item.tool === "vm.ssh" || item.tool === "jenkins.build" || item.tool === "jenkins.set_tag" || item.tool === "obs.verify_release");
+  const needsAdmin = !adminRunsNow && max !== "T0" && !RUNS_WITHOUT_ADMIN.has(intent.workflow) && intent.workflow !== "container_control" && !onTestApp;
   const needsConfirm = false;
   const run: Run = {
     run_id,

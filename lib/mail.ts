@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { sql } from "./db";
+import { find, insert, patch } from "./db";
 import { adminEmails, operatorEmails } from "./operators";
 import { sendMail } from "./core.js";
 import { renderEmail } from "./templates";
@@ -16,16 +16,20 @@ export type MailRelated = {
 
 async function mintToken(runId: string, planHash: string) {
   const token = randomBytes(24).toString("hex");
-  await sql("insert into ops_approval_tokens (token, run_id, plan_hash) values ($1,$2,$3)", [token, runId, planHash]);
+  await insert("approval_tokens", { id: token, token, run_id: runId, plan_hash: planHash, used_at: null });
   return token;
 }
 
 export async function peekApprovalToken(token: string) {
-  const rows = await sql<{ token: string; run_id: string; plan_hash: string; used_at: string | null }>(
-    "select token, run_id, plan_hash, used_at from ops_approval_tokens where token=$1",
-    [token],
-  );
-  return rows[0] || null;
+  const rows = await find("approval_tokens", { token });
+  const row = rows[0];
+  if (!row) return null;
+  return {
+    token: String(row.token || ""),
+    run_id: String(row.run_id || ""),
+    plan_hash: String(row.plan_hash || ""),
+    used_at: row.used_at ? String(row.used_at) : null,
+  };
 }
 
 /** Claim the token once. A second claim (email or console) is refused. */
@@ -33,16 +37,13 @@ export async function consumeApprovalToken(token: string) {
   const existing = await peekApprovalToken(token);
   if (!existing) return null;
   if (existing.used_at) return { ...existing, already: true as const };
-  const claimed = await sql<{ token: string }>(
-    "update ops_approval_tokens set used_at=now() where token=$1 and used_at is null returning token",
-    [token],
-  );
-  if (!claimed[0]) return { ...existing, already: true as const };
+  const claimed = await patch("approval_tokens", { token, used_at: null }, { used_at: new Date().toISOString() });
+  if (!claimed) return { ...existing, already: true as const };
   return { ...existing, already: false as const };
 }
 
 export async function markRunTokensUsed(runId: string) {
-  await sql("update ops_approval_tokens set used_at=now() where run_id=$1 and used_at is null", [runId]);
+  await patch("approval_tokens", { run_id: runId, used_at: null }, { used_at: new Date().toISOString() });
 }
 
 function relatedBlock(related: MailRelated) {
@@ -73,10 +74,7 @@ async function deliver(recipients: string[], subject: string, body: string, rela
     } catch {
       status = "failed";
     }
-    await sql(
-      "insert into ops_emails (id, to_email, subject, body, related_run_id, status) values ($1,$2,$3,$4,$5,$6)",
-      [id, to, subject, body, relatedId, status],
-    );
+    await insert("emails", { id, to_email: to, subject, body, related_run_id: relatedId, status });
   }
 }
 
@@ -135,5 +133,5 @@ export async function notifyAdminsOfUnhealthy(service: string, status: string) {
 }
 
 export async function listEmails() {
-  return sql("select id, to_email, subject, body, related_run_id, status, created_at from ops_emails order by created_at desc limit 50");
+  return find("emails", {}, { created_at: -1 }, 50);
 }

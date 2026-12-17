@@ -18,7 +18,7 @@ const nextConfig: NextConfig = {
   },
   // Interactive console: session cookies, live SSE and role-aware APIs must stay dynamic.
   cacheComponents: false,
-  serverExternalPackages: ["@electric-sql/pglite", "pg", "nodemailer", "mongodb"],
+  serverExternalPackages: ["nodemailer"],
   // Hide the Next.js "N" badge so it cannot cover Home tiles or the inbox in preview.
   devIndicators: false,
   turbopack: {

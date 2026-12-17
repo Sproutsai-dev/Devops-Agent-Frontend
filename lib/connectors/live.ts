@@ -20,7 +20,7 @@ import { machinePhrase } from "../labels";
 import { clockRange } from "../log-window";
 import { ensureTailscale, fleetTailscaleHost, isAllowedSshCommand, isWriteSshCommand, loadMachines, machineDirectory, openMachine, readMachinePem, signIn } from "../machines";
 import { canonicalServerName, displayServerName } from "../server-name";
-import { catalogServices, matchCatalog, pickStagingJob } from "../service-catalog";
+import { catalogServices, jobsForQuestion, matchCatalog, pickJobForQuestion, pickStagingJob, STAGING_PIPELINES } from "../service-catalog";
 import { patchReleaseBranch } from "../standards";
 
 type Step = { tool: string; tier: string; job?: string; args?: Record<string, string> };
@@ -675,7 +675,38 @@ export async function jenkinsGetJob(job: string) {
 
 const jenkinsNameCache = { at: 0, names: [] as string[] };
 
-/** Nested Jenkins job names. A refused login returns an empty list and does not invent names. */
+/** One pipeline script. Credentials in the rest of the config are not returned. */
+export async function jenkinsPipelineScript(job: string) {
+  const session = await jenkinsSession();
+  if ("refusal" in session || !job) return "";
+  const located = await jenkinsLocate(session, job);
+  if ("error" in located) return "";
+  const loaded = await readPipelineScript(session, located.path);
+  return redactSecrets(loaded.script || "").slice(0, 1600);
+}
+
+/** Job names and the scripts of the jobs the question names. The planner uses this to choose a real pipeline. */
+export async function jenkinsPlanningBrief(prompt: string) {
+  if (!/\b(jenkins|pipeline|deploy|build)\b/i.test(prompt)) return "";
+  const live = await jenkinsJobNames().catch(() => [] as string[]);
+  const jobs = live.length ? live : [...STAGING_PIPELINES];
+  const related = jobsForQuestion(prompt, jobs);
+  const scripts: string[] = [];
+  for (const job of related) {
+    const script = live.length ? await jenkinsPipelineScript(job).catch(() => "") : "";
+    if (script.trim()) scripts.push(`Job ${job}\n${script}`);
+  }
+  return [
+    "Jenkins jobs. A jenkins.build job must be copied exactly from this list. Do not invent a path or a folder.",
+    "A request that says dev deploy uses a job whose name contains Dev-Deploy. That is not a CP-Staging job and not a Prod job.",
+    "A request that says staging uses a job whose name contains Staging-Deploy or CP-Staging.",
+    jobs.join("\n").slice(0, 24000),
+    scripts.length ? `Pipeline scripts for the jobs this question names:\n${scripts.join("\n\n").slice(0, 12000)}` : "",
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
 export async function jenkinsJobNames() {
   if (Date.now() - jenkinsNameCache.at < 60_000 && jenkinsNameCache.names.length) return jenkinsNameCache.names;
   const session = await jenkinsSession();
@@ -1482,11 +1513,103 @@ async function vmContainerStep(step: Step, live: boolean): Promise<{ ok: boolean
   return { ok: true, summary: `Started ${dest} on ${opened.machine.id} from ${safeImage}. ${output}` };
 }
 
+function stripAnsi(text: string) {
+  return text.replace(/\u001b\[[0-9;]*m/g, "");
+}
+
+/** Turn a Jenkins console into the failed stage and the test cases that did not pass. */
+export function summarizeJenkinsConsole(job: string, number: string, result: string, raw: string) {
+  const text = stripAnsi(raw);
+  const leaf = job.split("/").pop() || job;
+  const started = [...text.matchAll(/\[Pipeline\] \{ \(([^)]+)\)/g)]
+    .map((item) => item[1])
+    .filter((name) => name !== "Declarative: Post Actions");
+  const skipped = [...text.matchAll(/Stage "([^"]+)" skipped due to earlier failure/g)].map((item) => item[1]);
+  const skippedSet = new Set(skipped);
+  const failedStage = [...started].reverse().find((name) => !skippedSet.has(name)) || "";
+  const lines = [`${leaf} build ${number} finished ${result || "without a result"}.`];
+  if (failedStage && result && result !== "SUCCESS") lines.push(`The stage that stopped the pipeline is ${failedStage}.`);
+  if (skipped.length) lines.push(`These later stages did not run: ${skipped.join(", ")}.`);
+  // Logic block: Jest prints one summary after every suite. That block names the failed tests.
+  const marker = "Summary of all failing tests";
+  const at = text.lastIndexOf(marker);
+  if (at >= 0) {
+    const block = text.slice(at, at + 24000);
+    const suites = block.match(/Test Suites:.*$/m)?.[0]?.trim() || "";
+    const tests = block.match(/^Tests:.*$/m)?.[0]?.trim() || "";
+    if (suites) lines.push(suites);
+    if (tests) lines.push(tests);
+    const body = block.split(/Test Suites:/)[0].replace(marker, "").trim();
+    const parts = body.split(/\n(?=FAIL )/);
+    for (const part of parts) {
+      const file = part.match(/^FAIL\s+(\S+)/)?.[1] || "";
+      const cases = part.split(/\n(?=\s*● )/).slice(file ? 1 : 0);
+      for (const item of cases) {
+        const title = item.match(/●\s+(.+)/)?.[1]?.trim() || "";
+        if (!title) continue;
+        const added = new Map(
+          [...item.matchAll(/^\s*\+\s+"([^"]+)":\s*(.*)$/gm)].map((match) => [match[1], match[2].replace(/,\s*$/, "").trim()]),
+        );
+        const removed = new Map(
+          [...item.matchAll(/^\s*-\s+"([^"]+)":\s*(.*)$/gm)].map((match) => [match[1], match[2].replace(/,\s*$/, "").trim()]),
+        );
+        const unexpected = [...added.entries()]
+          .filter(([key]) => !removed.has(key) && key !== "$set")
+          .map(([key, value]) => `${key} set to ${value}`);
+        const changed = [...removed.entries()]
+          .filter(([key]) => added.has(key) && key !== "$set")
+          .map(([key, value]) => `${key} was ${added.get(key)} and the test expected ${value}`);
+        const why = [...unexpected, ...changed].slice(0, 4).join("; ");
+        lines.push(file ? `Failed: ${title} (${file})` : `Failed: ${title}`);
+        if (why) lines.push(why);
+      }
+    }
+  } else if (result && result !== "SUCCESS") {
+    const reason = text
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line && /error|failed|exception|FAILURE/i.test(line) && !/^Finished:/.test(line))
+      .at(-1);
+    if (reason) lines.push(reason.slice(0, 500));
+  }
+  lines.push("No new build was started.");
+  return redactSecrets(lines.join("\n")).slice(0, 4000);
+}
+
+/** Read one existing build. This never posts a new build. */
+async function jenkinsFailureReport(session: JenkinsSession, prompt: string, number: string) {
+  const jobs = await jenkinsJobNames();
+  const pool = jobs.length ? jobs : [...STAGING_PIPELINES];
+  const catalog = matchCatalog(prompt);
+  const job = pickJobForQuestion(prompt, pool) || catalog?.stagingDeploy || "";
+  if (!job) return `No Jenkins job matched that question, so build ${number || "the latest build"} was not read. No build was started.`;
+  const located = await jenkinsLocate(session, job);
+  if ("error" in located) throw new Error(located.error);
+  let build = number;
+  if (!build) {
+    const info = (await located.res.json()) as { lastBuild?: { number?: number } };
+    build = String(info.lastBuild?.number || "");
+  }
+  if (!build) return `${job} has no build to read. No build was started.`;
+  const metaRes = await jenkinsRead(session, `${located.path}/${build}/api/json?tree=number,result`);
+  if (!metaRes?.ok) return `${job} build ${build} could not be read. No build was started.`;
+  const meta = (await metaRes.json()) as { result?: string | null };
+  const logRes = await jenkinsRead(session, `${located.path}/${build}/consoleText`);
+  if (!logRes?.ok) return `${job} build ${build} finished ${meta.result || "without a result"}, but Jenkins did not return the console. No build was started.`;
+  return summarizeJenkinsConsole(job, build, meta.result || "", await logRes.text());
+}
+
 /** Jenkins reads. This never posts a build. */
 async function jenkinsReadOnly(prompt: string) {
   const session = await jenkinsSession();
   if ("refusal" in session) throw new Error(session.refusal);
   const text = prompt.toLowerCase();
+  // A numbered build, or a question about a failed deploy, reads that console instead of listing job names.
+  const number = prompt.match(/\bbuild\s*#?\s*(\d{1,8})\b/i)?.[1] || "";
+  const aboutFailure = /\b(console|fail|failed|failure|test case|tests|why)\b/i.test(prompt);
+  if (number || (aboutFailure && /\b(deploy|pipeline|build|jenkins)\b/i.test(prompt))) {
+    return jenkinsFailureReport(session, prompt, number);
+  }
   if (/\bqueue\b/.test(text)) {
     const res = await jenkinsRead(session, "queue/api/json?tree=items[task[name]]");
     if (!res?.ok) throw new Error(`Jenkins queue ${res?.status || 0}`);
@@ -1558,7 +1681,8 @@ export async function executeStep(
       return { ok: sent.ok, summary: `${sent.detail}${output}`.trim() };
     }
     if (step.tool === "jenkins.query") {
-      return { ok: true, summary: await jenkinsReadOnly(step.args?.prompt || step.args?.service || "") };
+      const asked = [step.args?.prompt, step.args?.service, step.args?.build ? `build ${step.args.build}` : ""].filter(Boolean).join(" ");
+      return { ok: true, summary: await jenkinsReadOnly(asked) };
     }
     if (step.tool === "acr.name") {
       const registry = await envOrVault("AZURE_ACR_NAME");
@@ -1924,8 +2048,10 @@ export function commandFor(step: { tool: string; job?: string; args?: Record<str
       return [`ssh ${step.args?.machine || "the server"}`, step.args?.command || "sign-in"].join("\n");
     case "edge.instruct":
       return `sub-agent ${step.args?.host || "unnamed"}: ${step.args?.action || "investigate"} ${step.args?.unit || ""}`.trim();
-    case "jenkins.query":
-      return "jenkins read. No build is started.";
+    case "jenkins.query": {
+      const build = step.args?.build ? ` build ${step.args.build}` : "";
+      return `jenkins console${build}. No build is started.`;
+    }
     case "vm.status":
       return `ssh status: systemctl is-active ${service}; docker ps --filter name=${service}; journalctl -u ${service} -n 15`;
     case "vm.containers": {

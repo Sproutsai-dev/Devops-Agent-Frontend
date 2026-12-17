@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { consumerUseChip, machinePhrase } from "./labels";
-import { sql } from "./db";
+import { find, insert, patch, remove } from "./db";
 import type { Principal } from "./engine/runtime";
 
 export type Project = { id: string; name: string; owner_id: string; created_at?: string };
@@ -31,9 +31,9 @@ function canSee(principal: Principal, ownerId: string) {
 }
 
 export async function chatAccess(principal: Principal, chatId: string): Promise<"missing" | "forbidden" | "ok"> {
-  const rows = await sql<{ owner_id: string }>("select owner_id from ops_chats where id=$1", [chatId]);
+  const rows = await find("chats", { id: chatId });
   if (!rows[0]) return "missing";
-  if (!canSee(principal, rows[0].owner_id)) return "forbidden";
+  if (!canSee(principal, String(rows[0].owner_id || ""))) return "forbidden";
   return "ok";
 }
 
@@ -54,7 +54,7 @@ async function dropEmptyDummyProjects(principal: Principal) {
   const projects = await listProjects(principal);
   for (const project of projects) {
     if (!DUMMY_PROJECTS.includes(project.name)) continue;
-    const chats = await sql<{ id: string }>("select id from ops_chats where project_id=$1", [project.id]);
+    const chats = await find("chats", { project_id: project.id });
     if (chats.length) continue;
     await deleteProject(principal, project.id);
   }
@@ -62,14 +62,14 @@ async function dropEmptyDummyProjects(principal: Principal) {
 
 export async function listProjects(principal: Principal): Promise<Project[]> {
   if (principal.role === "admin") {
-    return (await sql("select * from ops_projects order by created_at desc")) as Project[];
+    return (await find("projects", {}, { created_at: -1 })) as Project[];
   }
-  return (await sql("select * from ops_projects where owner_id=$1 order by created_at desc", [principal.userId])) as Project[];
+  return (await find("projects", { owner_id: principal.userId }, { created_at: -1 })) as Project[];
 }
 
 export async function createProject(principal: Principal, name: string): Promise<Project> {
   const row: Project = { id: id("prj"), name: name.trim() || "Untitled project", owner_id: principal.userId };
-  await sql("insert into ops_projects (id, name, owner_id) values ($1,$2,$3)", [row.id, row.name, row.owner_id]);
+  await insert("projects", { id: row.id, name: row.name, owner_id: row.owner_id });
   const { storeUpsert } = await import("./core.js");
   await storeUpsert("projects", row.id, row).catch(() => undefined);
   return row;
@@ -80,7 +80,7 @@ export async function renameProject(principal: Principal, projectId: string, nam
   if (!project) return null;
   const next = name.trim();
   if (!next) throw new Error("name required");
-  await sql("update ops_projects set name=$2 where id=$1", [projectId, next]);
+  await patch("projects", { id: projectId }, { name: next });
   const saved = { ...project, name: next };
   const { storeUpsert } = await import("./core.js");
   await storeUpsert("projects", projectId, saved).catch(() => undefined);
@@ -91,13 +91,13 @@ export async function renameProject(principal: Principal, projectId: string, nam
 export async function deleteProject(principal: Principal, projectId: string) {
   const project = await getProject(principal, projectId);
   if (!project) return false;
-  const chats = await sql<{ id: string }>("select id from ops_chats where project_id=$1", [projectId]);
-  const chatIds = chats.map((chat) => chat.id);
+  const chats = await find("chats", { project_id: projectId });
+  const chatIds = chats.map((chat) => String(chat.id));
   if (chatIds.length) {
-    await sql("delete from ops_messages where chat_id in (select id from ops_chats where project_id=$1)", [projectId]);
-    await sql("delete from ops_chats where project_id=$1", [projectId]);
+    await remove("messages", { chat_id: { $in: chatIds } });
+    await remove("chats", { project_id: projectId });
   }
-  await sql("delete from ops_projects where id=$1", [projectId]);
+  await remove("projects", { id: projectId });
   const { storeRemove } = await import("./core.js");
   await storeRemove("projects", projectId).catch(() => undefined);
   for (const chatId of chatIds) {
@@ -110,8 +110,8 @@ export async function deleteProject(principal: Principal, projectId: string) {
 export async function deleteChat(principal: Principal, chatId: string) {
   const found = await getChat(principal, chatId);
   if (!found) return false;
-  await sql("delete from ops_messages where chat_id=$1", [chatId]);
-  await sql("delete from ops_chats where id=$1", [chatId]);
+  await remove("messages", { chat_id: chatId });
+  await remove("chats", { id: chatId });
   const { storeRemove } = await import("./core.js");
   await storeRemove("chats", chatId).catch(() => undefined);
   await storeRemove("reports", chatId).catch(() => undefined);
@@ -119,7 +119,7 @@ export async function deleteChat(principal: Principal, chatId: string) {
 }
 
 export async function getProject(principal: Principal, projectId: string) {
-  const rows = await sql<Project>("select * from ops_projects where id=$1", [projectId]);
+  const rows = (await find("projects", { id: projectId })) as Project[];
   const project = rows[0];
   if (!project || !canSee(principal, project.owner_id)) return null;
   return project;
@@ -128,12 +128,12 @@ export async function getProject(principal: Principal, projectId: string) {
 export async function listChats(principal: Principal, projectId?: string): Promise<Chat[]> {
   if (principal.role === "admin") {
     return projectId
-      ? ((await sql("select * from ops_chats where project_id=$1 order by created_at desc", [projectId])) as Chat[])
-      : ((await sql("select * from ops_chats order by created_at desc")) as Chat[]);
+      ? ((await find("chats", { project_id: projectId }, { created_at: -1 })) as Chat[])
+      : ((await find("chats", {}, { created_at: -1 })) as Chat[]);
   }
   return projectId
-    ? ((await sql("select * from ops_chats where project_id=$1 and owner_id=$2 order by created_at desc", [projectId, principal.userId])) as Chat[])
-    : ((await sql("select * from ops_chats where owner_id=$1 order by created_at desc", [principal.userId])) as Chat[]);
+    ? ((await find("chats", { project_id: projectId, owner_id: principal.userId }, { created_at: -1 })) as Chat[])
+    : ((await find("chats", { owner_id: principal.userId }, { created_at: -1 })) as Chat[]);
 }
 
 /** The file body saved after "Attached file:" in a run. Empty when that run did not keep the upload. */
@@ -159,30 +159,24 @@ async function keepUploadedFiles(messages: ChatMessage[]) {
     const next = messages.slice(index + 1).find((item) => item.role === "assistant" && item.payload?.run_id);
     const runId = String(next?.payload?.run_id || "");
     if (!name || !runId) continue;
-    const rows = await sql<{ payload: unknown }>("select payload from ops_runs where run_id=$1", [runId]);
+    const rows = await find("runs", { run_id: runId });
     const raw = rows[0]?.payload;
     const stored = (typeof raw === "string" ? JSON.parse(raw) : raw) as { run?: { prompt?: string } } | null;
     const text = fileTextFromPrompt(stored?.run?.prompt || "", name);
     if (!text) continue;
     const question = message.content.replace(/\n\nAttached: [\s\S]+$/, "").trim();
     const file = { name, text };
-    await sql(
-      "update ops_messages set content=$2, payload=coalesce(payload, '{}'::jsonb) || jsonb_build_object('file', $3::jsonb) where id=$1",
-      [message.id, question, JSON.stringify(file)],
-    );
+    await patch("messages", { id: message.id }, { content: question, payload: { ...(message.payload || {}), file } });
     message.content = question;
     message.payload = { ...(message.payload || {}), file };
   }
 }
 
 export async function getChat(principal: Principal, chatId: string) {
-  const rows = await sql<Chat>("select * from ops_chats where id=$1", [chatId]);
+  const rows = (await find("chats", { id: chatId })) as Chat[];
   const chat = rows[0];
   if (!chat || !canSee(principal, chat.owner_id)) return null;
-  const messages = (await sql<ChatMessage>(
-    "select id, chat_id, role, content, payload from ops_messages where chat_id=$1 order by created_at",
-    [chatId],
-  )).map((m) => ({
+  const messages = ((await find("messages", { chat_id: chatId }, { created_at: 1 })) as ChatMessage[]).map((m) => ({
     ...m,
     payload: typeof m.payload === "string" ? (JSON.parse(m.payload) as Record<string, unknown>) : m.payload,
   }));
@@ -218,12 +212,14 @@ export async function createChat(principal: Principal, title: string, projectId?
     report: null,
     run_id: null,
   };
-  await sql("insert into ops_chats (id, project_id, owner_id, title) values ($1,$2,$3,$4)", [
-    chat.id,
-    chat.project_id,
-    chat.owner_id,
-    chat.title,
-  ]);
+  await insert("chats", {
+    id: chat.id,
+    project_id: chat.project_id,
+    owner_id: chat.owner_id,
+    title: chat.title,
+    report: null,
+    run_id: null,
+  });
   const { storeUpsert } = await import("./core.js");
   await storeUpsert("chats", chat.id, chat).catch(() => undefined);
   return chat;
@@ -236,13 +232,7 @@ export async function addMessage(
   payload?: Record<string, unknown>,
 ) {
   const mid = id("msg");
-  await sql("insert into ops_messages (id, chat_id, role, content, payload) values ($1,$2,$3,$4,$5::jsonb)", [
-    mid,
-    chatId,
-    role,
-    content,
-    JSON.stringify(payload || {}),
-  ]);
+  await insert("messages", { id: mid, chat_id: chatId, role, content, payload: payload || {} });
   const { storeUpsert } = await import("./core.js");
   await storeUpsert("messages", mid, { id: mid, chat_id: chatId, role, content, payload: payload || {} }).catch(() => undefined);
   if (role === "assistant") {
@@ -254,35 +244,31 @@ export async function addMessage(
 }
 
 export async function attachRun(chatId: string, runId: string, report?: string) {
-  await sql("update ops_chats set run_id=$2, report=coalesce($3, report) where id=$1", [chatId, runId, report || null]);
+  const current = (await find("chats", { id: chatId }))[0];
+  await patch("chats", { id: chatId }, { run_id: runId, report: report || current?.report || null });
   // The health reading is taken from the health endpoint when the chat opens. It is not stored as a Mongo report.
 }
 
 export async function storeChatReport(chatId: string, report: string) {
-  await sql("update ops_chats set report=$2 where id=$1", [chatId, report]);
+  await patch("chats", { id: chatId }, { report });
 }
 
 /** Investigation reports stay on the chat that started the run. */
 export async function storeReportByRun(runId: string, report: string) {
-  await sql("update ops_chats set report=$2 where run_id=$1", [runId, report]);
+  await patch("chats", { run_id: runId }, { report });
 }
 
 /** Write this run's answer onto its own message, so a later question cannot replace it. */
 export async function saveTurnAnswer(runId: string, content: string, report: string, state: string) {
-  await sql(
-    `update ops_messages set content=$2, payload=coalesce(payload, '{}'::jsonb) || jsonb_build_object('report', $3::text, 'state', $4::text)
-     where id = (
-       select id from ops_messages
-       where role='assistant' and payload->>'run_id'=$1
-       order by created_at desc
-       limit 1
-     )`,
-    [runId, content, report, state],
-  );
+  const rows = await find("messages", { role: "assistant", "payload.run_id": runId }, { created_at: -1 }, 1);
+  const target = rows[0];
+  if (!target) return;
+  const payload = { ...((target.payload as Record<string, unknown>) || {}), report, state };
+  await patch("messages", { id: target.id }, { content, payload });
 }
 
 export async function getChatByRun(principal: Principal, runId: string) {
-  const rows = await sql<Chat>("select * from ops_chats where run_id=$1 order by created_at desc limit 1", [runId]);
+  const rows = (await find("chats", { run_id: runId }, { created_at: -1 }, 1)) as Chat[];
   const chat = rows[0];
   if (!chat || !canSee(principal, chat.owner_id)) return null;
   return chat;
@@ -336,6 +322,7 @@ export async function startChatTurn(
   const writeStep = consumerSteps.find((step) => step.tool === "vm.ssh" && step.tier === "T1");
   const writeCommand = writeStep?.args?.command || "";
   const writeWhere = writeStep?.args?.machine || "";
+  const deployJob = (run.plan?.steps || []).find((step) => step.tool === "jenkins.build")?.job || "";
   const conversational = (run.workflow === "reply" || run.workflow === "ssh") && !writeCommand;
   const chips = conversational
     ? []
@@ -365,8 +352,8 @@ export async function startChatTurn(
     : run.plan?.steps.find((step) => step.tool === "plan.hold")
       ? run.plan.steps.find((step) => step.tool === "plan.hold")?.args?.message ||
         "That staging deploy did not start."
-      : run.workflow === "staging" && run.state !== "awaiting_approval"
-      ? `Staging deploy for ${run.services[0] || "the named service"} uses only that service's Jenkins jobs.`
+      : deployJob && run.state !== "awaiting_approval"
+      ? `Deploying ${run.services[0] || "the service"} with ${deployJob.split("/").pop()}.`
       : run.workflow === "consumer_create"
       ? usesContainer
         ? `A new consumer on the ${machinePhrase(consumerMachine)} uses the container already running there. Logs are not part of this plan.`

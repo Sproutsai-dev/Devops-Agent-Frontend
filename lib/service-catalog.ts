@@ -87,6 +87,74 @@ function leaf(job: string) {
   return (job.split("/").pop() || job).toLowerCase();
 }
 
+const JOB_NOISE = new Set(["deploy", "pipeline", "build", "jenkins", "please", "using", "only", "that", "this", "with", "sprouts"]);
+
+function jobLeaf(job: string) {
+  return (job.split("/").pop() || job).toLowerCase();
+}
+
+function jobKind(prompt: string) {
+  const text = prompt.toLowerCase();
+  const wantsProd = /\bprod/.test(text);
+  const wantsDev = /\bdev\b/.test(text) && !wantsProd;
+  const wantsStaging = /\bstaging\b/.test(text) && !wantsDev && !wantsProd;
+  return { wantsDev, wantsStaging, wantsProd };
+}
+
+function jobFits(job: string, kind: { wantsDev: boolean; wantsStaging: boolean; wantsProd: boolean }) {
+  const name = job.toLowerCase();
+  if (kind.wantsDev) return /dev-deploy/.test(name) && !/prod|patch|gold|preprod|cp-staging/.test(name);
+  if (kind.wantsStaging) return /staging-deploy|cp-staging/.test(name) && !/prod|patch|gold|preprod/.test(name);
+  if (kind.wantsProd) return /prod/.test(name);
+  return !/prod|patch|gold|preprod/.test(name);
+}
+
+/** The Jenkins job the question names. A Dev-Deploy request cannot land on a CP-Staging job in another folder. */
+export function pickJobForQuestion(prompt: string, jobs: string[], proposed = "") {
+  const kind = jobKind(prompt);
+  const text = prompt.toLowerCase();
+  const exact = jobs.find((job) => job === proposed || job.endsWith(`/${proposed}`) || jobLeaf(job) === proposed.toLowerCase());
+  if (exact && jobFits(exact, kind)) return exact;
+  const tokens = text.split(/[^a-z0-9]+/).filter((part) => part.length >= 5 && !JOB_NOISE.has(part) && !GENERIC.has(part));
+  let best = "";
+  let bestScore = 0;
+  for (const job of jobs) {
+    if (!jobFits(job, kind)) continue;
+    const name = job.toLowerCase();
+    const compact = name.replace(/[^a-z0-9]/g, "");
+    let score = 0;
+    for (const token of tokens) {
+      if (name.includes(token) || compact.includes(token)) score += token.length;
+    }
+    if (/\bsprouts\b/.test(text) && /\bfrontend\b/.test(text) && compact.includes("sproutsfrontend")) score += 20;
+    if (/\bsprouts\b/.test(text) && /\bbackend\b/.test(text) && compact.includes("sproutsbackend")) score += 20;
+    if (kind.wantsDev && /dev-deploy/.test(name)) score += 15;
+    if (kind.wantsStaging && /staging-deploy|cp-staging/.test(name)) score += 15;
+    if (score > bestScore) {
+      best = job;
+      bestScore = score;
+    }
+  }
+  return best;
+}
+
+/** Jobs the question is about, highest score first. Their scripts go to the planner with the question. */
+export function jobsForQuestion(prompt: string, jobs: string[], limit = 6) {
+  const kind = jobKind(prompt);
+  const tokens = prompt.toLowerCase().split(/[^a-z0-9]+/).filter((part) => part.length >= 5 && !JOB_NOISE.has(part));
+  return jobs
+    .filter((job) => jobFits(job, kind))
+    .map((job) => {
+      const name = job.toLowerCase().replace(/[^a-z0-9]/g, "");
+      const score = tokens.reduce((sum, token) => sum + (name.includes(token) ? token.length : 0), 0);
+      return { job, score };
+    })
+    .filter((item) => item.score > 0)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, limit)
+    .map((item) => item.job);
+}
+
 /** One staging pipeline. "enrichment" matches Enrichment-Dev-Deploy, not Enrichment-New, unless the question says new. */
 export function pickStagingJob(service: CatalogService, prompt: string, liveJobs: string[]) {
   if (service.stagingDeploy && stagingJobAllowed(service.stagingDeploy) && /dev-deploy|staging-deploy/i.test(service.stagingDeploy)) {
