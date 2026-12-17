@@ -127,10 +127,12 @@ export default function ChatPage() {
 
   useEffect(() => {
     const service = run?.services?.[0];
-    // Drop the previous question's health line before reading this one.
-    setLiveHealth(null);
-    if (!service || run?.workflow !== "investigate") return;
     let stop = false;
+    // Drop the previous question's health line before reading this one.
+    queueMicrotask(() => {
+      if (!stop) setLiveHealth(null);
+    });
+    if (!service || run?.workflow !== "investigate") return;
     // The status on screen is the health endpoint for this question, not an earlier service.
     void api("health/services")
       .then((res) => (res.ok ? res.json() : null))
@@ -151,7 +153,7 @@ export default function ChatPage() {
   const pendingLive = Boolean(asked) && arrived < 2;
 
   useEffect(() => {
-    if (pending && !pendingLive) setPending("");
+    if (pending && !pendingLive) queueMicrotask(() => setPending(""));
   }, [pending, pendingLive]);
 
   useEffect(() => {

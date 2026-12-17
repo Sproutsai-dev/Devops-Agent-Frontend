@@ -8,8 +8,29 @@ import { acrTagNames, commandFor, executeStep, jenkinsJobNames, liveHealth, name
 import { catalogServices, matchCatalog, pickStagingJob } from "../service-catalog";
 import { defaultLlmSettings, type LlmSettings } from "../llm/hosted";
 import { containerQueries } from "../container-request";
-import { jenkinsDeployWorkflow } from "../intent";
+import { jenkinsDeployWorkflow, userSentence } from "../intent";
 import { planPrompt } from "../planner";
+import { FOLLOWUP_BUDGET_MS, MAX_FOLLOWUP_ROUNDS, isTransient, planFollowUp, wantsFollowUp } from "./followup";
+import {
+  answerRemediation,
+  approvalMail,
+  authorizeStep,
+  BackendUnavailable,
+  classifyError,
+  closeGate,
+  confidenceLines,
+  decide,
+  decideMode,
+  gateAction,
+  getRemediation,
+  recordFailure,
+  registerRun,
+  submitSteps,
+  extendRun,
+  type Decision,
+  type DecisionStep,
+  type FailureRecord,
+} from "../decide";
 import { applyStandards, getStandards, patchReleaseBranch, type Standards } from "../standards";
 export type Role = "admin" | "member";
 export type Principal = {
@@ -29,6 +50,10 @@ export type Step = {
   status?: string;
   summary?: string;
   command?: string;
+  confidence?: number;
+  /** The follow-up round that added this read, when it was not in the first plan. */
+  followup?: number;
+  error?: { system: string; class: string; target: string; message: string; output: string };
 };
 
 export type Run = {
@@ -48,6 +73,17 @@ export type Run = {
   shadow: boolean;
   scope?: import("../intent").RequestScope;
   modelNote?: string;
+  /** The backend decision this run came from. Every step is authorized against it. */
+  decision_id?: string;
+  chat_id?: string;
+  /** Open choice card while the run waits for the person's pick. */
+  choice?: import("../decide").Choice;
+  /** One line per scored target: kind, chosen value, confidence and rule. */
+  confidence?: string[];
+  /** The failed step in detail. The fix loop starts from this record. */
+  failure?: import("../decide").FailureRecord;
+  remediation_id?: string;
+  remediation?: import("../decide").Remediation;
 };
 
 export type Event = { seq: number; type: string; payload: Record<string, unknown>; ts: number };
@@ -372,7 +408,9 @@ function numberReleaseSteps(steps: Omit<Step, "id">[]): Step[] {
 }
 
 /** Patch releases pass the patch TAG. Full production keeps GOLD on prod jobs after the ACR scripts run. Nothing here starts Jenkins; approval still has to allow it. */
-async function releaseParameterSteps(workflow: string, prompt: string): Promise<Step[]> {
+async function releaseParameterSteps(workflow: string, fullPrompt: string): Promise<Step[]> {
+  // Tags, versions, and service names come from the person's sentence only. An attached file is context, never a parameter.
+  const prompt = userSentence(fullPrompt);
   if (workflow === "patch_release") {
     const catalog = matchCatalog(prompt);
     const branch = patchReleaseBranch();
@@ -457,7 +495,8 @@ const ADMIN_ONLY = new Set([
 ]);
 
 /** Jenkins deploys keep this plan. Every other question is planned by Claude. */
-async function jenkinsDeployPlan(prompt: string, workflow: string) {
+async function jenkinsDeployPlan(fullPrompt: string, workflow: string) {
+  const prompt = userSentence(fullPrompt);
   const service = namedService(prompt);
   const steps = workflow === "staging" ? await stagingSteps(prompt, service) : await releaseParameterSteps(workflow, prompt);
   return {
@@ -492,10 +531,43 @@ export function capabilities(role: Role) {
   };
 }
 
-export async function startPrompt(prompt: string, principal: Principal, origin = "") {
+export async function startPrompt(prompt: string, principal: Principal, origin = "", chatId = "", clientTurnId = "") {
+  // Every chat question is decided by the backend: intent and every target are scored, and only a plan at 100 runs.
+  if (chatId && decideMode()) {
+    try {
+      const decision = await decide(principal, chatId, prompt, clientTurnId);
+      return await runFromDecision(decision, prompt, principal, origin);
+    } catch (err) {
+      if (!(err instanceof BackendUnavailable)) throw err;
+      // The decision service is down. Reads may still be answered; nothing that writes is run.
+      return startLegacy(prompt, principal, origin, { readOnly: true, note: err.message });
+    }
+  }
+  return startLegacy(prompt, principal, origin, { readOnly: decideMode() });
+}
+
+async function startLegacy(prompt: string, principal: Principal, origin: string, opts: { readOnly: boolean; note?: string }) {
   // A Jenkins deploy uses the deployment plan. Every other question is sent to Claude, and only that plan runs.
   const jenkins = jenkinsDeployWorkflow(prompt);
-  const planned = jenkins ? await jenkinsDeployPlan(prompt, jenkins) : await planPrompt(prompt, globalStore.llm);
+  const planned: {
+    workflow: string;
+    agent: string;
+    mode: string;
+    service: string;
+    steps: Step[];
+    reply?: string;
+    modelNote?: string;
+    scope?: import("../intent").RequestScope;
+  } = jenkins ? await jenkinsDeployPlan(prompt, jenkins) : ((await planPrompt(prompt, globalStore.llm)) as Awaited<ReturnType<typeof planPrompt>> & { steps: Step[] });
+  if (opts.readOnly && planned.steps.some((step) => step.tier !== "T0")) {
+    // Without the decision service a write cannot be authorized, so the plan is answered without it.
+    return replyRun(
+      prompt,
+      principal,
+      `Nothing was run. ${opts.note ? `The decision service did not answer (${opts.note}). ` : ""}A deploy, restart or other change needs the decision service to confirm the exact target first. Try again when it is back.`,
+      "failed",
+    );
+  }
   if (planned.workflow === "reply") {
     const run_id = nextId("R");
     const run: Run = {
@@ -546,7 +618,7 @@ export async function startPrompt(prompt: string, principal: Principal, origin =
   const named = intent.workflow === "consumer_create" ? namedService(prompt) : service;
   const targets = intent.workflow === "container_control" ? containerQueries(prompt) : [];
   // The steps are the ones Claude returned. Staging, patch, and consumer sequences are not substituted.
-  const steps = planned.steps;
+  const steps: Step[] = planned.steps;
   const max = steps.reduce((m, s) => (s.tier > m ? s.tier : m), "T0" as Step["tier"]);
   const plan = {
     steps,
@@ -593,9 +665,9 @@ export async function startPrompt(prompt: string, principal: Principal, origin =
   emit(run_id, "plan.proposed", { plan, max_tier: max });
   if (needsAdmin || needsConfirm) {
     // Read steps run first. A failed check does not ask an admin to approve a write.
-    const reads = steps.filter((step) => step.tier === "T0");
+    const reads = (steps as Step[]).filter((step) => step.tier === "T0");
     for (const step of reads) {
-      const current = step as Step;
+      const current = step;
       if (run.scope && !run.scope.allowedTools.includes(current.tool)) {
         current.status = "failed";
         current.summary = `${current.tool} was rejected. It is outside ${run.scope.operation}.`;
@@ -606,7 +678,7 @@ export async function startPrompt(prompt: string, principal: Principal, origin =
         return pack(run_id);
       }
       step.command = commandFor(step);
-      const result = await executeStep(step, globalStore.liveWrites);
+      const result = await executeStep(step, globalStore.liveWrites && !run.shadow);
       step.status = result.ok ? "succeeded" : "failed";
       step.summary = result.summary;
       if (!result.ok) {
@@ -648,7 +720,8 @@ export async function startPrompt(prompt: string, principal: Principal, origin =
     const { storeUpsert } = await import("../core.js");
     await storeUpsert("approvals", run_id, { id: run_id, status: "pending", related, template: rendered }).catch(() => undefined);
     // Email + in-app share the same related payload so either channel can approve once.
-    if (principal.stage !== "preview") {
+    // A run that is really waiting always mails the admins, preview stage included.
+    {
       const { notifyAdminsOfApproval } = await import("../mail");
       await notifyAdminsOfApproval(origin || process.env.APP_PUBLIC_URL || "", {
         run_id,
@@ -679,6 +752,583 @@ export async function startPrompt(prompt: string, principal: Principal, origin =
   return pack(run_id);
 }
 
+
+// Decided runs ---------------------------------------------------------------------------------
+
+function baseRun(prompt: string, principal: Principal, fields: Partial<Run>): Run {
+  return {
+    run_id: nextId("R"),
+    workflow: "reply",
+    agent: "operations",
+    mode: "question",
+    prompt,
+    requested_by: principal.userId,
+    requested_by_name: principal.name || principal.email,
+    requester_role: principal.role,
+    state: "succeeded",
+    services: [],
+    shadow: principal.stage === "preview" ? true : !globalStore.liveWrites,
+    ...fields,
+  };
+}
+
+/** A run that only answers. Nothing is executed. */
+async function replyRun(prompt: string, principal: Principal, text: string, state = "succeeded", extra: Partial<Run> = {}) {
+  const run = baseRun(prompt, principal, { workflow: "reply", state, report: text, ...extra });
+  globalStore.runs[run.run_id] = run;
+  emit(run.run_id, "run.created", { workflow: "reply" });
+  emit(run.run_id, "run.finished", { state });
+  await persistRun(run.run_id);
+  return pack(run.run_id);
+}
+
+const PLAN_ATTEMPTS = 3;
+const READ_ATTEMPTS = 3;
+const READ_PARALLEL = 4;
+
+/** A change no tool could plan: what was understood, and what can be done instead. */
+function operationFallback(prompt: string, decision: Decision) {
+  const target = decision.constraints?.machine || decision.constraints?.service || "";
+  return [
+    `I understood this as a change${target ? ` on ${target}` : ""}, but none of my tools can make it safely as asked.`,
+    "I can run one shell command per step on a server (reads run at once; changes run for an admin, or wait for an admin's approval), restart, stop or start containers, deploy through Jenkins, and read logs, metrics, Azure and Jenkins.",
+    "Tell me the server and the exact command or the end state you want, and I will plan it.",
+  ].join(" ");
+}
+
+const RELEASE_WORKFLOWS = new Set(["patch_release", "single_service_release", "full_production_release", "individual_prod_deploy", "staging"]);
+
+function asStep(step: DecisionStep, index: number): Step {
+  return {
+    id: step.id || index + 1,
+    tool: step.tool,
+    tier: step.tier === "T3" ? "T3" : step.tier,
+    job: step.job || undefined,
+    args: step.args || {},
+    confidence: step.confidence ?? 100,
+  };
+}
+
+function workflowForDecision(decision: Decision, steps: Step[]) {
+  if (decision.workflow && decision.kind === "delegate") return decision.workflow;
+  const jobs = steps.filter((step) => step.tool === "jenkins.build").map((step) => step.job || "");
+  if (decision.intent === "deploy") {
+    if (jobs.some((job) => /prod/i.test(job) && !/cp-prod|candidate/i.test(job))) return "individual_prod_deploy";
+    if (jobs.some((job) => /cp-prod|candidate/i.test(job))) return "candidate_platform";
+    return "staging";
+  }
+  if (decision.intent === "containers") return "container_control";
+  if (decision.intent === "ssh") return "ssh";
+  if (["logs", "metrics", "health", "azure", "cost", "jenkins_read"].includes(decision.intent)) return "investigate";
+  return "question";
+}
+
+/** Turn a backend decision into a run: a choice card, a reply, a fix loop, or a plan that runs. */
+export async function runFromDecision(decision: Decision, prompt: string, principal: Principal, origin: string): Promise<ReturnType<typeof pack>> {
+  const lines = confidenceLines(decision);
+  const common: Partial<Run> = { decision_id: decision.id, chat_id: decision.chat_id, confidence: lines };
+  if (decision.kind === "choice" && decision.choice) {
+    const choice = decision.choice;
+    const text = [choice.question, choice.reason].filter(Boolean).join(" ");
+    return replyRun(prompt, principal, text, "awaiting_choice", { ...common, workflow: "choice", choice });
+  }
+  if (decision.kind === "reply") return replyRun(prompt, principal, decision.reply || "I could not settle that question.", "succeeded", common);
+  if (decision.kind === "refused") return replyRun(prompt, principal, decision.reply || "That is not allowed.", "failed", common);
+  if (decision.kind === "remediate") return startFixRun(decision, prompt, principal, common);
+  if (decision.kind === "plan" && decision.status !== "planned") {
+    // The same turn was sent twice. Its plan already ran (or is running); it is not started again.
+    return replyRun(prompt, principal, `This question was already handled (${decision.status}). Nothing was started again.`, "succeeded", common);
+  }
+
+  let steps: Step[] = decision.steps.map(asStep);
+  let planHash = decision.plan_hash;
+  let workflow = workflowForDecision(decision, steps);
+  let reply = "";
+  let scope: Run["scope"];
+  let modelNote = "Decided by the backend: every target at confidence 100.";
+  if (decision.kind === "delegate") {
+    // Claude writes the steps; the backend checks them against the intent's tools and resolved targets.
+    const constraints = { ...(decision.constraints || {}), workflow: decision.workflow };
+    let drafted: Step[] = [];
+    let checked: Awaited<ReturnType<typeof submitSteps>> | null = null;
+    let feedback: string[] = [];
+    // Self-correcting plan loop: a draft the backend refuses is redrafted with the reasons, up to three drafts.
+    for (let attempt = 1; attempt <= PLAN_ATTEMPTS; attempt += 1) {
+      if (RELEASE_WORKFLOWS.has(decision.workflow)) {
+        drafted = await releaseParameterSteps(decision.workflow, prompt);
+      } else {
+        const planned = await planPrompt(prompt, globalStore.llm, feedback.length ? { ...constraints, feedback } : constraints);
+        drafted = planned.steps as Step[];
+        reply = planned.reply || "";
+        scope = planned.scope;
+        modelNote = planned.modelNote || modelNote;
+        if (planned.workflow && planned.workflow !== "reply") workflow = decision.workflow === "question" ? planned.workflow : workflow;
+        // The model did not answer or answered unreadably: one more try after a short pause.
+        if (!drafted.length && /did not answer|could not be read|did not return|empty plan|not available/i.test(modelNote) && attempt < PLAN_ATTEMPTS) {
+          await new Promise((resolve) => setTimeout(resolve, 800 * attempt));
+          continue;
+        }
+      }
+      if (drafted.some((step) => step.tool === "plan.hold")) {
+        const held = drafted.find((step) => step.tool === "plan.hold");
+        return replyRun(prompt, principal, held?.args?.message || "Nothing was queued.", "failed", common);
+      }
+      if (!drafted.length) {
+        // Asked for a change but no tool fits: say what the agent can do instead of a bare failure.
+        const fallback = decision.workflow === "operation" ? operationFallback(prompt, decision) : "";
+        const modelDown = /did not answer|could not be read|did not return|empty plan|not available/i.test(modelNote);
+        const text = (modelDown && fallback ? `${fallback} (The planning model did not answer: ${modelNote})` : reply || fallback) || "I could not plan that question. Please try again in a moment.";
+        return replyRun(prompt, principal, text, "succeeded", { ...common, modelNote });
+      }
+      checked = await submitSteps(principal, decision.id, drafted.map((step) => ({ id: step.id, tool: step.tool, tier: step.tier, job: step.job, args: step.args })));
+      if (checked.ok || RELEASE_WORKFLOWS.has(decision.workflow)) break;
+      feedback = checked.rejected.map((row) => `Step ${row.step} (${row.tool}): ${row.reason}.`);
+      modelNote = `Draft ${attempt} was refused by the checks and redrafted.`;
+    }
+    if (!checked || !checked.ok) {
+      const why = (checked?.rejected || []).map((row) => `Step ${row.step} (${row.tool}): ${row.reason}.`).join("\n");
+      return replyRun(prompt, principal, `Nothing was run. After ${PLAN_ATTEMPTS} drafts the plan still did not pass the checks for this question:\n${why}`, "failed", common);
+    }
+    steps = (checked.steps || []).map(asStep);
+    planHash = checked.plan_hash;
+  }
+  if (!steps.length) return replyRun(prompt, principal, reply || decision.reply || "Nothing to run for that question.", "succeeded", common);
+
+  let run_id = nextId("R");
+  let gate: { state: string } | null = null;
+  for (let attempt = 0; attempt < 50 && !gate; attempt += 1) {
+    try {
+      gate = await registerRun(principal, run_id, decision.id);
+    } catch (err) {
+      // A run id left from before a restart is taken; the next id is tried.
+      if ((err as { status?: number }).status === 409 && /another decision/.test(String((err as Error).message)) && attempt < 49) {
+        run_id = nextId("R");
+        continue;
+      }
+      return replyRun(prompt, principal, `Nothing was run. ${err instanceof Error ? err.message : "The run could not be registered."}`, "failed", common);
+    }
+  }
+  if (!gate) return replyRun(prompt, principal, "Nothing was run. The run could not be registered.", "failed", common);
+  const max = steps.reduce((m, step) => (step.tier > m ? step.tier : m), "T0" as Step["tier"]);
+  const plan = { steps, max_tier: max, hash: planHash };
+  const needsAdmin = gate.state === "awaiting_approval";
+  const service = decision.constraints?.service || String(decision.slots?.service || "") || steps.find((step) => step.args?.service)?.args?.service || "";
+  const run: Run = {
+    ...baseRun(prompt, principal, {}),
+    run_id,
+    workflow,
+    agent: decision.intent === "deploy" || decision.intent === "release" ? "release" : "operations",
+    mode: max === "T0" ? "question" : "operation",
+    state: needsAdmin ? "awaiting_approval" : "running",
+    services: [service || steps.find((step) => step.args?.machine)?.args?.machine || ""].filter(Boolean),
+    plan,
+    gate: needsAdmin ? "admin" : undefined,
+    scope,
+    modelNote,
+    ...common,
+  };
+  globalStore.runs[run_id] = run;
+  emit(run_id, "run.created", { workflow });
+  emit(run_id, "plan.proposed", { plan, max_tier: max, confidence: lines });
+  if (needsAdmin) {
+    // Reads run first so the admin sees their result with the request.
+    for (const step of steps.filter((item) => item.tier === "T0")) {
+      const ok = await runOneStep(run, step);
+      if (!ok) {
+        run.state = "failed";
+        run.report = failureReport(run);
+        emit(run_id, "run.finished", { state: "failed" });
+        await closeGate(principal, run_id, "failed");
+        await persistRun(run_id);
+        return pack(run_id);
+      }
+    }
+    await requestAdminApproval(run, principal, origin);
+    await persistRun(run_id);
+    return pack(run_id);
+  }
+  void finish(run_id).catch((err) => {
+    const current = globalStore.runs[run_id];
+    if (!current || current.state !== "running") return;
+    current.state = "failed";
+    current.report = err instanceof Error ? err.message : "The run stopped.";
+    emit(run_id, "run.finished", { state: "failed" });
+  });
+  return pack(run_id);
+}
+
+async function requestAdminApproval(run: Run, principal: Principal, origin: string) {
+  const plan = run.plan!;
+  globalStore.approvals[run.run_id] = [{ status: "pending", plan_hash: plan.hash, gate: "admin" }];
+  emit(run.run_id, "approval.requested", { gate: "admin", plan });
+  const jobs = plan.steps.map((step) => step.job).filter(Boolean) as string[];
+  const related: RelatedWork = {
+    workflow: run.workflow,
+    service: run.services[0] || "",
+    requester: principal.name || principal.email,
+    jobs,
+    plan_hash: plan.hash,
+    prompt: run.prompt,
+  };
+  const { renderTemplate } = await import("../templates");
+  const rendered = await renderTemplate(run.workflow, {
+    requester: related.requester,
+    service: related.service,
+    jobs: jobs.join(", ") || "none",
+    prompt: run.prompt,
+    workflow: run.workflow.replaceAll("_", " "),
+  });
+  notify(rendered.title, rendered.body, run.run_id, related, { audience: "admin" });
+  const { storeUpsert } = await import("../core.js");
+  await storeUpsert("approvals", run.run_id, { id: run.run_id, status: "pending", related, template: rendered }).catch(() => undefined);
+  // One mail per admin with one-time approve and reject links, sent through the backend outbox.
+  const { find: findRows } = await import("../db");
+  const { adminEmails } = await import("../operators");
+  const operators = await findRows("operators", { role: "admin" }).catch(() => [] as Record<string, unknown>[]);
+  const emails = await adminEmails().catch(() => [] as string[]);
+  const admins = emails.map((email) => {
+    const row = operators.find((item) => String(item.email || "").toLowerCase() === email);
+    return { user_id: String(row?.id || row?.email || email), email };
+  });
+  await approvalMail(principal, run.run_id, admins, origin || process.env.APP_PUBLIC_URL || "", {
+    title: `${run.workflow.replaceAll("_", " ")}${related.service ? ` for ${related.service}` : ""}`,
+    requester: related.requester,
+    question: userSentence(run.prompt),
+    why: (run.confidence || []).join("; "),
+  }).catch(() => undefined);
+}
+
+/** Authorize, run and record one step. Returns false when the step failed or was refused. */
+async function runOneStep(run: Run, step: Step, onProgress?: (update: { summary: string; percent?: number }) => Promise<void>) {
+  const principal: Principal = { userId: run.requested_by, role: run.requester_role, name: run.requested_by_name || "", email: "" };
+  if (run.decision_id && run.plan) {
+    const auth = await authorizeStep(principal, run.run_id, step.id, run.plan.hash, step);
+    const unreachable = "unreachable" in auth && auth.unreachable;
+    // Reads may continue while the decision service is briefly away. Writes never run unauthorized.
+    if (!auth.ok && !(unreachable && step.tier === "T0")) {
+      step.status = "failed";
+      step.summary = `Not run: ${auth.reason}`;
+      recordStepFailure(run, step, auth.reason, "");
+      emit(run.run_id, "step.finished", { id: step.id, ok: false, summary: step.summary });
+      return false;
+    }
+  }
+  step.command = commandFor(step);
+  emit(run.run_id, "step.started", { id: step.id, tool: step.tool, tier: step.tier, command: step.command });
+  emit(run.run_id, "tool.called", { tool: step.tool, tier: step.tier, job: step.job, command: step.command });
+  let result: { ok: boolean; summary: string } = { ok: false, summary: "" };
+  // A read that fails on the network or a busy upstream is tried again; a write is never repeated on its own.
+  const attempts = step.tier === "T0" ? READ_ATTEMPTS : 1;
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    try {
+      // A shadow run (preview stage or live writes off) never reaches Jenkins, SSH, or Azure writes.
+      result = await executeStep(step, globalStore.liveWrites && !run.shadow, onProgress);
+    } catch (err) {
+      result = { ok: false, summary: err instanceof Error ? err.message : String(err) };
+    }
+    if (result.ok || attempt === attempts || !isTransient(result.summary)) break;
+    emit(run.run_id, "step.retry", { id: step.id, attempt: attempt + 1, reason: result.summary.split("\n")[0].slice(0, 200) });
+    await new Promise((resolve) => setTimeout(resolve, 1000 * 2 ** (attempt - 1)));
+  }
+  step.status = result.ok ? "succeeded" : "failed";
+  step.summary = result.summary;
+  if (!result.ok) recordStepFailure(run, step, result.summary, result.summary);
+  const trace = step.tool === "vm.ssh" ? result.summary : result.summary.length > 280 ? `${result.summary.slice(0, 240).trim()}…` : result.summary;
+  emit(run.run_id, "step.finished", { id: step.id, ok: result.ok, summary: trace });
+  return result.ok;
+}
+
+function stepTarget(step: Step) {
+  return step.job || step.args?.machine || step.args?.group || step.args?.container || step.args?.service || "";
+}
+
+function recordStepFailure(run: Run, step: Step, message: string, output: string) {
+  const { system, error_class } = classifyError(step.tool, message);
+  const target = stepTarget(step);
+  step.error = { system, class: error_class, target, message: message.split("\n")[0].slice(0, 400), output: output.slice(0, 3000) };
+  const failure: FailureRecord = {
+    run_id: run.run_id,
+    step_id: step.id,
+    tool: step.tool,
+    job: step.job,
+    args: step.args,
+    system,
+    target,
+    error_class,
+    message: step.error.message,
+    output: step.error.output,
+    service: run.services[0],
+    machine: step.args?.machine,
+    at: new Date().toISOString(),
+  };
+  run.failure = failure;
+  if (run.chat_id) {
+    const principal: Principal = { userId: run.requested_by, role: run.requester_role, name: "", email: "" };
+    void recordFailure(principal, run.chat_id, failure);
+  }
+}
+
+/** The fixed failure layout every failed run uses. */
+function failureReport(run: Run) {
+  const failure = run.failure;
+  const steps = run.plan?.steps || [];
+  const done = steps.filter((step) => step.status === "succeeded").length;
+  if (!failure) return `${done} of ${steps.length} steps finished.`;
+  return [
+    `Failed at step ${failure.step_id} of ${steps.length}: ${failure.tool}${failure.target ? ` on ${failure.target}` : ""}.`,
+    `System: ${failure.system}. Error class: ${failure.error_class}.`,
+    `Error: ${failure.message}`,
+    failure.output && failure.output !== failure.message ? `Output:\n${failure.output.slice(0, 1500)}` : "",
+    `Steps finished before it: ${done}. Later steps were not run.`,
+    "Ask me to fix it in this chat and I will investigate from this failure.",
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
+/** A fix question starts the backend fix loop. This run mirrors its rounds into steps and the report. */
+async function startFixRun(decision: Decision, prompt: string, principal: Principal, common: Partial<Run>) {
+  const run = baseRun(prompt, principal, {
+    ...common,
+    workflow: "fix",
+    agent: "operations",
+    mode: "operation",
+    state: "running",
+    remediation_id: decision.remediation_id,
+    remediation: decision.remediation,
+    services: [String(decision.constraints?.service || "")].filter(Boolean),
+    plan: { steps: [], max_tier: "T0", hash: "" },
+  });
+  globalStore.runs[run.run_id] = run;
+  emit(run.run_id, "run.created", { workflow: "fix" });
+  if (!decision.remediation_id) {
+    run.state = "failed";
+    run.report = "The fix loop did not start.";
+    emit(run.run_id, "run.finished", { state: "failed" });
+    return pack(run.run_id);
+  }
+  void followRemediation(run.run_id, principal);
+  await persistRun(run.run_id);
+  return pack(run.run_id);
+}
+
+function fixReport(remediation: NonNullable<Run["remediation"]>) {
+  const lines = remediation.rounds.map((round) => {
+    const ran = round.results.map((item) => `  ${item.ok ? "ok" : "failed"}: ${item.tool}${item.job ? ` ${item.job}` : ""}${item.args?.command ? ` (${item.args.command})` : ""}${item.error?.message ? ` - ${item.error.message}` : ""}`);
+    const refused = round.rejected.map((item) => `  refused: ${item.tool} - ${item.reason}`);
+    return [`Round ${round.round}: ${round.cause || "investigating"} (confidence ${round.confidence}). Result: ${round.outcome.replace("_", " ")}.`, ...ran, ...refused].join("\n");
+  });
+  const head =
+    remediation.status === "fixed"
+      ? `Fixed after ${remediation.round} round${remediation.round === 1 ? "" : "s"} and ${remediation.commands} command${remediation.commands === 1 ? "" : "s"}.`
+      : remediation.status === "awaiting_approval"
+        ? "The next fix steps change something, so an admin must approve them. Nothing has run yet."
+        : remediation.status === "stopped"
+          ? `Stopped: ${remediation.stop_reason}`
+          : `Investigating, round ${remediation.round}.`;
+  return [head, ...lines].join("\n\n");
+}
+
+async function followRemediation(runId: string, principal: Principal) {
+  const started = Date.now();
+  let notified = false;
+  while (Date.now() - started < 35 * 60_000) {
+    const run = globalStore.runs[runId];
+    if (!run?.remediation_id) return;
+    let remediation;
+    try {
+      remediation = await getRemediation(principal, run.remediation_id);
+    } catch {
+      await new Promise((resolve) => setTimeout(resolve, 5000));
+      continue;
+    }
+    run.remediation = remediation;
+    run.plan = {
+      steps: remediation.rounds.flatMap((round) =>
+        round.results.map((item, index) => ({
+          id: round.round * 10 + index + 1,
+          tool: item.tool,
+          tier: item.tier,
+          job: item.job,
+          args: item.args,
+          status: item.ok ? "succeeded" : "failed",
+          summary: item.summary || item.error?.message || "",
+        })),
+      ),
+      max_tier: "T1",
+      hash: "",
+    };
+    run.report = fixReport(remediation);
+    if (remediation.status === "awaiting_approval") {
+      run.state = "awaiting_approval";
+      run.gate = "admin";
+      if (!notified) {
+        notified = true;
+        globalStore.approvals[runId] = [{ status: "pending", plan_hash: "", gate: "admin" }];
+        notify("Fix steps need approval", run.report, runId, relatedFromRun(run), { audience: "admin" });
+        emit(runId, "approval.requested", { gate: "admin", steps: remediation.pending_steps });
+      }
+    } else if (remediation.status === "running" || remediation.status === "stopping") {
+      run.state = "running";
+    } else {
+      run.state = remediation.status === "fixed" ? "succeeded" : "failed";
+      emit(runId, "run.finished", { state: run.state });
+      await persistRun(runId);
+      try {
+        const { saveTurnAnswer, storeReportByRun } = await import("../workspace");
+        await storeReportByRun(runId, run.report || "");
+        await saveTurnAnswer(runId, run.report.split("\n")[0], run.report || "", run.state);
+      } catch {
+        // The chat row may be gone.
+      }
+      return;
+    }
+    await persistRun(runId);
+    await new Promise((resolve) => setTimeout(resolve, 3000));
+  }
+}
+
+/** The internal execute route used by the fix loop. The backend already decided and approved the step. */
+export async function executeForBackend(step: Step) {
+  const prepared: Step = { ...step, id: step.id || 1, tier: step.tier || "T0", args: step.args || {} };
+  try {
+    const result = await executeStep(prepared, globalStore.liveWrites && !globalStore.killSwitch);
+    if (result.ok) return { ok: true, summary: result.summary };
+    const { system, error_class } = classifyError(prepared.tool, result.summary);
+    return { ok: false, summary: result.summary, error: { class: error_class, system, message: result.summary.split("\n")[0].slice(0, 400) } };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    const { system, error_class } = classifyError(prepared.tool, message);
+    return { ok: false, summary: "", error: { class: error_class, system, message } };
+  }
+}
+
+/** The person picked an option on a choice card. The old run closes; the next decision starts a new run. */
+export async function answerChoice(principal: Principal, chatId: string, choiceId: string, optionId: string, origin: string) {
+  const { choose } = await import("../decide");
+  const decision = await choose(principal, chatId, choiceId, optionId);
+  const previous = Object.values(globalStore.runs).find((run) => run.choice?.choice_id === choiceId);
+  if (previous) {
+    const picked = previous.choice?.options.find((option) => option.id === optionId);
+    previous.state = "succeeded";
+    previous.report = `${previous.choice?.question} You chose ${picked?.name || optionId}.`;
+    previous.choice = { ...previous.choice!, options: [] };
+    emit(previous.run_id, "run.finished", { state: "succeeded" });
+    await persistRun(previous.run_id);
+  }
+  return runFromDecision(decision, previous?.prompt || "", principal, origin);
+}
+
+/** Whether one step may run at all: the run's scope, and a member's command waiting for an admin. */
+function stepAllowed(run: Run, step: Step) {
+  if (run.scope?.allowedTools.length && !run.scope.allowedTools.includes(step.tool)) {
+    step.status = "failed";
+    step.summary = `${step.tool} was rejected. It is outside ${run.scope.operation}.`;
+    emit(run.run_id, "step.finished", { id: step.id, status: "failed", summary: step.summary });
+    return false;
+  }
+  // A member cannot reach a write unless an admin already approved this run.
+  if (step.tool === "vm.ssh" && step.tier !== "T0" && run.requester_role !== "admin") {
+    const approved = (globalStore.approvals[run.run_id] || []).some((item) => item.status === "decided");
+    if (!approved) {
+      step.status = "failed";
+      step.summary = "This command needs an admin. It was not run.";
+      emit(run.run_id, "step.finished", { id: step.id, status: "failed", summary: step.summary });
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Run steps in order. Reads next to each other run together (up to four at a time), so a question that
+ * needs logs, metrics and health waits for the slowest of them, not their sum. A write is a barrier: it
+ * runs alone, and a failed write (or a failed deploy step) skips everything after it.
+ */
+async function runSteps(run: Run, steps: Step[]) {
+  let failed = 0;
+  const pending = steps.filter((step) => step.status !== "succeeded");
+  let index = 0;
+  while (index < pending.length) {
+    const step = pending[index];
+    const isRead = step.tier === "T0" && step.tool !== "plan.hold" && step.tool !== "jenkins.set_tag" && step.tool !== "jenkins.build";
+    if (isRead) {
+      const group: Step[] = [];
+      while (index < pending.length && group.length < READ_PARALLEL) {
+        const next = pending[index];
+        const nextRead = next.tier === "T0" && next.tool !== "plan.hold" && next.tool !== "jenkins.set_tag" && next.tool !== "jenkins.build";
+        if (!nextRead) break;
+        group.push(next);
+        index += 1;
+      }
+      const results = await Promise.all(
+        group.map(async (item) => {
+          if (!stepAllowed(run, item)) return false;
+          return runOneStep(run, item, async (update) => {
+            item.summary = update.summary;
+            emit(run.run_id, "step.progress", { id: item.id, summary: update.summary, percent: update.percent });
+            await persistRun(run.run_id);
+          });
+        }),
+      );
+      failed += results.filter((ok) => !ok).length;
+      continue;
+    }
+    index += 1;
+    if (!stepAllowed(run, step)) {
+      failed += 1;
+      continue;
+    }
+    const ok = await runOneStep(run, step, async (update) => {
+      // The chat polls this summary, so the bar can move while Jenkins is still building.
+      step.summary = update.summary;
+      emit(run.run_id, "step.progress", { id: step.id, summary: update.summary, percent: update.percent });
+      await persistRun(run.run_id);
+    });
+    if (!ok) {
+      failed += 1;
+      // A failed deploy must not be followed by a "release is healthy" check.
+      for (const later of steps) {
+        if (!later.status) {
+          later.status = "skipped";
+          later.summary = "Not run, because the step before it failed.";
+        }
+      }
+      break;
+    }
+  }
+  return failed;
+}
+
+/** Up to three rounds of extra reads, each checked by the backend before it runs. Returns how many failed. */
+async function followUpRounds(run: Run) {
+  if (!run.plan) return 0;
+  const started = Date.now();
+  const principal: Principal = { userId: run.requested_by, role: run.requester_role, name: "", email: "" };
+  const machine = run.plan.steps.find((step) => step.args?.machine)?.args?.machine || "";
+  let failed = 0;
+  for (let round = 1; round <= MAX_FOLLOWUP_ROUNDS; round += 1) {
+    if (Date.now() - started > FOLLOWUP_BUDGET_MS) break;
+    if (!wantsFollowUp(run.prompt, run.workflow, run.plan.steps)) break;
+    const next = await planFollowUp(run.prompt, run.plan.steps, globalStore.llm, round, machine);
+    if (!next.steps.length) break;
+    let extended: Awaited<ReturnType<typeof extendRun>>;
+    try {
+      extended = await extendRun(principal, run.run_id, next.steps.map((step) => ({ id: 0, tool: step.tool, tier: "T0" as const, job: step.job, args: step.args })));
+    } catch {
+      break; // the backend refused another round or is away; the answer stands as it is
+    }
+    if (!extended.ok || !extended.added.length) break;
+    const added = extended.added.map((step, index) => ({ ...asStep(step, run.plan!.steps.length + index), followup: round }));
+    run.plan.steps.push(...added);
+    run.plan.hash = extended.plan_hash;
+    emit(run.run_id, "plan.extended", { round, why: next.note, steps: added.map((step) => ({ id: step.id, tool: step.tool, args: step.args })) });
+    failed += await runSteps(run, added);
+    await persistRun(run.run_id);
+  }
+  return failed;
+}
+
 async function finish(runId: string) {
   const run = globalStore.runs[runId];
   if (!run?.plan) return;
@@ -689,60 +1339,20 @@ async function finish(runId: string) {
     return;
   }
   run.state = "running";
-  let failed = 0;
-  for (const step of run.plan.steps) {
-    // The trace shows this line before the source answers.
-    if (run.scope?.allowedTools.length && !run.scope.allowedTools.includes(step.tool)) {
-      step.status = "failed";
-      step.summary = `${step.tool} was rejected. It is outside ${run.scope.operation}.`;
-      failed += 1;
-      emit(runId, "step.finished", { id: step.id, status: "failed", summary: step.summary });
-      continue;
-    }
-    // A member cannot reach a write unless an admin already approved this run.
-    if (step.tool === "vm.ssh" && step.tier === "T1" && run.requester_role !== "admin") {
-      const approved = (globalStore.approvals[runId] || []).some((item) => item.status === "decided");
-      if (!approved) {
-        step.status = "failed";
-        step.summary = "This command needs an admin. It was not run.";
-        failed += 1;
-        emit(runId, "step.finished", { id: step.id, status: "failed", summary: step.summary });
-        continue;
-      }
-    }
-    step.command = commandFor(step);
-    emit(runId, "step.started", { id: step.id, tool: step.tool, tier: step.tier, command: step.command });
-    emit(runId, "tool.called", { tool: step.tool, tier: step.tier, job: step.job, command: step.command });
-    const result = await executeStep(step, globalStore.liveWrites, async (update) => {
-      // The chat polls this summary, so the bar can move while Jenkins is still building.
-      step.summary = update.summary;
-      emit(runId, "step.progress", { id: step.id, summary: update.summary, percent: update.percent });
-      await persistRun(runId);
-    });
-    step.status = result.ok ? "succeeded" : "failed";
-    step.summary = result.summary;
-    if (!result.ok) failed += 1;
-    // The terminal keeps the command log, including a long prune. Other checks stay short.
-    const trace = result.summary.startsWith("AZURE_ACCOUNT")
-      ? "The result is in the report."
-      : step.tool === "vm.ssh"
-        ? result.summary
-        : result.summary.length > 280
-          ? `${result.summary.slice(0, 240).trim()}…`
-          : result.summary;
-    emit(runId, "step.finished", { id: step.id, ok: result.ok, summary: trace });
-    // A failed deploy must not be followed by a "release is healthy" check.
-    if (!result.ok && (step.tool === "jenkins.build" || step.tool === "plan.hold")) {
-      for (const later of run.plan.steps) {
-        if (!later.status) {
-          later.status = "skipped";
-          later.summary = "Not run, because the deploy did not finish.";
-        }
-      }
-      break;
-    }
+  let failed = await runSteps(run, run.plan.steps);
+  // Observe and read more: when the reads did not answer the question, Claude may add read-only steps.
+  if (run.decision_id && !run.plan.steps.some((step) => step.tier !== "T0" && step.status === "failed")) {
+    failed += await followUpRounds(run);
   }
+  // A follow-up read that found the answer makes up for a first read that did not.
+  const writesFailed = run.plan.steps.some((step) => step.tier !== "T0" && step.status === "failed");
+  const lastReadOk = run.plan.steps.filter((step) => step.status && step.status !== "skipped").slice(-1)[0]?.status === "succeeded";
+  if (failed && !writesFailed && lastReadOk && run.plan.steps.some((step) => step.followup)) failed = 0;
   run.state = failed ? "failed" : "succeeded";
+  if (run.decision_id) {
+    const owner: Principal = { userId: run.requested_by, role: run.requester_role, name: "", email: "" };
+    await closeGate(owner, runId, run.state);
+  }
   if (run.workflow === "ssh") {
     const { classifyIntent, operationReport } = await import("../intent");
     const { machinePhrase } = await import("../labels");
@@ -779,10 +1389,9 @@ async function finish(runId: string) {
       .map((step) => ({ tool: step.tool, status: step.status, summary: step.summary })),
   });
   const writeup = written.text;
-  // The VM readings come from the sub-agent. The console cannot collect them itself.
-  const { subAgentEvidence } = await import("../fleet");
-  const evidence = await subAgentEvidence(run.prompt, run.services[0] || "");
-  run.report = `${writeup}\n\n${evidence}`;
+  // A failed run leads with the failed step in detail. Sub-agent readings are added only when a step asked for them.
+  const confidence = run.confidence?.length ? `\n\nHow the targets were chosen:\n${run.confidence.map((line) => `- ${line}`).join("\n")}` : "";
+  run.report = run.state === "failed" && run.failure ? `${failureReport(run)}\n\n${writeup}${confidence}` : `${writeup}${confidence}`;
   emit(runId, "run.finished", { state: run.state });
   const { noticeCopy } = await import("../notice-templates");
   const service = run.services[0] || "the service";
@@ -815,11 +1424,27 @@ function requireOwnedRun(runId: string, principal: Principal): Run {
   return run;
 }
 
-export async function approve(runId: string, principal: Principal, planHash: string, typedName?: string) {
+export async function approve(runId: string, principal: Principal, planHash: string, typedName?: string, gateDecided = false) {
   const run = requireOwnedRun(runId, principal);
   if (!run.plan) throw new Error("missing run");
   // One-shot: finished, cancelled, or in-flight plans cannot be executed again.
   if (run.state !== "awaiting_approval") throw new Error("already decided");
+  if (run.remediation_id) {
+    // Fix steps are approved on the backend; the fix loop then runs them.
+    if (principal.role !== "admin") throw new Error("admin approval required");
+    await answerRemediation(principal, run.remediation_id, true);
+    run.state = "running";
+    const pendingFix = (globalStore.approvals[runId] || []).find((a) => a.status === "pending");
+    if (pendingFix) pendingFix.status = "decided";
+    emit(runId, "approval.decided", { decision: "approved", by: principal.name || principal.userId, role_at_time: principal.role });
+    void followRemediation(runId, principal);
+    return pack(runId);
+  }
+  if (run.decision_id && !gateDecided) {
+    // The backend run gate is the authority. A refusal there stops the approval here.
+    if (principal.role !== "admin") throw new Error("admin approval required");
+    await gateAction(principal, runId, "approve");
+  }
   if (run.plan.hash !== planHash) throw new Error("plan hash mismatch");
   if (run.gate === "admin" && principal.role !== "admin") throw new Error("admin approval required");
   if (run.plan.max_tier === "T2" && typedName !== run.plan.typed_target) throw new Error("type the target name");
@@ -840,6 +1465,18 @@ export async function approve(runId: string, principal: Principal, planHash: str
 
 /** Email and console share this path so a used token cannot start a second run. */
 export async function approveByToken(token: string, principal: Principal, decision: "approve" | "reject") {
+  // Links from the backend outbox carry their own action and are used once, on the backend.
+  const { peekToken, consumeToken } = await import("../decide");
+  const v2 = await peekToken(principal, token).catch(() => null);
+  if (v2 && (v2.ok || v2.run_id)) {
+    const runId = v2.run_id || "";
+    if (!v2.ok) return { already: true, ...pack(runId) };
+    const gate = await consumeToken(principal, token);
+    const run = globalStore.runs[runId];
+    if (!run || run.state !== "awaiting_approval") return { already: true, ...pack(runId) };
+    if (gate.state === "rejected") return { already: false, ...(await reject(runId, principal, true)) };
+    return { already: false, ...(await approve(runId, principal, run.plan?.hash || "", undefined, true)) };
+  }
   const { consumeApprovalToken, peekApprovalToken } = await import("../mail");
   const peek = await peekApprovalToken(token);
   if (!peek) throw new Error("missing token");
@@ -854,9 +1491,16 @@ export async function approveByToken(token: string, principal: Principal, decisi
   return { already: false, ...(await approve(peek.run_id, principal, peek.plan_hash)) };
 }
 
-export async function reject(runId: string, principal: Principal) {
+export async function reject(runId: string, principal: Principal, gateDecided = false) {
   const run = requireOwnedRun(runId, principal);
   if (run.state !== "awaiting_approval") throw new Error("already decided");
+  if (run.remediation_id) {
+    await answerRemediation(principal, run.remediation_id, false);
+    void followRemediation(runId, principal);
+  } else if (run.decision_id && !gateDecided) {
+    await gateAction(principal, runId, "reject");
+  }
+  if (run.decision_id) await closeGate(principal, runId, "cancelled");
   run.state = "cancelled";
   const pending = (globalStore.approvals[runId] || []).find((a) => a.status === "pending");
   if (pending) pending.status = "decided";

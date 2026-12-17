@@ -72,6 +72,27 @@ export function configuredModel() {
   return { model, host, mode: process.env.LLM_MODE || siblingSetting("LLM_MODE") || "hosted" };
 }
 
+export type ChatMessage = { role: "user" | "assistant"; content: string };
+
+/**
+ * A prompt as a message list. Earlier chat turns go first so the model sees what "it" and "again" refer to.
+ * Turns of the same role are merged and the list always starts and ends with the person.
+ */
+export function toMessages(prompt: string | ChatMessage[]): ChatMessage[] {
+  const list = typeof prompt === "string" ? [{ role: "user" as const, content: prompt }] : prompt;
+  const merged: ChatMessage[] = [];
+  for (const message of list) {
+    const content = String(message.content || "").trim();
+    if (!content) continue;
+    const last = merged[merged.length - 1];
+    if (last && last.role === message.role) last.content = `${last.content}\n\n${content}`;
+    else merged.push({ role: message.role, content });
+  }
+  while (merged.length && merged[0].role !== "user") merged.shift();
+  if (!merged.length || merged[merged.length - 1].role !== "user") merged.push({ role: "user", content: "Continue." });
+  return merged;
+}
+
 function chatUrl(base: string) {
   const trimmed = base.replace(/\/$/, "");
   return trimmed.endsWith("/chat/completions") ? trimmed : `${trimmed}/chat/completions`;
@@ -98,7 +119,7 @@ export async function resolveLlm(settings: LlmSettings): Promise<{ url: string; 
 
 async function hostedComplete(
   settings: LlmSettings,
-  prompt: string,
+  prompt: string | ChatMessage[],
   reason: string,
   maxTokens = 1024,
 ): Promise<{ content: string; model?: string; provider?: string } | { error: string; model?: string; provider?: string }> {
@@ -113,7 +134,7 @@ async function hostedComplete(
     headers,
     body: JSON.stringify({
       model: resolved.model,
-      messages: [{ role: "user", content: prompt }],
+      messages: toMessages(prompt),
       temperature: 0,
       max_tokens: maxTokens,
     }),
@@ -126,7 +147,7 @@ async function hostedComplete(
   return { content, model: resolved.model, provider: "fallback" };
 }
 
-export async function llmComplete(settings: LlmSettings, prompt: string, maxTokens = 1024): Promise<{ content: string; model?: string; provider?: string } | { error: string; model?: string; provider?: string }> {
+export async function llmComplete(settings: LlmSettings, prompt: string | ChatMessage[], maxTokens = 1024): Promise<{ content: string; model?: string; provider?: string } | { error: string; model?: string; provider?: string }> {
   const bedrock = bedrockTarget();
   const started = Date.now();
   // Opus 4.6 answers when the bearer token works. A missing or rejected token uses the hosted model.
@@ -144,7 +165,7 @@ export async function llmComplete(settings: LlmSettings, prompt: string, maxToke
           anthropic_version: "bedrock-2023-05-31",
           max_tokens: maxTokens,
           temperature: 0,
-          messages: [{ role: "user", content: prompt }],
+          messages: toMessages(prompt),
         }),
       });
       if (res.ok) {

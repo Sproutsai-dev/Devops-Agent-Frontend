@@ -55,7 +55,7 @@ export function MeProvider({ children }: { children: ReactNode }) {
   }, []);
 
   useEffect(() => {
-    void refresh();
+    queueMicrotask(() => void refresh());
     // The session is checked once a minute. The chat page does not need this on every answer.
     const t = setInterval(() => void refresh(), 60_000);
     return () => clearInterval(t);

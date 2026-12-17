@@ -1,0 +1,85 @@
+"use client";
+
+import { useState } from "react";
+import { toast } from "sonner";
+import { api } from "@/lib/core";
+
+export type ChoiceCardChoice = {
+  choice_id: string;
+  kind: string;
+  question: string;
+  reason: string;
+  options: { id: string; name: string; score: number; why: string }[];
+};
+
+const KIND: Record<string, string> = {
+  intent: "What to do",
+  service: "Service",
+  jenkins_job: "Jenkins job",
+  tag: "Image tag",
+  machine: "Server",
+  container: "Container",
+  datasource: "Grafana datasource",
+  resource_group: "Azure resource group",
+};
+
+/**
+ * The agent was not certain (confidence below 100), so it asks instead of guessing.
+ * Each option shows its score and why it matched. Picking one continues the same decision.
+ */
+export function ChoiceCard({ chatId, choice, onAnswered }: { chatId: string; choice: ChoiceCardChoice; onAnswered: () => void }) {
+  const [busy, setBusy] = useState("");
+
+  async function pick(optionId: string) {
+    setBusy(optionId);
+    const res = await api(`chats/${encodeURIComponent(chatId)}/choices/${encodeURIComponent(choice.choice_id)}`, {
+      method: "POST",
+      body: JSON.stringify({ option_id: optionId }),
+    });
+    setBusy("");
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      toast.error(body.detail || "That choice could not be saved.");
+      return;
+    }
+    onAnswered();
+  }
+
+  async function cancel() {
+    setBusy("cancel");
+    await api(`chats/${encodeURIComponent(chatId)}/choices/${encodeURIComponent(choice.choice_id)}`, { method: "DELETE" });
+    setBusy("");
+    onAnswered();
+  }
+
+  if (!choice.options.length) return null;
+  return (
+    <div className="mt-3 rounded-xl border border-[#E3E7EE] bg-[#FAFBFF] p-4">
+      <p className="text-xs font-medium tracking-wide text-[#6D5EF6] uppercase">{KIND[choice.kind] || choice.kind}</p>
+      <p className="mt-1 text-sm font-semibold text-[#1F2937]">{choice.question}</p>
+      {choice.reason && <p className="mt-1 text-xs text-[#6B7280]">{choice.reason}</p>}
+      <div className="mt-3 space-y-2">
+        {choice.options.map((option) => (
+          <button
+            key={option.id}
+            type="button"
+            disabled={Boolean(busy)}
+            onClick={() => void pick(option.id)}
+            className="flex w-full items-start justify-between gap-3 rounded-lg border border-[#D6DEF0] bg-white px-3 py-2 text-left hover:border-[#6D5EF6] disabled:opacity-60"
+          >
+            <span>
+              <span className="block text-sm font-medium text-[#1F2937]">{option.name}</span>
+              {option.why && <span className="block text-xs text-[#6B7280]">{option.why}</span>}
+            </span>
+            <span className="shrink-0 rounded-full bg-[#F3F0FF] px-2 py-0.5 text-[11px] text-[#6D5EF6]">
+              {busy === option.id ? "…" : `score ${option.score}`}
+            </span>
+          </button>
+        ))}
+      </div>
+      <button type="button" disabled={Boolean(busy)} onClick={() => void cancel()} className="mt-3 text-xs text-[#6B7280] hover:underline">
+        None of these
+      </button>
+    </div>
+  );
+}

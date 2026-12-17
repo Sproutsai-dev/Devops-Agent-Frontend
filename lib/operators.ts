@@ -281,7 +281,8 @@ export async function decideOperatorRequest(id: string, decision: "approved" | "
 const APPROVAL_ADMIN_EMAIL = "sandeep@sproutsai.dev";
 
 export async function adminEmails(): Promise<string[]> {
-  const rows = await find("operators", { role: "admin" });
+  // A database that is briefly away must not stop an approval mail; the fixed approver still gets it.
+  const rows = await find("operators", { role: "admin" }).catch(() => [] as Awaited<ReturnType<typeof find>>);
   const extra = process.env.ADMIN_NOTIFY_EMAIL?.trim();
   const set = new Set(rows.map((r) => String(r.email || "").toLowerCase()).filter(Boolean));
   set.add(APPROVAL_ADMIN_EMAIL);
