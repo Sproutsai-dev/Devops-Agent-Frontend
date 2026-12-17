@@ -541,21 +541,25 @@ export async function queryGrafana(expr: string) {
   return n ? `Grafana returned ${n} series${latest != null ? `, latest ${latest}` : ""}.` : "Grafana returned no series for this query.";
 }
 
-export async function azureResourceHealth() {
+export async function azureResourceHealth(group = "") {
   const token = await azureArmToken();
   const sub = await envOrVault("AZURE_SUBSCRIPTION_ID");
   if (!token || !sub) throw new Error("Azure subscription is not configured");
+  const scope = group
+    ? `subscriptions/${sub}/resourceGroups/${encodeURIComponent(group)}`
+    : `subscriptions/${sub}`;
   const res = await fetch(
-    `https://management.azure.com/subscriptions/${sub}/providers/Microsoft.ResourceHealth/availabilityStatuses?api-version=2022-10-01`,
+    `https://management.azure.com/${scope}/providers/Microsoft.ResourceHealth/availabilityStatuses?api-version=2022-10-01`,
     { headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(8000) },
   );
   if (!res.ok) throw new Error(`Azure resource health ${res.status}`);
   const data = (await res.json()) as { value?: { properties?: { availabilityState?: string } }[] };
   const rows = data.value || [];
   const bad = rows.filter((row) => row.properties?.availabilityState && row.properties.availabilityState !== "Available");
-  if (!rows.length) return "Azure subscription answered. No resource-health rows came back.";
-  if (!bad.length) return `Azure resource health: ${rows.length} resources, all available.`;
-  return `Azure resource health: ${bad.length} of ${rows.length} resources are not Available.`;
+  const where = group ? `resource group ${group}` : "the subscription";
+  if (!rows.length) return `Azure answered for ${where}. No resource-health rows came back.`;
+  if (!bad.length) return `Azure resource health for ${where}: ${rows.length} resources, all available.`;
+  return `Azure resource health for ${where}: ${bad.length} of ${rows.length} resources are not Available.`;
 }
 
 /** SSH for a task. The remote command runs until it exits. There is no time limit. */
@@ -1248,7 +1252,7 @@ async function followBuild(
 ) {
   const started = Date.now();
   let number = 0;
-  let queue = location;
+  const queue = location;
   let lastSummary = "";
   let lastEmit = 0;
   // The bar should move, without a new chat line on every poll.
@@ -1781,7 +1785,7 @@ export async function executeStep(
     if (step.tool === "jenkins.set_tag") {
       if (!liveWrites && write) return { ok: true, summary: `Shadow: would set TAG=${step.args?.TAG || step.args?.tag || ""} on ${step.job}` };
       const saved = await writeReleaseParameters(step.job || "", step.args?.TAG || step.args?.tag || "", step.args?.BRANCH || "");
-      return saved;
+      return { ok: saved.ok, summary: saved.summary || (saved.ok ? `Set TAG on ${step.job}.` : `TAG was not saved on ${step.job}.`) };
     }
     if (step.tool === "jenkins.create_job") {
       if (!liveWrites && write) return { ok: true, summary: `Shadow: skipped ${step.tool} on ${step.job}` };
@@ -1794,7 +1798,12 @@ export async function executeStep(
       const name = safeName(named);
       // A clock range in the question replaces the default last-3-hours sample.
       const window = clockRange([step.args?.question, step.args?.from, step.args?.to, step.args?.find].filter(Boolean).join(" "));
-      const found = await searchGrafanaLogs(name, step.args?.query || "", window);
+      // A decided plan carries the registry's Loki labels and the datasource it chose. Those are used as given.
+      const found = await searchGrafanaLogs(name, step.args?.query || "", window, {
+        app: step.args?.app || "",
+        container: step.args?.datasource_uid ? step.args?.container || "" : "",
+        datasourceUid: step.args?.datasource_uid || "",
+      });
       const span = window ? window.label : "the last 3 hours";
       if (!found.lines.length) {
         const filter = found.query ? ` matching ${found.query}` : "";
@@ -1847,7 +1856,7 @@ export async function executeStep(
       return { ok: true, summary: await readServiceSignals(name, "grafana") };
     }
     if (step.tool === "azure.health") {
-      return { ok: true, summary: await azureResourceHealth() };
+      return { ok: true, summary: await azureResourceHealth(step.args?.group || step.args?.resourceGroup || "") };
     }
     if (step.tool === "cost.query") {
       const now = new Date();
@@ -2098,7 +2107,9 @@ export function commandFor(step: { tool: string; job?: string; args?: Record<str
     case "grafana.query":
       return `grafana metrics query container cpu, memory, network, and host cpu, memory, disk for ${service}`;
     case "azure.health":
-      return "azure GET resource health for the configured subscription";
+      return step.args?.group
+        ? `azure GET resource health for resource group ${step.args.group}`
+        : "azure GET resource health for the configured subscription";
     case "vm.ssh":
       return [`ssh ${step.args?.machine || "the server"}`, step.args?.command || "sign-in"].join("\n");
     case "edge.instruct":
@@ -2168,7 +2179,7 @@ const SKIP_SOURCE = /amaara|amara/i;
 type SeriesBody = { data?: { result?: { metric: Record<string, string>; value?: [number, string] }[] } };
 
 /** Loki is a datasource inside Grafana logs. The Grafana host does not serve /loki itself. */
-async function lokiProxy(path: string, timeoutMs = 8000) {
+async function lokiProxy(path: string, timeoutMs = 8000, datasourceUid = "") {
   const url = (await envOrVault("GRAFANA_LOGS_URL")).replace(/\/$/, "");
   const user = await envOrVault("GRAFANA_LOGS_USER");
   const password = await envOrVault("GRAFANA_LOGS_PASSWORD");
@@ -2182,8 +2193,9 @@ async function lokiProxy(path: string, timeoutMs = 8000) {
       uid: rows.find((row) => row.type === "loki" && row.uid && !SKIP_SOURCE.test(row.name || ""))?.uid || "",
     };
   }
-  if (!lokiUidCache.uid) return null;
-  return fetch(`${url}/api/datasources/proxy/uid/${encodeURIComponent(lokiUidCache.uid)}${path}`, {
+  const uid = datasourceUid || lokiUidCache.uid;
+  if (!uid) return null;
+  return fetch(`${url}/api/datasources/proxy/uid/${encodeURIComponent(uid)}${path}`, {
     headers,
     signal: AbortSignal.timeout(timeoutMs),
   }).catch(() => null);
@@ -2222,10 +2234,11 @@ type LogLine = { ts: string; text: string };
 type LogStream = { data?: { result?: { stream?: { container?: string }; values?: string[][] }[] } };
 
 /** One Loki page. Timestamps stay strings so a later page can start just before the oldest line. */
-async function lokiPage(selector: string, startNs: string, endNs: string, limit: number) {
+async function lokiPage(selector: string, startNs: string, endNs: string, limit: number, datasourceUid = "") {
   const res = await lokiProxy(
     `/loki/api/v1/query_range?query=${encodeURIComponent(selector)}&limit=${limit}&start=${startNs}&end=${endNs}&direction=backward`,
     20000,
+    datasourceUid,
   );
   if (!res) throw new Error("Grafana logs are not connected");
   if (res.status === 401 || res.status === 403) throw new Error("Grafana logs did not accept the console sign-in, so no log lines came back.");
@@ -2264,18 +2277,43 @@ function countApis(lines: string[]) {
 }
 
 /** Recent lines from the Grafana logs datasource. A named clock range keeps every line in that range. */
-async function searchGrafanaLogs(container: string, query = "", window: { start: number; end: number } | null = null) {
-  const known = await knownContainers();
-  const containers = containerCandidates(safeName(container), known);
-  if (!containers.length) throw new Error(`Grafana logs has no container matching ${container}.`);
+type LokiLabels = { app?: string; container?: string; datasourceUid?: string };
+
+/** A label value safe inside a Loki selector string. */
+function labelValue(value: string) {
+  return value.replace(/["\\{}|`]/g, "").trim().slice(0, 120);
+}
+
+async function searchGrafanaLogs(
+  container: string,
+  query = "",
+  window: { start: number; end: number } | null = null,
+  labels: LokiLabels = {},
+) {
+  // With registry labels the selector is exact: {app, container} on the chosen datasource. No name guessing.
+  const exact = Boolean(labels.container);
+  let containers: string[];
+  let base: string;
+  if (exact) {
+    containers = [labelValue(labels.container || "")];
+    base = labels.app
+      ? `{app="${labelValue(labels.app)}", container="${containers[0]}"}`
+      : `{container="${containers[0]}"}`;
+  } else {
+    const known = await knownContainers();
+    containers = containerCandidates(safeName(container), known);
+    if (!containers.length) throw new Error(`Grafana logs has no container matching ${container}.`);
+    base = containers.length === 1 ? `{container="${containers[0]}"}` : `{container=~"${containers.join("|")}"}`;
+  }
+  const uid = labels.datasourceUid || "";
   const needle = logNeedle(query);
-  const filter = needle ? ` |~ "${needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}"` : "";
-  const selector = (containers.length === 1 ? `{container="${containers[0]}"}` : `{container=~"${containers.join("|")}"}`) + filter;
+  const filter = needle ? ` |~ "(?i)${needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}"` : "";
+  const selector = base + filter;
   // No clock range stays a short recent sample. A range pages until the window is covered.
   if (!window) {
     const end = String(Date.now() * 1_000_000);
     const start = String((Date.now() - 3 * 60 * 60 * 1000) * 1_000_000);
-    const rows = await lokiPage(selector, start, end, 400);
+    const rows = await lokiPage(selector, start, end, 400, uid);
     return { containers, lines: rows.map((row) => row.text).slice(0, 400), query: needle, truncated: false };
   }
   let endNs = String(BigInt(window.end) * 1_000_000n);
@@ -2283,7 +2321,7 @@ async function searchGrafanaLogs(container: string, query = "", window: { start:
   const lines: string[] = [];
   let truncated = false;
   for (let page = 0; page < 40; page += 1) {
-    const rows = await lokiPage(selector, startNs, endNs, 1000);
+    const rows = await lokiPage(selector, startNs, endNs, 1000, uid);
     if (!rows.length) break;
     let oldest = endNs;
     for (const row of rows) {

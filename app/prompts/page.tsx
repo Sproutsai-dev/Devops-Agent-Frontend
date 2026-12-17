@@ -24,7 +24,8 @@ export default function PromptsPage() {
   }
 
   useEffect(() => {
-    void load();
+    // Loaded after the first paint; the state updates come from the response, not from the effect body.
+    queueMicrotask(() => void load());
   }, []);
 
   if (me && me.user.role !== "admin") {

@@ -1,6 +1,7 @@
 "use client";
 
 import { PlanCard } from "@/components/cards/plan-card";
+import { ChoiceCard } from "@/components/chat/choice-card";
 import { isMachineDump, parseApiFinding, stripReportMarkup } from "@/lib/report-text";
 import { consumerUseChip } from "@/lib/labels";
 import { api } from "@/lib/core";
@@ -16,8 +17,11 @@ type Run = {
     hash: string;
     max_tier: string;
     typed_target?: string;
-    steps: { id: number; tool: string; tier: string; job?: string; status?: string; summary?: string; args?: { machine?: string } }[];
+    steps: { id: number; tool: string; tier: string; job?: string; status?: string; summary?: string; args?: Record<string, string> }[];
   };
+  choice?: { choice_id: string; kind: string; question: string; reason: string; options: { id: string; name: string; score: number; why: string }[] };
+  confidence?: string[];
+  failure?: { step_id: number; tool: string; system: string; target: string; error_class: string; message: string };
 };
 
 export function AssistantCard({
@@ -111,7 +115,31 @@ export function AssistantCard({
           ))}
         </div>
       )}
+      {run?.state === "awaiting_choice" && run.choice && chatId && <ChoiceCard chatId={chatId} choice={run.choice} onAnswered={onApproved} />}
       {!conversational && run?.plan && <PlanCard run={run} onApproved={onApproved} />}
+      {run?.failure && run.state === "failed" && (
+        <div className="mt-3 rounded-xl border border-[#FBD5D5] bg-[#FFF5F5] p-3 text-xs text-[#7F1D1D]">
+          <p className="font-semibold">
+            Failed at step {run.failure.step_id}: {run.failure.tool}
+            {run.failure.target ? ` on ${run.failure.target}` : ""}
+          </p>
+          <p className="mt-1">
+            {run.failure.system} · {run.failure.error_class.replaceAll("_", " ")}
+          </p>
+          <p className="mt-1 whitespace-pre-wrap">{run.failure.message}</p>
+          <p className="mt-2 text-[#6B7280]">Ask me to fix it in this chat and I will start from this failure.</p>
+        </div>
+      )}
+      {!conversational && run?.confidence && run.confidence.length > 0 && (
+        <details className="mt-3 text-xs text-[#6B7280]">
+          <summary className="cursor-pointer">How the targets were chosen</summary>
+          <ul className="mt-1 list-disc pl-5">
+            {run.confidence.map((line) => (
+              <li key={line}>{line}</li>
+            ))}
+          </ul>
+        </details>
+      )}
       {!conversational && state !== "running" && <p className="mt-4 mb-2 text-[11px] tracking-wide text-[#9CA3AF]">TRY A PROMPT</p>}
       {!conversational && state !== "running" && <div className="flex flex-wrap gap-2">
         {followUps.map((p) => (

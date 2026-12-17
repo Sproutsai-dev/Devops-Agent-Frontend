@@ -10,6 +10,11 @@ export type CatalogService = {
   prodJobs: string[];
   acrRepo: string;
   fullRelease: boolean;
+  /** Container names on the VM, from `containers:`. */
+  containers: string[];
+  /** Loki labels from `logs: loki: {app, container}`. Logs are read with these labels only. */
+  lokiApp: string;
+  lokiContainer: string;
 };
 
 let cached: CatalogService[] | null = null;
@@ -209,6 +214,15 @@ function unquote(value: string) {
   return trimmed;
 }
 
+function listValue(value: string) {
+  return value
+    .replace(/^\[/, "")
+    .replace(/\]$/, "")
+    .split(",")
+    .map((part) => unquote(part))
+    .filter(Boolean);
+}
+
 /** Read the services: block. Other YAML sections are ignored. */
 function parseServices(text: string): CatalogService[] {
   const services: CatalogService[] = [];
@@ -236,6 +250,9 @@ function parseServices(text: string): CatalogService[] {
         prodJobs: [],
         acrRepo: "",
         fullRelease: true,
+        containers: [],
+        lokiApp: "",
+        lokiContainer: "",
       };
       services.push(current);
       listKey = "";
@@ -245,6 +262,20 @@ function parseServices(text: string): CatalogService[] {
     const item = line.match(/^    - (.+)$/);
     if (item && listKey === "prod") {
       current.prodJobs.push(unquote(item[1]));
+      continue;
+    }
+    if (item && listKey === "containers") {
+      current.containers.push(unquote(item[1]));
+      continue;
+    }
+    // logs:\n      loki: {app: sprouts-prod, container: sproutsbackend}
+    const loki = line.match(/^      loki:\s*\{(.*)\}\s*$/);
+    if (loki && listKey === "logs") {
+      for (const pair of loki[1].split(",")) {
+        const [k, v] = pair.split(":").map((part) => unquote(part || ""));
+        if (k === "app") current.lokiApp = v;
+        if (k === "container") current.lokiContainer = v;
+      }
       continue;
     }
     const field = line.match(/^    ([A-Za-z0-9_]+):\s*(.*)$/);
@@ -264,6 +295,11 @@ function parseServices(text: string): CatalogService[] {
     else if (key === "patch_build_job") current.patchBuild = value;
     else if (key === "acr_repo") current.acrRepo = value;
     else if (key === "full_release") current.fullRelease = value !== "false";
+    else if (key === "logs") listKey = "logs";
+    else if (key === "containers") {
+      if (value.startsWith("[")) current.containers = listValue(value);
+      else listKey = "containers";
+    }
     else if (key === "prod_deploy_jobs") {
       if (value.startsWith("[")) {
         current.prodJobs = value

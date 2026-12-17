@@ -37,7 +37,7 @@ export function clockRange(text: string, now = new Date()) {
   }
   if (found.length < 2) return null;
   const day = istDate(now);
-  let start = stamp(day, found[0]);
+  const start = stamp(day, found[0]);
   let end = stamp(day, found[1]);
   if (!Number.isFinite(start) || !Number.isFinite(end)) return null;
   // 11:42pm to 12:20am is the next morning.

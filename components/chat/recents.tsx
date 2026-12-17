@@ -20,7 +20,8 @@ export function Recents({ activeId }: { activeId?: string }) {
   const [pending, setPending] = useState<Chat | null>(null);
 
   useEffect(() => {
-    setCollapsed(window.localStorage.getItem(STORAGE_KEY) === "1");
+    // localStorage exists only in the browser, so the saved state is read after mount.
+    queueMicrotask(() => setCollapsed(window.localStorage.getItem(STORAGE_KEY) === "1"));
   }, []);
 
   useEffect(() => {

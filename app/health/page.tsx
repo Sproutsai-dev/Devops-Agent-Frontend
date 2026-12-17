@@ -65,14 +65,17 @@ export default function HealthPage() {
   }
 
   useEffect(() => {
-    setFocus(new URLSearchParams(window.location.search).get("service") || "");
+    // The address bar is only readable in the browser, so the focus is set after mount.
+    queueMicrotask(() => setFocus(new URLSearchParams(window.location.search).get("service") || ""));
   }, []);
 
   useEffect(() => {
     // The board is the selected instance only. Wait until the menu has a name.
     if (!stage) return;
-    setLoading(true);
-    void load(stage);
+    queueMicrotask(() => {
+      setLoading(true);
+      void load(stage);
+    });
     const timer = setInterval(() => void load(stage), 3 * 60 * 1000);
     return () => clearInterval(timer);
   }, [stage]);
