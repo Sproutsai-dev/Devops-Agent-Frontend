@@ -809,7 +809,7 @@ function jenkinsParameterBody(
       body.set(parameter.name, value);
     }
   }
-  // A patch or production release passes these. They replace the job default.
+  // Patch releases pass the patch TAG. Full production passes GOLD. They replace the job default.
   const tag = overrides?.TAG || "";
   const branch = overrides?.BRANCH || "";
   if (tag) body.set("TAG", tag);

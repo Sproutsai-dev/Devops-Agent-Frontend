@@ -376,7 +376,7 @@ function numberReleaseSteps(steps: Omit<Step, "id">[]): Step[] {
   return steps.map((step, index) => ({ ...step, id: index + 1 }));
 }
 
-/** Patch and production releases pass TAG and BRANCH. Nothing here starts Jenkins; approval still has to allow it. */
+/** Patch releases pass the patch TAG. Full production keeps GOLD on prod jobs after the ACR scripts run. Nothing here starts Jenkins; approval still has to allow it. */
 async function releaseParameterSteps(workflow: string, prompt: string): Promise<Step[]> {
   if (workflow === "patch_release") {
     const catalog = matchCatalog(prompt);
@@ -423,8 +423,9 @@ async function releaseParameterSteps(workflow: string, prompt: string): Promise<
   }
   const release = prompt.match(/\b(\d+\.\d+\.\d+)\b/)?.[1] || "";
   if (!release) return [holdStep("Name the production release, for example 0.01.29. Nothing was queued.")];
-  const tag = `release-${release}`;
+  // azure-release.sh writes release-X.YY.ZZ and GOLD. Prod jobs keep GOLD as the deploy tag.
   const branch = `release/${release}`;
+  const deployTag = "GOLD";
   const jobs: string[] = [];
   for (const service of catalogServices()) {
     if (!service.fullRelease) continue;
@@ -435,9 +436,10 @@ async function releaseParameterSteps(workflow: string, prompt: string): Promise<
   }
   if (!jobs.length) return [holdStep("No production pipelines are registered, so nothing was queued.")];
   const steps: Omit<Step, "id">[] = [];
+  // Rewrite each prod job to GOLD, then queue it. The versioned release tag is ACR-only.
   for (const job of jobs) {
-    steps.push({ tool: "jenkins.set_tag", tier: "T1", job, args: { TAG: tag, tag, BRANCH: branch } });
-    steps.push({ tool: "jenkins.build", tier: "T1", job, args: { TAG: tag, BRANCH: branch } });
+    steps.push({ tool: "jenkins.set_tag", tier: "T1", job, args: { TAG: deployTag, tag: deployTag, BRANCH: branch } });
+    steps.push({ tool: "jenkins.build", tier: "T1", job, args: { TAG: deployTag, BRANCH: branch } });
   }
   steps.push({ tool: "obs.verify_release", tier: "T1", args: { service: "production" } });
   return numberReleaseSteps(steps);
