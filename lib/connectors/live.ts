@@ -2926,14 +2926,15 @@ function boardTile(
     tag: prom.promAnswered ? `Prometheus · cAdvisor on ${displayServerName(host)}` : "Prometheus did not answer",
     full_release: known.get(name) || known.get(RELEASE_ALIAS[name] || "") || false,
     reason: verdict.reason,
-    errors_per_min: errors1h === undefined ? -1 : errors1h / 60,
+    // No log lines at all is not "zero errors": the row then shows CPU instead.
+    errors_per_min: errors1h === undefined || !hasLogs ? -1 : errors1h / 60,
     baseline_per_min: baselinePerHour === undefined ? -1 : baselinePerHour / 60,
     cpu_pct: cpuCores === undefined ? -1 : cpuCores * 100,
     mem_bytes: mem === undefined ? -1 : mem,
     mem_pct: mem !== undefined && memLimit ? (mem / memLimit) * 100 : -1,
     logs: hasLogs,
-    trace: errorTrace?.length ? errorTrace : prom.cpuTrace.get(name) || [],
-    trace_kind: errorTrace?.length ? "errors" : prom.cpuTrace.get(name)?.length ? "cpu" : "none",
+    trace: hasLogs && logs?.answered ? errorTrace || new Array<number>(13).fill(0) : prom.cpuTrace.get(name) || [],
+    trace_kind: hasLogs && logs?.answered ? "errors" : prom.cpuTrace.get(name)?.length ? "cpu" : "none",
   };
 }
 

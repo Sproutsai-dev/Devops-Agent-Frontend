@@ -98,6 +98,8 @@ function answeredHere(joined: string): boolean {
     head === "documents" ||
     head === "emails" ||
     head === "integrations" ||
+    // The header's "N of M sources answering" must reflect this process's live probes, not the API's unprobed seed list.
+    head === "connectors" ||
     head === "files" ||
     head === "approvals" ||
     head === "fleet" ||
@@ -933,10 +935,11 @@ async function handle(request: Request, ctx: { params: Promise<{ path: string[] 
     const { countedSource, sourceIsConnected } = await import("../../../../lib/integrations");
     // Statuses are only as fresh as the last probe. After a restart nothing has been probed, so the header said
     // "2 of 6 answering" until someone opened Integrations. Probe stale sources here: wait the first time, refresh in the background after.
-    const stale = listConnectors().filter((item) => !item.lastTest || Date.now() - Date.parse(item.lastTest) > 5 * 60_000);
+    const tested = (item: { lastTest?: string }) => Number.isFinite(Date.parse(item.lastTest || ""));
+    const stale = listConnectors().filter((item) => !tested(item) || Date.now() - Date.parse(item.lastTest || "") > 5 * 60_000);
     if (stale.length) {
       const probes = Promise.allSettled(stale.map((item) => testConnector(item.id)));
-      if (stale.some((item) => !item.lastTest)) await Promise.race([probes, new Promise((done) => setTimeout(done, 10_000))]);
+      if (stale.some((item) => !tested(item))) await Promise.race([probes, new Promise((done) => setTimeout(done, 10_000))]);
     }
     const connectors = listConnectors()
       .filter((item) => countedSource(item))

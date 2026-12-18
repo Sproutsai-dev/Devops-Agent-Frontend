@@ -213,7 +213,7 @@ export default function HealthPage() {
         >
           <StatRow>
             <StatTile label="Healthy" value={count("healthy")} tone="green" hint={services.length ? `of ${services.length} services` : "no services yet"} loading={loading} />
-            <StatTile label="Degraded" value={count("degraded")} tone={count("degraded") ? "amber" : "slate"} hint="errors above its baseline, a restart, or near a limit" loading={loading} />
+            <StatTile label="Degraded" value={count("degraded")} tone={count("degraded") ? "amber" : "slate"} hint="errors over baseline, restart, limit" loading={loading} />
             <StatTile label="Down" value={count("down")} tone={count("down") ? "rose" : "slate"} hint={count("down") ? "needs a look" : "nothing down"} loading={loading} />
             <StatTile label="Unmonitored" value={count("unmonitored")} tone="slate" hint={source === "prometheus" ? "no Prometheus target" : "Prometheus did not answer"} loading={loading} />
           </StatRow>
