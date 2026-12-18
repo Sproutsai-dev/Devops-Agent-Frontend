@@ -7,6 +7,7 @@ import { toast } from "sonner";
 import { ProcessingCard } from "@/components/chat/processing";
 import { SproutsBars } from "@/components/sprouts/bars";
 import { api } from "@/lib/core";
+import { useLiveSuggestions } from "@/lib/use-suggestions";
 
 const MAX_FILE_BYTES = 1_000_000;
 const FILE_FORMATS = "PDF, CSV, JSON, Markdown, YAML, XML, logs, and plain text. Up to 1 MB.";
@@ -30,14 +31,18 @@ export function Composer({
   onDone,
   onSending,
   onStop,
+  suggestions,
 }: {
   projectId?: string;
   chatId?: string;
   onDone?: () => void;
   onSending?: (text: string) => void;
   onStop?: () => void;
+  /** Prompts shown as chips above the box. A click sends it. */
+  suggestions?: { title: string; prompt: string }[];
 }) {
   const [text, setText] = useState("");
+  const example = useLiveSuggestions().find((item) => item.kind === "slow")?.prompt || "";
   const [file, setFile] = useState<{ name: string; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const [sent, setSent] = useState("");
@@ -146,21 +151,36 @@ export function Composer({
   }
 
   return (
-    <div className="mx-auto w-full max-w-2xl">
+    <div className="mx-auto w-full max-w-3xl">
       {busy && !onSending && sent ? (
         <div className="mb-3 space-y-3">
           <div className="flex justify-end">
-            <div className="max-w-[80%] rounded-2xl bg-[#6D5EF6] px-4 py-2 text-sm text-white">{sent}</div>
+            <div className="display max-w-[80%] border-r-2 border-[var(--ink)] pr-4 text-right text-lg">{sent}</div>
           </div>
           <ProcessingCard />
         </div>
       ) : null}
-      <div className="rounded-2xl border border-[#E4E0D6] bg-white px-4 py-3 shadow-[0_8px_30px_rgba(31,36,48,0.06)]">
+      {suggestions?.length && !busy ? (
+        <div className="mb-3 flex flex-wrap gap-x-4 gap-y-1">
+          {suggestions.map((item) => (
+            <button
+              key={item.title}
+              type="button"
+              title={item.prompt}
+              onClick={() => void send(item.prompt)}
+              className="ink-link text-[13px] text-[var(--quiet)] hover:text-[var(--ink)]"
+            >
+              {item.title}
+            </button>
+          ))}
+        </div>
+      ) : null}
+      <div className="border-y border-[var(--ink)] bg-[color-mix(in_srgb,var(--paper)_60%,white)] px-1 py-3 transition-colors duration-200 focus-within:bg-[color-mix(in_srgb,var(--paper)_30%,white)] dark:bg-transparent">
         <textarea
           value={text}
           onChange={(e) => setText(e.target.value)}
-          placeholder="Ask about a release or an incident, for example: Why is sptsbackend slow since 3 pm?"
-          className="min-h-20 w-full resize-none text-sm outline-none"
+          placeholder={`Ask about a release or an incident${example ? `, for example: ${example}` : ""}`}
+          className="display min-h-12 w-full resize-none bg-transparent px-2 text-[1.2rem] leading-8 outline-none placeholder:text-[var(--quiet)] placeholder:italic"
           onKeyDown={(e) => {
             if (e.key === "Enter" && !e.shiftKey) {
               e.preventDefault();
@@ -169,15 +189,15 @@ export function Composer({
           }}
         />
         {file && (
-          <div className="mb-2 inline-flex items-center gap-2 rounded-full bg-[#F3F0FF] px-3 py-1 text-xs text-[#6D5EF6]">
+          <div className="mb-2 ml-2 inline-flex items-center gap-2 border-b border-[var(--rule)] text-xs text-[var(--ink)]">
             <Paperclip className="h-3.5 w-3.5" />
             <span className="max-w-56 truncate">{file.name}</span>
-            <button type="button" aria-label="Remove file" onClick={() => setFile(null)} className="text-[#6B7280]">
+            <button type="button" aria-label="Remove file" onClick={() => setFile(null)} className="text-[var(--quiet)]">
               <X className="h-3.5 w-3.5" />
             </button>
           </div>
         )}
-        <div className="mt-2 flex items-center justify-between text-xs text-[#6B7280]">
+        <div className="mt-2 flex items-center justify-between px-2 text-xs text-[var(--quiet)]">
           <div>
             <input
               ref={picker}
@@ -186,7 +206,12 @@ export function Composer({
               className="hidden"
               onChange={(event) => void chooseFile(event.target.files)}
             />
-            <button type="button" title={FILE_FORMATS} className="inline-flex items-center gap-1 hover:text-[#6D5EF6]" onClick={() => picker.current?.click()}>
+            <button
+              type="button"
+              title={FILE_FORMATS}
+              className="ink-link inline-flex items-center gap-1.5 font-medium hover:text-[var(--ink)]"
+              onClick={() => picker.current?.click()}
+            >
               <Paperclip className="h-3.5 w-3.5" /> Attach file
             </button>
           </div>
@@ -194,14 +219,14 @@ export function Composer({
             type="button"
             disabled={busy || (!text.trim() && !file)}
             onClick={() => void send(text)}
-            className="flex h-8 w-8 items-center justify-center rounded-full bg-[#6D5EF6] text-white disabled:opacity-40"
+            className="flex h-9 w-9 items-center justify-center rounded-full bg-[var(--ink)] text-[var(--paper)] transition-transform duration-200 hover:-translate-y-px active:translate-y-0 disabled:opacity-30 motion-reduce:transition-none"
             aria-label="Send"
           >
             {busy ? <SproutsBars className="scale-75" /> : <ArrowUp className="h-4 w-4" />}
           </button>
         </div>
       </div>
-      <p className="mt-2 px-1 text-xs text-[#6B7280]">{FILE_FORMATS}</p>
+      <p className="mt-2 px-1 text-[11.5px] text-[var(--quiet)]">{FILE_FORMATS} Enter to send, Shift+Enter for a new line.</p>
     </div>
   );
 }

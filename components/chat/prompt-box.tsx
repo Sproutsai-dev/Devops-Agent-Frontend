@@ -50,7 +50,7 @@ export function PromptBox({
 
   return (
     <div>
-      <div className="rounded-2xl border border-[#E3E7EE] bg-white p-3 shadow-sm">
+      <div className="rounded-[3px] border border-[var(--rule)] bg-[color-mix(in_srgb,var(--paper)_55%,white)] p-3 ">
         <Textarea
           value={text}
           onChange={(e) => setText(e.target.value)}
@@ -64,8 +64,8 @@ export function PromptBox({
           }}
         />
         <div className="flex items-center justify-between gap-2">
-          <p className="text-xs text-[#6B7280]">Enter runs the prompt. Shift+Enter adds a new line.</p>
-          <Button className="bg-[#6D5EF6]" disabled={busy} onClick={() => void run(text)}>
+          <p className="text-xs text-[var(--quiet)]">Enter runs the prompt. Shift+Enter adds a new line.</p>
+          <Button className="bg-[var(--ink)]" disabled={busy} onClick={() => void run(text)}>
             {busy ? "Running…" : "Run"}
           </Button>
         </div>
@@ -77,7 +77,7 @@ export function PromptBox({
             type="button"
             disabled={busy}
             onClick={() => void run(s.prompt)}
-            className="rounded-full border border-[#D9DEE7] bg-white px-3 py-1 text-sm hover:bg-[#F3F0FF] disabled:opacity-50"
+            className="rounded-full border border-[#D9DEE7] bg-[color-mix(in_srgb,var(--paper)_55%,white)] px-3 py-1 text-sm hover:bg-[color-mix(in_srgb,var(--ink)_4%,transparent)] disabled:opacity-50"
           >
             {s.title}
           </button>

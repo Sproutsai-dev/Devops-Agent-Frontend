@@ -37,19 +37,19 @@ export function ConfirmDialog({
         role="dialog"
         aria-modal="true"
         aria-labelledby="confirm-delete-title"
-        className="w-full max-w-sm rounded-xl bg-white text-sm text-[#1F2937] shadow-[0_16px_50px_rgba(31,36,48,0.18)] ring-1 ring-[#E3E7EE]"
+        className="w-full max-w-sm rounded-[3px] bg-[color-mix(in_srgb,var(--paper)_55%,white)] text-sm text-[var(--ink)]  ring-1 ring-[var(--rule)]"
         onClick={(event) => event.stopPropagation()}
       >
         <div className="p-4">
           <h2 id="confirm-delete-title" className="text-base font-medium">
             {title}
           </h2>
-          <p className="mt-2 text-sm text-[#6B7280]">{description}</p>
+          <p className="mt-2 text-sm text-[var(--quiet)]">{description}</p>
         </div>
-        <div className="flex justify-end gap-2 border-t border-[#E3E7EE] bg-[#F7F8FB] px-4 py-3">
+        <div className="flex justify-end gap-2 border-t border-[var(--rule)] bg-[color-mix(in_srgb,var(--ink)_4%,transparent)] px-4 py-3">
           <button
             type="button"
-            className="inline-flex h-8 items-center justify-center rounded-lg border border-[#E3E7EE] bg-white px-3 text-sm font-medium disabled:opacity-50"
+            className="inline-flex h-8 items-center justify-center rounded-lg border border-[var(--rule)] bg-[color-mix(in_srgb,var(--paper)_55%,white)] px-3 text-sm font-medium disabled:opacity-50"
             onClick={onCancel}
             disabled={busy}
           >

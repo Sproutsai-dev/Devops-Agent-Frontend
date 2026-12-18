@@ -56,7 +56,7 @@ export default function NotificationsPage() {
           {items.length > 0 && (
             <button
               type="button"
-              className="shrink-0 rounded-lg border border-[#5B4EE0] bg-[#6D5EF6] px-3 py-1.5 text-xs font-semibold text-white shadow-sm disabled:border-[#C4B5FD] disabled:bg-[#DDD6FE] disabled:text-[#4C1D95]"
+              className="shrink-0 rounded-lg border border-[#5B4EE0] bg-[var(--ink)] px-3 py-1.5 text-xs font-semibold text-white  disabled:border-[var(--rule)] disabled:bg-[#DDD6FE] disabled:text-[var(--signal)]"
               disabled={busy || !unread}
               onClick={() => void markAll()}
             >
@@ -64,19 +64,19 @@ export default function NotificationsPage() {
             </button>
           )}
         </div>
-        <p className="mb-4 text-sm text-[#6B7280]">Read and unread alerts. The bell only shows the ones you have not marked read.</p>
-        {items.length === 0 && <p className="text-sm text-[#6B7280]">No notifications yet.</p>}
+        <p className="mb-4 text-sm text-[var(--quiet)]">Read and unread alerts. The bell only shows the ones you have not marked read.</p>
+        {items.length === 0 && <p className="text-sm text-[var(--quiet)]">No notifications yet.</p>}
         {items.length > 0 && (
           <div className="space-y-2">
             {items.map((note) => (
-              <div key={note.id} className="flex items-center gap-3 rounded-2xl border border-[#E6E8EF] bg-white px-4 py-3">
+              <div key={note.id} className="flex items-center gap-3 rounded-[3px] border border-[var(--rule)] bg-[color-mix(in_srgb,var(--paper)_55%,white)] px-4 py-3">
                 <Link href={`/notifications/${note.id}`} className="min-w-0 flex-1">
                   <div className="text-sm font-medium">{note.title}</div>
-                  <div className="mt-1 line-clamp-2 text-xs text-[#6B7280]">{note.summary || note.body}</div>
+                  <div className="mt-1 line-clamp-2 text-xs text-[var(--quiet)]">{note.summary || note.body}</div>
                 </Link>
                 <button
                   type="button"
-                  className="shrink-0 rounded-lg border border-[#6B7280] bg-white px-3 py-1.5 text-xs font-semibold text-[#1F2430] shadow-sm disabled:border-[#9CA3AF] disabled:bg-[#F3F4F6] disabled:text-[#374151]"
+                  className="shrink-0 rounded-lg border border-[#6B7280] bg-[color-mix(in_srgb,var(--paper)_55%,white)] px-3 py-1.5 text-xs font-semibold text-[var(--ink)]  disabled:border-[#9CA3AF] disabled:bg-[color-mix(in_srgb,var(--ink)_4%,transparent)] disabled:text-[var(--ink)]"
                   disabled={Boolean(note.read)}
                   onClick={() => void markOne(note.id)}
                 >

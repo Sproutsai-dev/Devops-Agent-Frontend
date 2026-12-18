@@ -96,13 +96,13 @@ export function AssistantCard({
   }
 
   return (
-    <article className="rounded-2xl border border-[#E8ECF4] bg-white p-5 shadow-[0_8px_30px_rgba(31,99,255,0.06)]">
+    <article className="border-t border-[var(--ink)] pt-4">
       {!conversational && (
-      <p className="mb-1 text-xs font-medium text-[#6D5EF6]">
+      <p className="mb-1 text-xs font-medium text-[var(--signal)]">
         {planTitle}
       </p>
       )}
-      <p className="mb-3 text-sm whitespace-pre-wrap text-[#1F2937]">
+      <p className={`${conversational ? "" : "mb-3"} text-[15px] leading-7 whitespace-pre-wrap text-[var(--ink)]`}>
         {isMachineDump(content)
           ? "I checked this request. The investigation report below explains each step in plain language."
           : finding
@@ -113,9 +113,19 @@ export function AssistantCard({
       <div className="mb-2 flex items-start justify-between gap-2">
         <div>
           <h2 className="text-base font-semibold capitalize">{workflow.replaceAll("_", " ")}</h2>
-          <p className="text-xs text-[#6B7280]">SproutsAI</p>
+          <p className="text-xs text-[var(--quiet)]">SproutsAI</p>
         </div>
-        <span className="text-xs text-[#9CA3AF]">
+        <span
+          className={`inline-flex items-center gap-1.5 text-[10.5px] font-semibold tracking-[0.12em] uppercase ${
+            state === "succeeded"
+              ? "text-[var(--ok)]"
+              : state === "failed" || state === "cancelled"
+                ? "text-[var(--bad)]"
+                : state === "awaiting_approval" || state === "running"
+                  ? "text-[var(--warn)]"
+                  : "bg-[color-mix(in_srgb,var(--ink)_4%,transparent)] text-[var(--quiet)]"
+          }`}
+        >
           {onlyHold ? "Nothing queued" : state === "awaiting_approval" ? "Awaiting confirmation" : state === "succeeded" ? "Done" : state === "failed" ? "Incomplete" : state === "cancelled" ? "Cancelled" : state}
         </span>
       </div>
@@ -123,7 +133,7 @@ export function AssistantCard({
       {chips.length > 0 && (
         <div className="mb-3 flex flex-wrap gap-2">
           {chips.map((c) => (
-            <span key={c} className="rounded-full bg-[#ECFDF3] px-2 py-0.5 text-xs text-[#15803D]">
+            <span key={c} className="border-b border-[var(--rule)] text-xs text-[var(--quiet)]">
               {c}
             </span>
           ))}
@@ -132,7 +142,7 @@ export function AssistantCard({
       {run?.state === "awaiting_choice" && run.choice && chatId && <ChoiceCard chatId={chatId} choice={run.choice} onAnswered={onApproved} />}
       {!conversational && run?.plan && <PlanCard run={run} onApproved={onApproved} />}
       {run?.failure && run.state === "failed" && (
-        <div className="mt-3 rounded-xl border border-[#FBD5D5] bg-[#FFF5F5] p-3 text-xs text-[#7F1D1D]">
+        <div className="mt-3 border-l-2 border-[var(--bad)] py-1 pl-3 text-xs text-[var(--bad)]">
           <p className="font-semibold">
             Failed at step {run.failure.step_id}: {run.failure.tool}
             {run.failure.target ? ` on ${run.failure.target}` : ""}
@@ -141,11 +151,11 @@ export function AssistantCard({
             {run.failure.system} · {run.failure.error_class.replaceAll("_", " ")}
           </p>
           <p className="mt-1 whitespace-pre-wrap">{run.failure.message}</p>
-          <p className="mt-2 text-[#6B7280]">Ask me to fix it in this chat and I will start from this failure.</p>
+          <p className="mt-2 text-[var(--quiet)]">Ask me to fix it in this chat and I will start from this failure.</p>
         </div>
       )}
       {!conversational && confidence.length > 0 && (
-        <details className="mt-3 text-xs text-[#6B7280]" open>
+        <details className="mt-3 text-xs text-[var(--quiet)]" open>
           <summary className="cursor-pointer">How the targets were chosen</summary>
           <ul className="mt-1 list-disc pl-5">
             {confidence.map((line, index) => (
@@ -154,13 +164,13 @@ export function AssistantCard({
           </ul>
         </details>
       )}
-      {!conversational && state !== "running" && <p className="mt-4 mb-2 text-[11px] tracking-wide text-[#9CA3AF]">TRY A PROMPT</p>}
+      {!conversational && state !== "running" && <p className="mt-4 mb-2 text-[11px] tracking-wide text-[var(--quiet)]">TRY A PROMPT</p>}
       {!conversational && state !== "running" && <div className="flex flex-wrap gap-2">
         {followUps.map((p) => (
           <button
             key={p.title}
             type="button"
-            className="rounded-full border border-[#D6DEF0] px-3 py-1 text-xs text-[#6D5EF6] hover:bg-[#F3F0FF]"
+            className="ink-link text-[13px] font-medium text-[var(--ink)]"
             onClick={() => void continueChat(p.prompt)}
           >
             {p.title}

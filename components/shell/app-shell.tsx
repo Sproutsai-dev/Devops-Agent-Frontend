@@ -24,14 +24,13 @@ import { SproutsBars } from "@/components/sprouts/bars";
 import { LoginCard } from "@/components/auth/login-card";
 
 const RAIL = [
-  { href: "/", icon: Plus, label: "New chat", admin: false, plus: true },
+  { href: "/", icon: Plus, label: "New question", admin: false, plus: true },
   { href: "/projects", icon: FolderKanban, label: "Projects", admin: false },
   { href: "/health", icon: HeartPulse, label: "Health", admin: false },
   { href: "/inbox", icon: ShieldAlert, label: "Approvals", admin: false },
   { href: "/fleet", icon: Server, label: "Fleet", admin: false },
 ];
 
-const ACCENT = "#6D5EF6";
 
 export function AppShell({ children }: { children: ReactNode }) {
   return (
@@ -103,9 +102,9 @@ function ShellFrame({ children }: { children: ReactNode }) {
   // A blank frame is the gap between a valid login and the dashboard data.
   if (signedIn && !me && !loading) {
     return (
-      <div className="flex h-screen flex-col items-center justify-center gap-3 bg-[#F6F7FB]">
-        <p className="text-sm text-[#6B7280]">{error || "Could not load the dashboard."}</p>
-        <button type="button" className="rounded-lg bg-[#5B4BDB] px-4 py-2 text-sm text-white" onClick={() => void refresh()}>
+      <div className="paper flex h-screen flex-col items-center justify-center gap-3">
+        <p className="text-sm text-[var(--quiet)]">{error || "Could not load the dashboard."}</p>
+        <button type="button" className="rounded-[3px] bg-[var(--ink)] px-4 py-2 text-sm text-[var(--paper)]" onClick={() => void refresh()}>
           Try again
         </button>
       </div>
@@ -113,59 +112,65 @@ function ShellFrame({ children }: { children: ReactNode }) {
   }
   if (signedIn === null || (signedIn && !me)) {
     return (
-      <div className="flex h-screen flex-col items-center justify-center gap-3 bg-[#F6F7FB]">
+      <div className="paper flex h-screen flex-col items-center justify-center gap-3">
         <SproutsBars />
-        <p className="text-sm text-[#6B7280]">{signedIn ? "Loading the dashboard" : "Loading"}</p>
+        <p className="display text-base italic text-[var(--quiet)]">{signedIn ? "Loading the dashboard" : "Loading"}</p>
       </div>
     );
   }
   if (!signedIn) return <LoginCard onDone={() => { setSignedIn(true); void refresh(); }} />;
 
+  const today = new Date().toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "long", year: "numeric" });
+
   return (
-    <div className="flex h-screen overflow-hidden bg-[#F6F7FB] text-[#1F2937] dark:bg-[#0F1219] dark:text-[#E5E7EB]">
+    <div className="paper flex h-screen overflow-hidden text-[var(--ink)]">
       {mobileNav && (
         <button type="button" className="fixed inset-0 z-40 bg-black/30 md:hidden" aria-label="Close menu" onClick={() => setMobileNav(false)} />
       )}
       <nav
-        className={`fixed inset-y-0 left-0 z-50 flex w-14 flex-col items-center border-r border-[#E6E8EF] bg-white py-3 transition-transform md:static md:translate-x-0 dark:border-white/10 dark:bg-[#141821] ${
+        className={`paper fixed inset-y-0 left-0 z-50 flex w-56 flex-col border-r border-[var(--rule)] px-5 pt-6 pb-5 transition-transform md:static md:translate-x-0 ${
           mobileNav ? "translate-x-0" : "-translate-x-full md:translate-x-0"
         }`}
       >
-        <div className="flex flex-1 flex-col items-center gap-1">
-          {items.map((item) => {
-            const active = item.href === "/" ? path === "/" : path.startsWith(item.href);
-            const Icon = item.icon;
-            return (
-              <Link
-                key={item.href}
-                href={item.href}
-                title={item.label}
-                onClick={() => setMobileNav(false)}
-                className={`relative flex h-10 w-10 items-center justify-center rounded-xl ${
-                  item.plus ? "text-white" : active ? "bg-[#F3F0FF] text-[#6D5EF6] dark:bg-[#2A2448]" : "text-[#6B7280] hover:bg-[#F4F6FA] dark:hover:bg-white/5"
-                }`}
-                style={item.plus ? { background: ACCENT } : undefined}
-              >
-                <Icon className="h-4 w-4" />
-                {item.href === "/health" && unread > 0 && (
-                  <span className="absolute top-1.5 right-1.5 h-2 w-2 rounded-full bg-[#E5484D]" />
-                )}
-              </Link>
-            );
-          })}
+        <Link href="/" className="block" onClick={() => setMobileNav(false)}>
+          <span className="display block text-[1.7rem] leading-none font-[520] tracking-[-0.03em]">sprouts</span>
+          <span className="smallcaps mt-1 block">Ops Studio</span>
+        </Link>
+        <div className="mt-8 border-t border-[var(--ink)] pt-3">
+          <p className="smallcaps mb-2">Contents</p>
+          <ol className="space-y-0.5">
+            {items.map((item, index) => {
+              const active = item.href === "/" ? path === "/" : path.startsWith(item.href);
+              return (
+                <li key={item.href}>
+                  <Link
+                    href={item.href}
+                    onClick={() => setMobileNav(false)}
+                    aria-current={active ? "page" : undefined}
+                    className={`group relative flex items-baseline gap-3 py-1.5 text-[15px] ${active ? "font-semibold text-[var(--ink)]" : "text-[var(--quiet)] hover:text-[var(--ink)]"}`}
+                  >
+                    <span className="figure w-5 text-[13px] text-[var(--quiet)]">{String(index + 1).padStart(2, "0")}</span>
+                    <span className={active ? "underline decoration-1 underline-offset-[5px]" : "ink-link"}>{item.label}</span>
+                    {item.href === "/health" && unread > 0 && <span className="ml-auto h-1.5 w-1.5 self-center rounded-full bg-[var(--bad)]" aria-label="unread" />}
+                  </Link>
+                </li>
+              );
+            })}
+          </ol>
         </div>
-        <div className="mt-auto flex flex-col items-center gap-1">
+        <div className="mt-auto space-y-3 border-t border-[var(--rule)] pt-4">
           <button
             type="button"
-            title="Notifications"
             onClick={() => {
               setNotesOpen((v) => !v);
               setProfileOpen(false);
+              setMobileNav(false);
             }}
-            className="relative flex h-10 w-10 items-center justify-center rounded-xl text-[#6B7280] hover:bg-[#F4F6FA] dark:hover:bg-white/5"
+            className="flex w-full items-center gap-2 text-left text-[14px] text-[var(--quiet)] hover:text-[var(--ink)]"
           >
-            <Bell className="h-4 w-4" />
-            {unread > 0 && <span className="absolute top-1.5 right-1.5 h-2 w-2 rounded-full bg-[#E5484D]" />}
+            <Bell className="h-3.5 w-3.5" strokeWidth={1.6} />
+            Notices
+            {unread > 0 && <span className="figure ml-auto text-[13px] text-[var(--bad)]">{unread}</span>}
           </button>
           <button
             type="button"
@@ -173,27 +178,32 @@ function ShellFrame({ children }: { children: ReactNode }) {
             onClick={() => {
               setProfileOpen((v) => !v);
               setNotesOpen(false);
+              setMobileNav(false);
             }}
-            className="mt-1 flex h-9 w-9 items-center justify-center rounded-full bg-[#6D5EF6] text-xs font-semibold text-white hover:bg-[#6D5EF6]"
+            className="flex w-full items-center gap-2.5 text-left"
           >
-            {initial}
+            <span className="display flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-[var(--ink)] text-[13px]">{initial}</span>
+            <span className="min-w-0">
+              <span className="block truncate text-[13.5px] font-medium">{me?.user.name || "Operator"}</span>
+              <span className="smallcaps block !text-[9.5px]">{role}</span>
+            </span>
           </button>
         </div>
       </nav>
 
       <div className="relative flex min-w-0 flex-1 flex-col">
-        <header className="flex h-14 items-center gap-3 border-b border-[#E6E8EF] bg-white px-4 dark:border-white/10 dark:bg-[#141821]">
-          <button type="button" className="rounded-lg p-2 md:hidden" onClick={() => setMobileNav(true)} aria-label="Open menu">
-            <Menu className="h-5 w-5" />
+        <header className="flex h-10 items-center gap-3 border-b border-[var(--rule)] px-6 text-[12.5px] text-[var(--quiet)] lg:px-10">
+          <button type="button" className="-ml-2 p-2 md:hidden" onClick={() => setMobileNav(true)} aria-label="Open menu">
+            <Menu className="h-4 w-4" />
           </button>
-          <Link href="/" className="flex items-center gap-2">
-            <span className="h-7 w-7 rounded-full" style={{ background: "conic-gradient(from 120deg, #F6A34A, #F07A3A, #E85D4C, #F6A34A)" }} aria-hidden />
-            <span className="text-[15px] font-semibold tracking-tight">sprouts</span>
-            <span className="text-sm text-[#9CA3AF]">Ops Studio</span>
-          </Link>
-          {sources && <span className="ml-auto hidden text-xs text-[#9CA3AF] sm:inline">{sources}</span>}
+          <span className="hidden sm:inline">{today}</span>
+          {sources && (
+            <Link href="/settings?tab=integration" className="ink-link ml-auto">
+              {sources} answering
+            </Link>
+          )}
         </header>
-        {error && !loading && !me && <div className="m-4 rounded-xl border border-[#E3E7EE] bg-white p-6 text-sm">{error}</div>}
+        {error && !loading && !me && <div className="m-6 border-l-2 border-[var(--bad)] pl-4 text-sm">{error}</div>}
         {loading && !me && (
           <div className="flex flex-1 items-center justify-center">
             <SproutsBars />
@@ -228,7 +238,19 @@ function shortLine(note: Note) {
   return text.length > 90 ? `${text.slice(0, 87)}…` : text;
 }
 
+/** Close on Escape, like the outside click does. */
+function useEscape(onClose: () => void) {
+  useEffect(() => {
+    function onKey(event: KeyboardEvent) {
+      if (event.key === "Escape") onClose();
+    }
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [onClose]);
+}
+
 function NotificationsPopover({ onClose, onChanged }: { onClose: () => void; onChanged: (unread: number) => void }) {
+  useEscape(onClose);
   const [items, setItems] = useState<Note[]>([]);
 
   async function load() {
@@ -253,30 +275,30 @@ function NotificationsPopover({ onClose, onChanged }: { onClose: () => void; onC
 
   return (
     <>
-      <button type="button" className="absolute inset-0 z-30" aria-label="Close" onClick={onClose} />
-      <div className="absolute bottom-20 left-2 z-40 flex max-h-80 w-80 flex-col overflow-hidden rounded-2xl border border-[#E3E7EE] bg-white shadow-xl" onClick={(event) => event.stopPropagation()}>
-        <div className="flex items-center justify-between border-b border-[#E6E8EF] px-4 py-3">
-          <h2 className="text-sm font-semibold">Notifications</h2>
-          <Link href="/notifications" className="text-xs text-[#6D5EF6]" onClick={onClose}>
+      <button type="button" className="fixed inset-0 z-[55] cursor-default" aria-label="Close" onClick={onClose} />
+      <div className="paper fixed bottom-[4.5rem] left-4 z-[60] flex max-h-[min(26rem,calc(100vh-6rem))] w-80 max-w-[calc(100vw-2rem)] flex-col overflow-hidden border border-[var(--ink)] shadow-[6px_6px_0_rgba(28,26,22,0.12)] md:left-[14.75rem]" onClick={(event) => event.stopPropagation()}>
+        <div className="flex items-baseline justify-between border-b border-[var(--rule)] px-4 py-3">
+          <h2 className="display text-lg">Notices</h2>
+          <Link href="/notifications" className="ink-link text-xs" onClick={onClose}>
             See all
           </Link>
         </div>
         <div className="min-h-0 flex-1 overflow-y-auto p-2">
           {items.length === 0 && (
             <div className="py-8 text-center">
-              <BellOff className="mx-auto mb-2 h-10 w-10 text-[#D1D5DB]" />
-              <p className="text-sm font-medium">No unread notifications</p>
+              <BellOff className="mx-auto mb-2 h-6 w-6 text-[var(--quiet)]" strokeWidth={1.4} />
+              <p className="display text-base italic">Nothing unread.</p>
             </div>
           )}
           {items.map((note) => (
-            <div key={note.id} className="mb-1 rounded-lg p-2 hover:bg-[#F4F6FA]">
+            <div key={note.id} className="border-b border-[var(--rule)] p-2 last:border-0">
               <Link href={`/notifications/${note.id}`} onClick={onClose} className="block">
                 <div className="truncate text-sm font-medium">{note.title}</div>
-                <div className="line-clamp-2 text-xs text-[#6B7280]">{shortLine(note)}</div>
+                <div className="line-clamp-2 text-xs text-[var(--quiet)]">{shortLine(note)}</div>
               </Link>
               <button
                 type="button"
-                className="mt-2 rounded-lg border border-[#E6E8EF] bg-white px-2.5 py-1 text-[11px] font-medium text-[#374151] shadow-sm"
+                className="ink-link mt-1.5 text-[11.5px] font-medium text-[var(--quiet)] hover:text-[var(--ink)]"
                 onClick={(event) => {
                   event.preventDefault();
                   event.stopPropagation();
@@ -294,31 +316,32 @@ function NotificationsPopover({ onClose, onChanged }: { onClose: () => void; onC
 }
 
 function ProfilePopover({ onClose }: { onClose: () => void }) {
+  useEscape(onClose);
   const { me } = useMe();
   const name = me?.user.name || "Operator";
   const parts = name.split(" ").filter(Boolean);
   const initials = (parts.length > 1 ? `${parts[0][0]}${parts[1][0]}` : name.slice(0, 2)).toUpperCase();
   return (
     <>
-      <button type="button" className="absolute inset-0 z-30" aria-label="Close" onClick={onClose} />
-      <div className="absolute bottom-4 left-2 z-40 w-72 rounded-2xl border border-[#E6E8EF] bg-white p-3 shadow-xl dark:border-white/10 dark:bg-[#1C2230]" onClick={(event) => event.stopPropagation()}>
+      <button type="button" className="fixed inset-0 z-[55] cursor-default" aria-label="Close" onClick={onClose} />
+      <div className="paper fixed bottom-3 left-4 z-[60] w-72 max-w-[calc(100vw-2rem)] border border-[var(--ink)] p-3 shadow-[6px_6px_0_rgba(28,26,22,0.12)] md:left-[14.75rem]" onClick={(event) => event.stopPropagation()}>
         <div className="mb-2 flex items-center gap-3 px-2 py-1">
-          <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#EDE9FE] text-xs font-semibold text-[#6D5EF6]">
+          <span className="display flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-[var(--ink)] text-sm">
             {initials}
           </span>
           <div className="min-w-0">
             <div className="text-sm font-semibold">{name}</div>
-            <div className="text-xs text-[#6B7280]">
+            <div className="text-xs text-[var(--quiet)]">
               {me?.user.email} · <span className="capitalize">{me?.user.role}</span>
             </div>
           </div>
         </div>
-        <Link href="/settings" onClick={onClose} className="mt-1 flex items-center gap-3 rounded-lg px-2 py-2.5 text-sm text-[#1F2430] hover:bg-[#F4F6FA]">
-          <SlidersHorizontal className="h-4 w-4 text-[#6B7280]" /> Settings
+        <Link href="/settings" onClick={onClose} className="mt-1 flex items-center gap-3 border-t border-[var(--rule)] px-2 py-2.5 text-sm hover:text-[var(--signal)]">
+          <SlidersHorizontal className="h-4 w-4" strokeWidth={1.5} /> Settings
         </Link>
         <button
           type="button"
-          className="flex w-full items-center gap-3 rounded-lg px-2 py-2.5 text-sm text-[#E5484D] hover:bg-[#F4F6FA]"
+          className="flex w-full items-center gap-3 border-t border-[var(--rule)] px-2 py-2.5 text-sm text-[var(--bad)]"
           onClick={() => {
             void api("logout", { method: "POST" }).finally(() => {
               window.localStorage.removeItem("ops-login");

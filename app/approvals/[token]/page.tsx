@@ -48,7 +48,7 @@ export default function EmailApprovalPage() {
 
   return (
     <div className="flex flex-1 items-center justify-center p-6">
-      <div className="w-full max-w-lg rounded-2xl border border-[#E3E7EE] bg-white p-6">
+      <div className="w-full max-w-lg rounded-[3px] border border-[var(--rule)] bg-[color-mix(in_srgb,var(--paper)_55%,white)] p-6">
         <h1 className="mb-2 text-lg font-semibold">Approval</h1>
         {state === "loading" && <SproutsBars />}
         {related.workflow && (
@@ -59,13 +59,13 @@ export default function EmailApprovalPage() {
             {related.jobs && <div>Jobs: {related.jobs}</div>}
           </dl>
         )}
-        {detail && <p className="mb-3 text-sm text-[#6B7280]">{detail}</p>}
+        {detail && <p className="mb-3 text-sm text-[var(--quiet)]">{detail}</p>}
         {state === "ready" && (
           <div className="flex justify-end gap-2">
             <Button variant="outline" onClick={() => void decide("reject")}>
               Reject
             </Button>
-            <Button className="bg-[#6D5EF6]" onClick={() => void decide("approve")}>
+            <Button className="bg-[var(--ink)]" onClick={() => void decide("approve")}>
               Approve and start
             </Button>
           </div>

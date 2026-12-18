@@ -1,12 +1,40 @@
 "use client";
 
-import { Suspense, useEffect, useState } from "react";
+import { Suspense, useEffect, useState, type ReactNode } from "react";
 import { useSearchParams, useRouter } from "next/navigation";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Badge } from "@/components/ui/badge";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { ArrowUpRight, Pencil, Trash2 } from "lucide-react";
+import {
+  ArrowUpRight,
+  Check,
+  Lock,
+  LogOut,
+  MessageSquare,
+  Bell,
+  BrainCircuit,
+  Cloud,
+  GitBranch,
+  KeyRound,
+  Mail,
+  Pencil,
+  Plug,
+  Plus,
+  Radio,
+  Ruler,
+  Settings as SettingsIcon,
+  ShieldCheck,
+  Trash2,
+  User,
+  Users,
+  Workflow,
+  Activity,
+  BarChart3,
+  FileText,
+  Container,
+  type LucideIcon,
+} from "lucide-react";
+import { Card, EmptyState, INK, MOTION, MUTED, Monogram, Pill, type PillTone } from "@/components/ui/page-kit";
 import { useMe } from "@/lib/me-context";
 import { toast } from "sonner";
 import type { LlmSettings } from "@/lib/llm/hosted";
@@ -17,16 +45,45 @@ type Connector = { id: string; name: string; type: string; status: string; lastT
 type Operator = { id: string; email: string; name: string; username?: string; role: string; passwordSet: boolean; created_at?: string };
 type MailRow = { id: string; to_email: string; subject: string; status: string; created_at?: string };
 
-const TABS = [
-  { id: "account", label: "Profile" },
-  { id: "password", label: "Change password" },
-  { id: "users", label: "Users", admin: true },
-  { id: "integration", label: "Integrations", admin: true },
-  { id: "standards", label: "Standards", admin: true },
-  { id: "control", label: "AI model", admin: true },
-  { id: "notification", label: "Notifications" },
-  { id: "email", label: "Email", admin: true },
+const TABS: { id: string; label: string; hint: string; icon: LucideIcon; admin?: boolean }[] = [
+  { id: "account", label: "Profile", hint: "Your name and role", icon: User },
+  { id: "password", label: "Change password", hint: "Sign-in password", icon: KeyRound },
+  { id: "users", label: "Users", hint: "Operators and roles", icon: Users, admin: true },
+  { id: "integration", label: "Integrations", hint: "Jenkins, Grafana, Azure…", icon: Plug, admin: true },
+  { id: "standards", label: "Standards", hint: "Release defaults", icon: Ruler, admin: true },
+  { id: "control", label: "AI model", hint: "Which model answers", icon: BrainCircuit, admin: true },
+  { id: "notification", label: "Notifications", hint: "Mail and in-app", icon: Bell },
+  { id: "email", label: "Email", hint: "Outgoing mail queue", icon: Mail, admin: true },
 ];
+
+/** One settings section: icon, title and helper text on the left, the main action on the right. */
+function Panel({ icon: Icon, title, description, actions, children }: { icon: LucideIcon; title: string; description?: ReactNode; actions?: ReactNode; children?: ReactNode }) {
+  return (
+    <section>
+      <div className="flex flex-wrap items-end justify-between gap-3 border-b border-[var(--ink)] pb-3">
+        <div className="min-w-0">
+          <h2 className={`display flex items-center gap-2 text-[1.5rem] leading-tight font-[440] ${INK}`}>
+            <Icon className="h-4 w-4 text-[var(--quiet)]" strokeWidth={1.5} />
+            {title}
+          </h2>
+          {description ? <p className={`mt-1 max-w-xl text-[13.5px] leading-6 ${MUTED}`}>{description}</p> : null}
+        </div>
+        {actions ? <div className="flex shrink-0 flex-wrap items-center gap-2">{actions}</div> : null}
+      </div>
+      {children ? <div className="py-5">{children}</div> : null}
+    </section>
+  );
+}
+
+const GRADIENT_BUTTON = "rounded-[3px] bg-[var(--ink)] text-[var(--paper)] hover:bg-[color-mix(in_srgb,var(--ink)_86%,var(--signal))]";
+
+function statusTone(status?: string): PillTone {
+  const value = (status || "").toLowerCase();
+  if (/live|connected|ok|online|ready|configured/.test(value)) return "ok";
+  if (/offline|error|fail|down/.test(value)) return "bad";
+  if (/partial|degraded|pending|unknown/.test(value)) return "warn";
+  return "muted";
+}
 
 export default function SettingsPage() {
   return (
@@ -50,65 +107,208 @@ function SettingsBody() {
   const tabs = TABS.filter((t) => !t.admin || role === "admin");
   const tab = tabs.some((t) => t.id === search.get("tab")) ? search.get("tab")! : "account";
 
+  const current = tabs.find((t) => t.id === tab) || tabs[0];
+
   return (
-    <div className="h-full overflow-auto bg-[#F7F8FB] dark:bg-transparent">
-      {/* Center the settings block so both sides keep the same gap. */}
-      <div className="mx-auto flex w-full max-w-5xl gap-10 px-8 py-10">
-        <aside className="w-44 shrink-0">
-          <h1 className="text-[22px] font-semibold tracking-tight">Settings</h1>
-          <p className="mb-6 mt-1 text-sm text-[#6B7280] dark:text-[#A7ADB8]">Only the tabs you need.</p>
-          {tabs.map((t) => (
-            <button
-              key={t.id}
-              type="button"
-              onClick={() => router.replace(`/settings?tab=${t.id}`)}
-              className={`mb-1 w-full rounded-lg px-3 py-2 text-left text-sm ${
-                tab === t.id
-                  ? "bg-[#EDE9FE] text-[#1F2430] dark:bg-[#6D5EF6] dark:text-white"
-                  : "text-[#1F2430] hover:bg-white dark:text-[#E8EAF2] dark:hover:bg-white/10"
-              }`}
-            >
-              {t.label}
-            </button>
-          ))}
-        </aside>
-        <div className="min-w-0 flex-1">
-          {tab === "account" && <AccountPanel />}
-          {tab === "password" && <PasswordPanel />}
-          {tab === "users" && <UsersPanel />}
-          {tab === "notification" && <NotificationPrefs />}
-          {tab === "integration" && <IntegrationPanel />}
-          {tab === "standards" && <StandardsPanel />}
-          {tab === "control" && <ControlPanel kill={Boolean(me?.kill_switch)} live={Boolean(me?.live_writes)} refresh={refresh} />}
-          {tab === "email" && <EmailPanel />}
+    <div className="paper h-full overflow-auto">
+      <div className="mx-auto w-full max-w-6xl px-6 pt-10 pb-16 lg:px-10">
+        <header className="mb-10 border-b border-[var(--ink)] pb-5">
+          <p className="smallcaps">Housekeeping</p>
+          <h1 className={`display mt-2 text-[2.6rem] leading-[1.02] font-[420] ${INK}`}>Settings</h1>
+          <p className={`mt-3 text-[15px] ${MUTED}`}>Manage your account, the people on this console and the sources it reads.</p>
+        </header>
+        <div className="grid items-start gap-8 lg:grid-cols-[15rem_minmax(0,1fr)]">
+          <nav aria-label="Settings sections" className="lg:sticky lg:top-6">
+            {[
+              { label: "Account", ids: ["account", "password", "notification"] },
+              { label: "Workspace", ids: ["users", "integration", "standards", "control", "email"] },
+            ].map((group) => {
+              const items = tabs.filter((t) => group.ids.includes(t.id));
+              if (!items.length) return null;
+              return (
+                <div key={group.label} className="mb-6">
+                  <p className="smallcaps mb-1 border-b border-[var(--rule)] pb-1">{group.label}</p>
+                  {items.map((t) => {
+                    const active = tab === t.id;
+                    const Icon = t.icon;
+                    return (
+                      <button
+                        key={t.id}
+                        type="button"
+                        aria-current={active ? "page" : undefined}
+                        onClick={() => router.replace(`/settings?tab=${t.id}`)}
+                        className={`${MOTION} relative flex h-8 w-full items-center gap-2.5 text-left text-[14.5px] ${
+                          active ? "font-semibold text-[var(--ink)] underline decoration-1 underline-offset-[5px]" : "text-[var(--quiet)] hover:text-[var(--ink)]"
+                        }`}
+                      >
+                                                <Icon className="h-3.5 w-3.5 shrink-0 text-[var(--quiet)]" strokeWidth={1.5} />
+                        <span className="flex-1 truncate">{t.label}</span>
+                        {t.admin ? <ShieldCheck className="h-3 w-3 shrink-0 text-[var(--quiet)]/60" strokeWidth={1.5} aria-label="Admin only" /> : null}
+                      </button>
+                    );
+                  })}
+                </div>
+              );
+            })}
+          </nav>
+          <main className="min-w-0 space-y-6" aria-label={current?.label}>
+            {tab === "account" && <AccountPanel />}
+            {tab === "password" && <PasswordPanel />}
+            {tab === "users" && <UsersPanel />}
+            {tab === "notification" && <NotificationPrefs />}
+            {tab === "integration" && <IntegrationPanel />}
+            {tab === "standards" && <StandardsPanel />}
+            {tab === "control" && <ControlPanel kill={Boolean(me?.kill_switch)} live={Boolean(me?.live_writes)} refresh={refresh} />}
+            {tab === "email" && <EmailPanel />}
+          </main>
         </div>
       </div>
     </div>
   );
 }
 
+
 function AccountPanel() {
   const { me } = useMe();
-  return (
-    <section className="rounded-2xl border border-[#E3E7EE] bg-white text-[#1F2430] dark:border-white/10 dark:bg-[#1C2230] dark:text-[#F4F5F7] p-5">
-      <h1 className="text-sm font-semibold">Account information</h1>
-      <p className="mb-4 text-xs text-[#6B7280]">Update your basic information. Role comes from the operator directory.</p>
-      <div className="grid gap-3 md:grid-cols-2">
-        <Field label="Name" value={me?.user.name || ""} />
-        <Field label="Company" value="SproutsAI" />
-        <Field label="Email" value={me?.user.email || ""} />
-        <Field label="Role" value={me?.user.role || ""} />
-      </div>
-    </section>
-  );
-}
+  const router = useRouter();
+  const name = me?.user.name || "Operator";
+  const email = me?.user.email || "";
+  const role = me?.user.role || "member";
+  const admin = role === "admin";
+  const initials =
+    name
+      .split(/\s+/)
+      .filter(Boolean)
+      .map((part) => part[0])
+      .join("")
+      .slice(0, 2)
+      .toUpperCase() || "OP";
+  const [stats, setStats] = useState<{ chats?: number; runs?: number; succeeded?: number }>({});
+  const [signingOut, setSigningOut] = useState(false);
 
-function Field({ label, value }: { label: string; value: string }) {
+  useEffect(() => {
+    // Counts come from the console's own lists. A list that does not answer leaves its tile out.
+    let gone = false;
+    void Promise.all([
+      api("chats").then((r) => (r.ok ? r.json() : null)).catch(() => null),
+      api("runs").then((r) => (r.ok ? r.json() : null)).catch(() => null),
+    ]).then(([chats, runs]) => {
+      if (gone) return;
+      const mine = Array.isArray(runs?.runs) ? (runs.runs as { requested_by?: string; state?: string }[]).filter((run) => !me?.user.id || run.requested_by === me.user.id) : null;
+      setStats({
+        chats: Array.isArray(chats?.chats) ? chats.chats.length : undefined,
+        runs: mine ? mine.length : undefined,
+        succeeded: mine ? mine.filter((run) => run.state === "succeeded").length : undefined,
+      });
+    });
+    return () => {
+      gone = true;
+    };
+  }, [me?.user.id]);
+
+  const tiles = [
+    { icon: MessageSquare, label: "Chats", value: stats.chats },
+    { icon: Workflow, label: "Your runs", value: stats.runs },
+    { icon: Check, label: "Succeeded", value: stats.succeeded },
+    ...(admin && me?.pending_approvals != null ? [{ icon: ShieldCheck, label: "Awaiting approval", value: me.pending_approvals }] : []),
+  ].filter((tile) => tile.value != null);
+
   return (
-    <label className="text-xs text-[#6B7280]">
-      {label}
-      <Input className="mt-1" value={value} readOnly />
-    </label>
+    <>
+      {/* Identity */}
+      <Card className="p-6">
+        <div className="flex flex-wrap items-center gap-5">
+          <span className="rounded-full border border-[var(--ink)] p-[3px]">
+            <span className="display flex h-16 w-16 items-center justify-center rounded-full border border-[var(--ink)] text-2xl">{initials}</span>
+          </span>
+          <div className="min-w-0 flex-1">
+            <p className={`display truncate text-[1.75rem] leading-tight ${INK}`}>{name}</p>
+            <p className={`truncate text-sm ${MUTED}`}>{email}</p>
+            <div className="mt-2 flex flex-wrap gap-1.5">
+              <Pill tone={admin ? "violet" : "muted"}>
+                <ShieldCheck className="h-3 w-3" /> {admin ? "Admin" : "Member"}
+              </Pill>
+              <Pill tone="muted">SproutsAI</Pill>
+            </div>
+          </div>
+          {admin ? (
+            <Button variant="outline" size="sm" className="rounded-lg bg-[color-mix(in_srgb,var(--paper)_55%,white)] dark:bg-transparent" onClick={() => router.replace("/settings?tab=users")}>
+              <Pencil className="mr-1.5 h-3.5 w-3.5" /> Edit in Users
+            </Button>
+          ) : null}
+        </div>
+      </Card>
+
+      {tiles.length ? (
+        <div className={`grid gap-y-5 border-y border-[var(--rule)] py-5 sm:grid-cols-2 sm:divide-x sm:divide-[var(--rule)] [&>*]:sm:pl-5 [&>*:first-child]:sm:pl-0 ${tiles.length >= 4 ? "xl:grid-cols-4" : "xl:grid-cols-3"}`}>
+          {tiles.map((tile) => (
+            <div key={tile.label}>
+              <p className="smallcaps">{tile.label}</p>
+              <p className={`figure mt-1 text-[2.2rem] leading-none ${INK}`}>{tile.value}</p>
+            </div>
+          ))}
+        </div>
+      ) : null}
+
+      <div className="grid items-start gap-6 xl:grid-cols-[minmax(0,1fr)_19rem]">
+        {/* Account information */}
+        <Panel icon={User} title="Account information" description="These come from the operator directory. An admin changes them under Users.">
+          <dl className="grid gap-x-6 gap-y-5 sm:grid-cols-2">
+            {[
+              { label: "Name", value: name },
+              { label: "Company", value: "SproutsAI" },
+              { label: "Email", value: email },
+              { label: "Role", value: admin ? "Admin" : "Member" },
+            ].map((row) => (
+              <div key={row.label}>
+                <dt className="text-xs font-medium text-[var(--quiet)] dark:text-[var(--quiet)]">{row.label}</dt>
+                <dd className={`mt-1.5 flex items-center gap-2 text-sm ${INK}`}>
+                  <span className="truncate">{row.value || "—"}</span>
+                  <Lock className="h-3 w-3 shrink-0 text-[#CBD5E1]" aria-label="Managed by an admin" />
+                </dd>
+              </div>
+            ))}
+          </dl>
+          <p className={`mt-5 flex items-center gap-1.5 text-xs ${MUTED}`}>
+            <Lock className="h-3 w-3" /> Managed by an admin
+          </p>
+        </Panel>
+
+        {/* Session */}
+        <Card className="p-5">
+          <h3 className={`text-sm font-semibold ${INK}`}>Session</h3>
+          <div className="mt-3 flex items-center gap-2.5">
+            <span className="relative flex h-2.5 w-2.5">
+              <span className="absolute inline-flex h-full w-full rounded-full bg-[#22C55E] opacity-50 motion-safe:animate-ping" />
+              <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-[#22C55E]" />
+            </span>
+            <p className={`min-w-0 truncate text-sm ${INK}`}>Signed in as {email || name}</p>
+          </div>
+          <p className={`mt-1 pl-5 text-xs ${MUTED}`}>This browser. The session ends when you sign out.</p>
+          <div className="mt-4 space-y-2">
+            <Button variant="outline" size="sm" className="w-full justify-start rounded-lg bg-[color-mix(in_srgb,var(--paper)_55%,white)] dark:bg-transparent" onClick={() => router.replace("/settings?tab=password")}>
+              <KeyRound className="mr-2 h-3.5 w-3.5" /> Change password
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={signingOut}
+              className="w-full justify-start rounded-lg bg-[color-mix(in_srgb,var(--paper)_55%,white)] text-[var(--bad)] dark:bg-transparent hover:bg-red-50 hover:text-[var(--bad)] dark:hover:bg-red-500/10"
+              onClick={() => {
+                setSigningOut(true);
+                void api("logout", { method: "POST" }).finally(() => {
+                  window.localStorage.removeItem("ops-login");
+                  // A full reload clears the signed-in shell state.
+                  window.location.replace("/");
+                });
+              }}
+            >
+              <LogOut className="mr-2 h-3.5 w-3.5" /> {signingOut ? "Signing out…" : "Sign out"}
+            </Button>
+          </div>
+        </Card>
+      </div>
+    </>
   );
 }
 
@@ -128,15 +328,32 @@ function PasswordPanel() {
     setPassword("");
     toast.success("Password updated for this directory account.");
   }
+  const strength = password.length === 0 ? 0 : password.length < 8 ? 1 : password.length < 12 ? 2 : 3;
   return (
-    <section className="max-w-md rounded-2xl border border-[#E3E7EE] bg-white text-[#1F2430] dark:border-white/10 dark:bg-[#1C2230] dark:text-[#F4F5F7] p-5">
-      <h1 className="text-sm font-semibold">Change password</h1>
-      <p className="mb-3 text-xs text-[#6B7280]">This replaces the password for the account you signed in with. It is stored as a hash.</p>
-      <Input type="password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="At least 8 characters" />
-      <Button className="mt-3 bg-[#6D5EF6]" disabled={password.length < 8} onClick={() => void save()}>
-        Save password
-      </Button>
-    </section>
+    <Panel
+      icon={KeyRound}
+      title="Change password"
+      description="This replaces the password for the account you signed in with. It is stored as a hash."
+      actions={
+        <Button className={GRADIENT_BUTTON} disabled={password.length < 8} onClick={() => void save()}>
+          Save password
+        </Button>
+      }
+    >
+      <label className={`block max-w-md text-xs font-medium ${MUTED}`}>
+        New password
+        <Input className="mt-1.5 h-10 rounded-[3px]" type="password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="At least 8 characters" />
+      </label>
+      <div className="mt-3 flex max-w-md items-center gap-2" aria-hidden>
+        {[1, 2, 3].map((step) => (
+          <span
+            key={step}
+            className={`h-1.5 flex-1 rounded-full ${strength >= step ? (strength === 1 ? "bg-[#F59E0B]" : strength === 2 ? "bg-[var(--ink)]" : "bg-[#22C55E]") : "bg-[#E5E7EB] dark:bg-white/10"}`}
+          />
+        ))}
+        <span className={`w-16 text-right text-[11px] ${MUTED}`}>{["", "too short", "good", "strong"][strength]}</span>
+      </div>
+    </Panel>
   );
 }
 
@@ -220,39 +437,64 @@ function UsersPanel() {
 
   return (
     <div>
-      <div className="mb-4 flex flex-wrap items-end justify-between gap-3">
-        <div>
-          <h1 className="text-sm font-semibold">Users</h1>
-          <p className="text-xs text-[#6B7280]">Every account is listed here. An admin can change the name, username, email, password, and role.</p>
-        </div>
-        <Button className="bg-[#6D5EF6]" onClick={() => setCreating(true)}>
-          Create user
-        </Button>
-      </div>
-      <div className="overflow-hidden rounded-2xl border border-[#E3E7EE] bg-white text-[#1F2430] dark:border-white/10 dark:bg-[#1C2230] dark:text-[#F4F5F7]">
-        {rows.map((r) => (
-          <div key={r.id} className="flex items-start gap-3 border-b border-[#F3F4F6] px-4 py-3 last:border-0">
-            {/* Name, role, and sign-in fields stay on one row so edit is always in view. */}
-            <div className="min-w-0 flex-1">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="font-medium">{r.name}</span>
-                <span className="rounded-full bg-[#EEF2FF] px-2 py-0.5 text-xs">{r.role}</span>
-                <span className="text-xs text-[#6B7280]">{r.passwordSet ? "Password set" : "No password"}</span>
-              </div>
-              <div className="mt-1 text-xs text-[#6B7280]">
-                {r.username || "No username"} · {r.email}
-                {r.created_at ? ` · joined ${r.created_at.slice(0, 10)}` : ""}
-              </div>
-            </div>
-            <button type="button" className="rounded-lg p-1 text-[#6D5EF6] hover:bg-[#F3F0FF]" aria-label={`Edit ${r.name}`} onClick={() => setEditing({ ...r })}>
-              <Pencil className="h-4 w-4" />
-            </button>
-            <button type="button" className="rounded-lg p-1 text-[#E5484D] hover:bg-red-50" aria-label={`Delete ${r.name}`} onClick={() => void remove(r.id)}>
-              <Trash2 className="h-4 w-4" />
-            </button>
+      <Panel
+        icon={Users}
+        title="Users"
+        description="Every account is listed here. An admin can change the name, username, email, password, and role."
+        actions={
+          <Button className={GRADIENT_BUTTON} onClick={() => setCreating(true)}>
+            <Plus className="mr-1 h-4 w-4" /> Create user
+          </Button>
+        }
+      >
+        {rows.length === 0 ? (
+          <EmptyState icon={Users} title="No users yet" body="Create the first operator account to share approvals." />
+        ) : (
+          <div className="-mx-6 -my-5 overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="border-b border-[var(--rule)] text-left text-xs font-medium text-[var(--quiet)] dark:border-white/5 dark:text-[var(--quiet)]">
+                  <th className="px-6 py-2.5 font-medium">User</th>
+                  <th className="px-3 py-2.5 font-medium">Username</th>
+                  <th className="px-3 py-2.5 font-medium">Role</th>
+                  <th className="px-3 py-2.5 font-medium">Password</th>
+                  <th className="px-3 py-2.5 font-medium">Joined</th>
+                  <th className="px-6 py-2.5" aria-label="Actions" />
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#F1F3F7] dark:divide-white/5">
+                {rows.map((r) => (
+                  <tr key={r.id} className={`${MOTION} hover:bg-[#FAFAFC] dark:hover:bg-white/[0.02]`}>
+                    <td className="px-6 py-3">
+                      <div className="flex items-center gap-3">
+                        <Monogram name={r.name || r.email} size="sm" />
+                        <div className="min-w-0">
+                          <p className={`truncate font-medium ${INK}`}>{r.name}</p>
+                          <p className={`truncate text-xs ${MUTED}`}>{r.email}</p>
+                        </div>
+                      </div>
+                    </td>
+                    <td className={`px-3 py-3 ${MUTED}`}>{r.username || "—"}</td>
+                    <td className="px-3 py-3">
+                      <Pill tone={r.role === "admin" ? "violet" : "muted"}>{r.role}</Pill>
+                    </td>
+                    <td className="px-3 py-3">{r.passwordSet ? <span className={MUTED}>Set</span> : <Pill tone="warn">Not set</Pill>}</td>
+                    <td className={`px-3 py-3 tabular-nums ${MUTED}`}>{r.created_at ? r.created_at.slice(0, 10) : "—"}</td>
+                    <td className="px-6 py-3 text-right whitespace-nowrap">
+                      <button type="button" className="rounded-lg p-2 text-[var(--quiet)] hover:bg-[color-mix(in_srgb,var(--ink)_4%,transparent)] hover:text-[var(--signal)] dark:hover:bg-white/5" aria-label={`Edit ${r.name}`} onClick={() => setEditing({ ...r })}>
+                        <Pencil className="h-4 w-4" />
+                      </button>
+                      <button type="button" className="rounded-lg p-2 text-[var(--quiet)] hover:bg-red-50 hover:text-[var(--bad)] dark:hover:bg-red-500/10" aria-label={`Delete ${r.name}`} onClick={() => void remove(r.id)}>
+                        <Trash2 className="h-4 w-4" />
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           </div>
-        ))}
-      </div>
+        )}
+      </Panel>
       <Dialog open={creating} onOpenChange={(o) => { if (!o) closeCreate(); }}>
         <DialogContent>
           <DialogHeader>
@@ -260,26 +502,26 @@ function UsersPanel() {
             <DialogDescription>Name, username, email, role, and a password of at least 8 characters.</DialogDescription>
           </DialogHeader>
           <div className="grid gap-3">
-            <label className="grid gap-1 text-xs text-[#6B7280]">
+            <label className="grid gap-1 text-xs text-[var(--quiet)]">
               Name
               <Input aria-label="Name" value={name} onChange={(e) => setName(e.target.value)} />
             </label>
-            <label className="grid gap-1 text-xs text-[#6B7280]">
+            <label className="grid gap-1 text-xs text-[var(--quiet)]">
               Username
               <Input aria-label="Username" value={username} onChange={(e) => setUsername(e.target.value)} />
             </label>
-            <label className="grid gap-1 text-xs text-[#6B7280]">
+            <label className="grid gap-1 text-xs text-[var(--quiet)]">
               Email
               <Input aria-label="Email" type="email" value={email} onChange={(e) => setEmail(e.target.value)} />
             </label>
-            <label className="grid gap-1 text-xs text-[#6B7280]">
+            <label className="grid gap-1 text-xs text-[var(--quiet)]">
               Role
-              <select className="rounded-lg border border-[#E3E7EE] px-3 py-2 text-sm text-[#1F2430]" value={role} onChange={(e) => setRole(e.target.value as "admin" | "member")}>
+              <select className="rounded-lg border border-[var(--rule)] px-3 py-2 text-sm text-[var(--ink)]" value={role} onChange={(e) => setRole(e.target.value as "admin" | "member")}>
                 <option value="member">Member</option>
                 <option value="admin">Admin</option>
               </select>
             </label>
-            <label className="grid gap-1 text-xs text-[#6B7280]">
+            <label className="grid gap-1 text-xs text-[var(--quiet)]">
               Password
               <Input aria-label="Password" type="password" value={password} onChange={(e) => setPassword(e.target.value)} />
             </label>
@@ -288,7 +530,7 @@ function UsersPanel() {
             <Button variant="outline" onClick={closeCreate}>
               Cancel
             </Button>
-            <Button className="bg-[#6D5EF6]" onClick={() => void create()} disabled={!name || !username || !email || password.length < 8}>
+            <Button className="bg-[var(--ink)]" onClick={() => void create()} disabled={!name || !username || !email || password.length < 8}>
               Create user
             </Button>
           </DialogFooter>
@@ -314,7 +556,7 @@ function UsersPanel() {
               <Input aria-label="Username" value={editing.username || ""} onChange={(e) => setEditing({ ...editing, username: e.target.value })} />
               <Input aria-label="Email" value={editing.email} onChange={(e) => setEditing({ ...editing, email: e.target.value })} />
               <select
-                className="rounded-lg border border-[#E3E7EE] px-3 py-2 text-sm"
+                className="rounded-lg border border-[var(--rule)] px-3 py-2 text-sm"
                 value={editing.role}
                 onChange={(e) => setEditing({ ...editing, role: e.target.value })}
               >
@@ -333,7 +575,7 @@ function UsersPanel() {
             <Button variant="outline" onClick={() => setEditing(null)}>
               Cancel
             </Button>
-            <Button className="bg-[#6D5EF6]" onClick={() => void saveEdit()}>
+            <Button className="bg-[var(--ink)]" onClick={() => void saveEdit()}>
               Save
             </Button>
           </DialogFooter>
@@ -345,14 +587,25 @@ function UsersPanel() {
 
 function NotificationPrefs() {
   return (
-    <section className="rounded-2xl border border-[#E3E7EE] bg-white text-[#1F2430] dark:border-white/10 dark:bg-[#1C2230] dark:text-[#F4F5F7] p-5">
-      <h1 className="text-sm font-semibold">Notifications</h1>
-      <p className="mb-3 text-xs text-[#6B7280]">Approval mail and the in-app note go to admin accounts only. A service going down, and the other alerts, go to every operator.</p>
-      <div className="flex gap-2">
-        <Button variant="outline">Unmute all email</Button>
-        <Button variant="outline">Unmute all in app</Button>
+    <Panel icon={Bell} title="Notifications" description="Approval mail and the in-app note go to admin accounts only. A service going down, and the other alerts, go to every operator.">
+      <div className="grid gap-3 md:grid-cols-2">
+        {[
+          { icon: Mail, title: "Email", body: "Approvals, service-down alerts and run reports.", action: "Unmute all email" },
+          { icon: Bell, title: "In app", body: "The bell in the left rail and the Approvals page.", action: "Unmute all in app" },
+        ].map((row) => (
+          <div key={row.title} className="flex items-start gap-3 rounded-[3px] border border-[var(--rule)] bg-[#FAFAFC] p-4 dark:border-white/5 dark:bg-white/[0.02]">
+            <row.icon className="mt-0.5 h-4 w-4 shrink-0 text-[var(--signal)]" />
+            <div className="min-w-0 flex-1">
+              <p className={`text-sm font-medium ${INK}`}>{row.title}</p>
+              <p className={`mt-0.5 text-xs ${MUTED}`}>{row.body}</p>
+              <Button variant="outline" size="sm" className="mt-3 rounded-lg">
+                {row.action}
+              </Button>
+            </div>
+          </div>
+        ))}
       </div>
-    </section>
+    </Panel>
   );
 }
 
@@ -404,26 +657,45 @@ function IntegrationPanel() {
     { key: "acrName", label: "ACR name", connector: "azure", statusKey: "azure" },
   ];
   return (
-    <div className="space-y-3">
-      <p className="text-xs text-[#6B7280]">The connected URL is shown here. Tokens stay in App Secrets / Key Vault.</p>
-      <p className="text-xs text-[#6B7280]">The arrow opens that URL. The header counts a source when its URL or token is set, or when Test live gets an answer. VM host and Amaara are not in that count.</p>
+    <div className="space-y-4">
+      <Panel
+        icon={Plug}
+        title="Integrations"
+        description="The connected URL is shown here. Tokens stay in App Secrets / Key Vault. The header counts a source when its URL or token is set, or when Test connection gets an answer. VM host and Amaara are not in that count."
+        actions={
+          <Button className={GRADIENT_BUTTON} onClick={() => void save()}>
+            Save URLs
+          </Button>
+        }
+      />
+      <div className="grid gap-4 xl:grid-cols-2">
       {fields.map((f) => {
         const st = status[f.statusKey] || {};
         const connector = connectors.find((c) => c.id === f.connector);
         const href = /^https?:\/\//i.test(urls[f.key]) ? urls[f.key] : "";
+        const Icon = SOURCE_ICON[f.statusKey] || Plug;
         return (
-          <article key={f.key} className="rounded-2xl border border-[#E3E7EE] bg-white text-[#1F2430] dark:border-white/10 dark:bg-[#1C2230] dark:text-[#F4F5F7] p-4">
-            <div className="mb-2 flex items-center justify-between">
-              <h2 className="text-sm font-semibold">{f.label}</h2>
-              <div className="flex gap-2">
-                {st.urlSet && <Badge variant="outline">{f.key === "acrName" ? "Name set" : "URL set"}</Badge>}
-                {st.tokenSet && <Badge className="bg-[#ECFDF3] text-[#15803D]">Token set</Badge>}
-                {connector && <Badge variant="outline">{connector.status}</Badge>}
+          <Card key={f.key} lift className="flex flex-col p-5">
+            <div className="mb-3 flex items-start gap-3">
+              <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-[3px] bg-[color-mix(in_srgb,var(--ink)_4%,transparent)] text-[var(--signal)] dark:bg-[var(--ink)]/15 dark:text-[#C4B5FD]">
+                <Icon className="h-5 w-5" />
+              </span>
+              <div className="min-w-0 flex-1">
+                <h2 className={`text-sm font-semibold ${INK}`}>{f.label}</h2>
+                <div className="mt-1 flex flex-wrap gap-1.5">
+                  {connector ? (
+                    <Pill tone={statusTone(connector.status)} dot>
+                      {connector.status}
+                    </Pill>
+                  ) : null}
+                  {st.urlSet ? <Pill tone="info">{f.key === "acrName" ? "Name set" : "URL set"}</Pill> : <Pill tone="muted">Not set</Pill>}
+                  {st.tokenSet ? <Pill tone="ok">Token set</Pill> : null}
+                </div>
               </div>
             </div>
             <div className="flex items-center gap-2">
               <Input
-                className="flex-1"
+                className="h-10 flex-1 rounded-[3px]"
                 value={urls[f.key]}
                 onChange={(e) => setUrls({ ...urls, [f.key]: e.target.value })}
                 placeholder={f.key === "acrName" ? "registry name" : "https://…"}
@@ -434,23 +706,27 @@ function IntegrationPanel() {
                   target="_blank"
                   rel="noreferrer"
                   aria-label={`Open ${f.label}`}
-                  className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-[#E3E7EE] text-[#6D5EF6]"
+                  className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-[3px] border border-[var(--rule)] text-[var(--signal)] hover:bg-[color-mix(in_srgb,var(--ink)_4%,transparent)] dark:border-white/10 dark:hover:bg-white/5"
                 >
                   <ArrowUpRight className="h-4 w-4" />
                 </a>
               )}
             </div>
             {f.key === "acrName" && (
-              <p className="mt-2 text-xs text-[#6B7280]">Registry names from the Azure subscription. Test live checks that Azure sign-in.</p>
+              <p className={`mt-2 text-xs ${MUTED}`}>Registry names from the Azure subscription. Test connection checks that Azure sign-in.</p>
             )}
             {f.connector && (
-              <Button size="sm" variant="outline" className="mt-2" onClick={() => void probe(f.connector!)}>
-                Test live
-              </Button>
+              <div className="mt-auto flex items-center justify-between gap-2 pt-3">
+                <span className={`text-[11px] ${MUTED}`}>{connector?.lastTest ? `Last test ${connector.lastTest.slice(0, 16).replace("T", " ")}` : "Not tested yet"}</span>
+                <Button size="sm" variant="outline" className="rounded-lg bg-[color-mix(in_srgb,var(--paper)_55%,white)] dark:bg-transparent" onClick={() => void probe(f.connector!)}>
+                  <Radio className="mr-1 h-3.5 w-3.5" /> Test connection
+                </Button>
+              </div>
             )}
-          </article>
+          </Card>
         );
       })}
+      </div>
       <ConnectSource
         title="GitHub"
         oauthHref="/api/v1/oauth/github/start"
@@ -490,24 +766,38 @@ function IntegrationPanel() {
       ].map((extra) => {
         const connector = connectors.find((c) => c.id === extra.id);
         return (
-          <article key={extra.id} className="rounded-2xl border border-[#E3E7EE] bg-white text-[#1F2430] dark:border-white/10 dark:bg-[#1C2230] dark:text-[#F4F5F7] p-4">
-            <div className="mb-2 flex items-center justify-between">
-              <h2 className="text-sm font-semibold">{extra.label}</h2>
-              {connector && <Badge variant="outline">{connector.status}</Badge>}
+          <Card key={extra.id} className="flex items-start gap-3 p-5">
+            <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-[3px] bg-[#EFF6FF] text-[#2563EB] dark:bg-[#3B82F6]/15 dark:text-[#93C5FD]">
+              <Workflow className="h-5 w-5" />
+            </span>
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className={`text-sm font-semibold ${INK}`}>{extra.label}</h2>
+                {connector ? (
+                  <Pill tone={statusTone(connector.status)} dot>
+                    {connector.status}
+                  </Pill>
+                ) : null}
+              </div>
+              <p className={`mt-1 text-xs leading-5 ${MUTED}`}>{extra.note}</p>
             </div>
-            <p className="text-xs text-[#6B7280]">{extra.note}</p>
-            <Button size="sm" variant="outline" className="mt-2" onClick={() => void probe(extra.id)}>
-              Test live
+            <Button size="sm" variant="outline" className="shrink-0 rounded-lg bg-[color-mix(in_srgb,var(--paper)_55%,white)] dark:bg-transparent" onClick={() => void probe(extra.id)}>
+              <Radio className="mr-1 h-3.5 w-3.5" /> Test connection
             </Button>
-          </article>
+          </Card>
         );
       })}
-      <Button className="bg-[#6D5EF6]" onClick={() => void save()}>
-        Save URLs
-      </Button>
     </div>
   );
 }
+
+const SOURCE_ICON: Record<string, LucideIcon> = {
+  jenkins: Workflow,
+  grafana: BarChart3,
+  grafana_logs: FileText,
+  prometheus: Activity,
+  azure: Container,
+};
 
 function ConnectSource({
   title,
@@ -556,34 +846,41 @@ function ConnectSource({
     }
   }
   return (
-    <article className="rounded-2xl border border-[#E3E7EE] bg-white p-4 text-[#1F2430]">
-      <div className="mb-2 flex items-center justify-between gap-2">
-        <h2 className="text-sm font-semibold">{title}</h2>
-        <div className="flex gap-2">
-          {subscriptionMask && <Badge className="bg-[#ECFDF3] text-[#15803D]">Subscription set</Badge>}
-          {tokenSet && <Badge className="bg-[#ECFDF3] text-[#15803D]">Token set</Badge>}
+    <Card className="p-5">
+      <div className="mb-2 flex items-start gap-3">
+        <span className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-[3px] ${title === "GitHub" ? "bg-[color-mix(in_srgb,var(--ink)_4%,transparent)] text-[var(--ink)] dark:bg-white/10 dark:text-white" : "bg-[#EFF6FF] text-[#2563EB] dark:bg-[#3B82F6]/15 dark:text-[#93C5FD]"}`}>
+          {title === "GitHub" ? <GitBranch className="h-5 w-5" /> : <Cloud className="h-5 w-5" />}
+        </span>
+        <div className="min-w-0 flex-1">
+          <h2 className={`text-sm font-semibold ${INK}`}>{title}</h2>
+          <div className="mt-1 flex flex-wrap gap-1.5">
+            {subscriptionMask ? <Pill tone="ok">Subscription set</Pill> : null}
+            {tokenSet ? <Pill tone="ok">Token set</Pill> : <Pill tone="muted">No token</Pill>}
+            {oauthReady ? <Pill tone="info">Sign-in ready</Pill> : null}
+          </div>
+        </div>
+        <div className="flex shrink-0 flex-wrap items-center gap-2">
+          <a href={oauthHref} className={`rounded-lg px-3 py-1.5 text-sm font-medium ${GRADIENT_BUTTON}`}>
+            {oauthLabel}
+          </a>
+          <Button size="sm" variant="outline" className="rounded-lg bg-[color-mix(in_srgb,var(--paper)_55%,white)] dark:bg-transparent" onClick={onTest}>
+            <Radio className="mr-1 h-3.5 w-3.5" /> Test connection
+          </Button>
         </div>
       </div>
-      <p className="text-xs text-[#6B7280]">{note}</p>
-      <div className="mt-3 flex flex-wrap items-center gap-2">
-        <a href={oauthHref} className="rounded-lg bg-[#6D5EF6] px-3 py-1.5 text-sm text-white">
-          {oauthLabel}
-        </a>
-        <Button size="sm" variant="outline" onClick={onTest}>
-          Test live
-        </Button>
-      </div>
-      {!oauthReady && <p className="mt-2 text-xs text-[#6B7280]">Add the client id and secret in .env before the sign-in button can start.</p>}
+      <p className={`text-xs leading-5 ${MUTED}`}>{note}</p>
+      {!oauthReady && <p className={`mt-2 text-xs ${MUTED}`}>Add the client id and secret in .env before the sign-in button can start.</p>}
       {subscriptionMask && (
-        <label className="mt-3 block text-xs text-[#6B7280]">
+        <label className={`mt-3 block text-xs font-medium ${MUTED}`}>
           Subscription
           <Input className="mt-1" readOnly value={subscriptionMask} aria-label={`${title} subscription`} />
         </label>
       )}
-      <label className="mt-3 block text-xs text-[#6B7280]">
+      <label className={`mt-3 block text-xs font-medium ${MUTED}`}>
         {tokenLabel}
-        <div className="mt-1 flex flex-wrap gap-2">
+        <div className="mt-1.5 flex gap-2">
         <Input
+          className="h-9 flex-1 rounded-lg"
           type={shownToken === tokenMask && tokenMask ? "text" : "password"}
           value={shownToken}
           autoComplete="off"
@@ -608,12 +905,12 @@ function ConnectSource({
             setToken(next);
           }}
         />
-        <Button size="sm" variant="outline" disabled={!token.trim() || token === tokenMask} onClick={() => void save()}>
+        <Button size="sm" variant="outline" className="h-9 rounded-lg" disabled={!token.trim() || token === tokenMask} onClick={() => void save()}>
           Save token
         </Button>
         </div>
       </label>
-    </article>
+    </Card>
   );
 }
 
@@ -649,13 +946,21 @@ function StandardsPanel() {
   }
   if (!ready) return <SproutsBars />;
   return (
-    <section className="rounded-2xl border border-[#E3E7EE] bg-white p-5 text-[#1F2430] dark:border-white/10 dark:bg-[#1C2230] dark:text-[#F4F5F7]">
-      <h1 className="text-sm font-semibold">Standard values</h1>
-      <p className="mb-4 text-xs text-[#6B7280]">Patch releases use the branch saved here. Nothing is deployed from this page.</p>
-      <label className="text-xs text-[#6B7280]">
+    <Panel
+      icon={Ruler}
+      title="Standard values"
+      description="Patch releases use the branch saved here. Nothing is deployed from this page."
+      actions={
+        <Button className={GRADIENT_BUTTON} type="button" onClick={() => void save()}>
+          Save
+        </Button>
+      }
+    >
+      <label className={`block max-w-md text-xs font-medium ${MUTED}`}>
         Patch release branch
-        <Input className="mt-1" value={patchBranch} placeholder="release/1.2.3" onChange={(e) => setPatchBranch(e.target.value)} />
+        <Input className="mt-1.5 h-10 rounded-[3px] font-mono" value={patchBranch} placeholder="release/1.2.3" onChange={(e) => setPatchBranch(e.target.value)} />
       </label>
+      {extras.length ? <p className={`mt-5 mb-2 text-[11px] font-semibold uppercase tracking-wider ${MUTED}`}>Other values</p> : null}
       <div className="mt-4 space-y-2">
         {extras.map((row, index) => (
           <div key={index} className="flex gap-2">
@@ -678,23 +983,24 @@ function StandardsPanel() {
         ))}
       </div>
       <div className="mt-3 flex gap-2">
-        <Button size="sm" variant="outline" type="button" onClick={() => setExtras([...extras, { name: "", value: "" }])}>
-          Add a value
-        </Button>
-        <Button className="bg-[#6D5EF6]" type="button" onClick={() => void save()}>
-          Save
+        <Button size="sm" variant="outline" className="rounded-lg" type="button" onClick={() => setExtras([...extras, { name: "", value: "" }])}>
+          <Plus className="mr-1 h-3.5 w-3.5" /> Add a value
         </Button>
       </div>
-    </section>
+    </Panel>
   );
 }
 
 function ControlPanel({ refresh }: { kill: boolean; live: boolean; refresh: () => Promise<void> }) {
   const [llm, setLlm] = useState<LlmSettings | null>(null);
+  const [active, setActive] = useState<{ provider: string; model: string; where: string; fallback: string } | null>(null);
   useEffect(() => {
     api("settings/llm")
       .then((r) => r.json())
-      .then((d) => setLlm(d.llm));
+      .then((d) => {
+        setLlm(d.llm);
+        setActive(d.active || null);
+      });
     void refresh();
   }, [refresh]);
   async function saveMode(mode: "hosted" | "api_key") {
@@ -708,29 +1014,70 @@ function ControlPanel({ refresh }: { kill: boolean; live: boolean; refresh: () =
     toast.success(mode === "hosted" ? "Hosted LLM is on." : "Direct API key mode is on.");
   }
   return (
-    <section className="rounded-2xl border border-[#E3E7EE] bg-white text-[#1F2430] dark:border-white/10 dark:bg-[#1C2230] dark:text-[#F4F5F7] p-5">
-      <h2 className="text-sm font-semibold">LLM</h2>
-      <p className="mb-3 text-xs text-[#6B7280]">Hosted mode uses URL + model only. No token is sent. Writes are always live after confirmation.</p>
-      <div className="flex gap-2">
-        <Button variant={llm?.mode === "hosted" ? "default" : "outline"} className={llm?.mode === "hosted" ? "bg-[#6D5EF6]" : ""} onClick={() => void saveMode("hosted")}>
-          Hosted
-        </Button>
-        <Button variant={llm?.mode === "api_key" ? "default" : "outline"} className={llm?.mode === "api_key" ? "bg-[#6D5EF6]" : ""} onClick={() => void saveMode("api_key")}>
-          Direct API key
-        </Button>
-        <Button
-          variant="outline"
-          onClick={async () => {
-            const res = await api("settings/llm/test", { method: "POST" });
-            const data = await res.json();
-            if (!res.ok) toast.error(data.detail || "Failed");
-            else toast.success(data.preview);
-          }}
-        >
-          Test hosted call
-        </Button>
-      </div>
-    </section>
+    <>
+      <Card className="relative overflow-hidden p-6">
+        <p className={`text-[11px] font-semibold uppercase tracking-wider text-[var(--signal)]`}>Answering now</p>
+        <div className="mt-2 flex flex-wrap items-center gap-4">
+          <span className="flex h-12 w-12 items-center justify-center rounded-[3px] bg-[color-mix(in_srgb,var(--ink)_4%,transparent)] text-[var(--signal)] dark:bg-[var(--ink)]/15 dark:text-[#C4B5FD]">
+            <BrainCircuit className="h-6 w-6" />
+          </span>
+          <div className="min-w-0">
+            <p className={`truncate font-mono text-lg font-semibold ${INK}`}>{active?.model || "…"}</p>
+            <p className={`text-sm ${MUTED}`}>
+              {active?.provider || "Reading the model"}
+              {active?.where ? ` · ${active.where}` : ""}
+              {active?.fallback ? ` · falls back to ${active.fallback}` : ""}
+            </p>
+          </div>
+        </div>
+      </Card>
+      <Panel
+        icon={SettingsIcon}
+        title="LLM mode"
+        description="Hosted mode uses URL + model only. No token is sent. Writes are always live after confirmation."
+        actions={
+          <Button
+            variant="outline"
+            className="rounded-lg bg-[color-mix(in_srgb,var(--paper)_55%,white)] dark:bg-transparent"
+            onClick={async () => {
+              const res = await api("settings/llm/test", { method: "POST" });
+              const data = await res.json();
+              if (!res.ok) toast.error(data.detail || "Failed");
+              else toast.success(data.preview);
+            }}
+          >
+            <Radio className="mr-1 h-3.5 w-3.5" /> Test hosted call
+          </Button>
+        }
+      >
+        <div className="grid gap-3 md:grid-cols-2">
+          {[
+            { mode: "hosted" as const, title: "Hosted", body: "The configured model endpoint. No key leaves this console." },
+            { mode: "api_key" as const, title: "Direct API key", body: "Calls the provider with a key from App Secrets." },
+          ].map((option) => {
+            const on = llm?.mode === option.mode;
+            return (
+              <button
+                key={option.mode}
+                type="button"
+                onClick={() => void saveMode(option.mode)}
+                className={`${MOTION} rounded-[3px] border p-4 text-left ${
+                  on
+                    ? "border-[var(--signal)] bg-[color-mix(in_srgb,var(--ink)_4%,transparent)]  dark:bg-[var(--ink)]/10"
+                    : "border-[var(--rule)] hover:border-[var(--rule)] dark:border-white/10"
+                }`}
+              >
+                <span className="flex items-center justify-between">
+                  <span className={`text-sm font-semibold ${INK}`}>{option.title}</span>
+                  <span className={`h-4 w-4 rounded-full border-2 ${on ? "border-[var(--signal)] bg-[var(--ink)] " : "border-[#D1D5DB]"}`} />
+                </span>
+                <span className={`mt-1 block text-xs ${MUTED}`}>{option.body}</span>
+              </button>
+            );
+          })}
+        </div>
+      </Panel>
+    </>
   );
 }
 
@@ -742,21 +1089,32 @@ function EmailPanel() {
       .then((d) => setRows(d.emails || []));
   }, []);
   return (
-    <div>
-      <h1 className="mb-1 text-sm font-semibold">Email queue</h1>
-      <p className="mb-4 text-xs text-[#6B7280]">
-        Mail goes out through Amazon SES. The user and password come from Key Vault. Approval
-        mail goes only to admin addresses. Service-down mail goes to every operator. Each approval mail includes the plan.
-      </p>
-      {rows.map((r) => (
-        <article key={r.id} className="mb-2 rounded-xl border border-[#E3E7EE] bg-white p-3 text-sm text-[#1F2430] dark:border-white/10 dark:bg-[#1C2230] dark:text-[#F4F5F7]">
-          <div className="font-medium">{r.subject}</div>
-          <div className="text-xs text-[#6B7280]">
-            {r.to_email} · {r.status}
-          </div>
-        </article>
-      ))}
-      {rows.length === 0 && <p className="text-sm text-[#6B7280]">No mail yet.</p>}
-    </div>
+    <Panel
+      icon={Mail}
+      title="Email queue"
+      description="Mail goes out through Amazon SES. The user and password come from Key Vault. Approval mail goes only to admin addresses. Service-down mail goes to every operator. Each approval mail includes the plan."
+    >
+      {rows.length === 0 ? (
+        <EmptyState icon={Mail} title="No mail yet" body="Approval requests and alerts will be listed here as they are sent." />
+      ) : (
+        <div className="-mx-6 -my-5 divide-y divide-[#F1F3F7] dark:divide-white/5">
+          {rows.map((r) => (
+            <div key={r.id} className="flex items-center gap-3 px-6 py-3">
+              <Mail className="h-4 w-4 shrink-0 text-[var(--signal)]" />
+              <div className="min-w-0 flex-1">
+                <p className={`truncate text-sm font-medium ${INK}`}>{r.subject}</p>
+                <p className={`truncate text-xs ${MUTED}`}>
+                  {r.to_email}
+                  {r.created_at ? ` · ${r.created_at.slice(0, 16).replace("T", " ")}` : ""}
+                </p>
+              </div>
+              <Pill tone={/sent|deliver/i.test(r.status) ? "ok" : /fail|error|bounce/i.test(r.status) ? "bad" : "warn"} dot>
+                {r.status}
+              </Pill>
+            </div>
+          ))}
+        </div>
+      )}
+    </Panel>
   );
 }

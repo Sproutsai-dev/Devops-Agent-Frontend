@@ -244,7 +244,7 @@ async function persistRun(runId: string) {
   }
 }
 
-async function hydrateRuns() {
+async function hydrateRuns(): Promise<boolean> {
   try {
     const rows = await find("runs");
     for (const row of rows) {
@@ -258,8 +258,29 @@ async function hydrateRuns() {
       if (payload?.events) store.events[runId] = payload.events;
       if (payload?.approvals) store.approvals[runId] = payload.approvals;
     }
+    return true;
+  } catch (err) {
+    console.warn("runs not loaded yet:", err instanceof Error ? err.message : err);
+    return false;
+  }
+}
+
+/** One run read from the store when it is not in memory, e.g. after the console restarted. */
+export async function loadRun(runId: string): Promise<boolean> {
+  if (globalStore.runs[runId]) return true;
+  try {
+    const rows = await find("runs", { run_id: runId });
+    const raw = rows[0]?.payload as unknown;
+    const payload = (typeof raw === "string" ? JSON.parse(raw) : raw) as { run?: Run; events?: Event[]; approvals?: Store["approvals"][string] } | undefined;
+    if (!payload?.run) return false;
+    store.runs[runId] = payload.run;
+    if (payload.events) store.events[runId] = payload.events;
+    if (payload.approvals) store.approvals[runId] = payload.approvals;
+    const n = Number(runId.split("-").pop());
+    if (Number.isFinite(n)) store.seq.R = Math.max(store.seq.R || 0, n);
+    return true;
   } catch {
-    // Table may not exist on first boot.
+    return false;
   }
 }
 
@@ -284,13 +305,15 @@ export async function ensureReady() {
     // Local first boot has no row yet.
   }
   if (!g.__opsHydrated) {
-    await import("../templates").then((m) => m.seedTemplates()).catch(() => undefined);
-    await hydrateRuns();
+    const loaded = await hydrateRuns();
     for (const id of Object.keys(store.runs)) {
       const n = Number(String(id).split("-").pop());
       if (Number.isFinite(n)) store.seq.R = Math.max(store.seq.R || 0, n);
     }
-    g.__opsHydrated = true;
+    if (loaded) {
+      await import("../templates").then((m) => m.seedTemplates()).catch(() => undefined);
+      g.__opsHydrated = true;
+    }
   }
   await hydrateNotifications();
   // Health and source probes every 3 minutes. startHealthWatch keeps a single timer.
@@ -1033,7 +1056,8 @@ async function runOneStep(run: Run, step: Step, onProgress?: (update: { summary:
   step.status = result.ok ? "succeeded" : "failed";
   step.summary = result.summary;
   if (!result.ok) recordStepFailure(run, step, result.summary, result.summary);
-  const trace = step.tool === "vm.ssh" ? result.summary : result.summary.length > 280 ? `${result.summary.slice(0, 240).trim()}…` : result.summary;
+  const readable = result.summary.replace(/<!--report:[a-z_]+ [\s\S]*?-->/g, "").replace(/^PDF report: \S+[ \t]*$/gm, "").trim();
+  const trace = step.tool === "vm.ssh" ? readable : readable.length > 280 ? `${readable.slice(0, 240).trim()}…` : readable;
   emit(run.run_id, "step.finished", { id: step.id, ok: result.ok, summary: trace });
   return result.ok;
 }

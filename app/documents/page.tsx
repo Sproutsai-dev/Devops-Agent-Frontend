@@ -26,16 +26,16 @@ export default function DocumentsPage() {
 
   return (
     <div className="flex h-full min-h-0">
-      <aside className="w-64 shrink-0 overflow-auto border-r border-[#E3E7EE] bg-white p-3">
+      <aside className="w-64 shrink-0 overflow-auto border-r border-[var(--rule)] bg-[color-mix(in_srgb,var(--paper)_55%,white)] p-3">
         <h1 className="mb-3 px-2 text-sm font-semibold">Documents</h1>
         {folders.map((f) => (
           <div key={f.id} className="mb-2">
             <button
               type="button"
-              className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-sm hover:bg-[#F4F6FA]"
+              className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-sm hover:bg-[color-mix(in_srgb,var(--ink)_4%,transparent)]"
               onClick={() => setOpen(open === f.id ? null : f.id)}
             >
-              <Folder className="h-4 w-4 text-[#6D5EF6]" />
+              <Folder className="h-4 w-4 text-[var(--signal)]" />
               {f.title}
             </button>
             {open === f.id &&
@@ -43,7 +43,7 @@ export default function DocumentsPage() {
                 <button
                   key={name}
                   type="button"
-                  className="flex w-full items-center gap-2 rounded-lg py-1 pr-2 pl-8 text-left text-xs hover:bg-[#F3F0FF]"
+                  className="flex w-full items-center gap-2 rounded-lg py-1 pr-2 pl-8 text-left text-xs hover:bg-[color-mix(in_srgb,var(--ink)_4%,transparent)]"
                   onClick={() => void openFile(f.id, name)}
                 >
                   <FileCode className="h-3.5 w-3.5" />

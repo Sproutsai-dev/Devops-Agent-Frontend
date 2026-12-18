@@ -64,7 +64,7 @@ export async function planFollowUp(
     .map((item) => item.name)
     .join(", ");
   const done = steps
-    .map((step) => `Step ${step.id} ${step.tool} ${JSON.stringify(step.args || {})} -> ${step.status || "not run"}: ${String(step.summary || "").slice(0, 1500)}`)
+    .map((step) => `Step ${step.id} ${step.tool} ${JSON.stringify(step.args || {})} -> ${step.status || "not run"}: ${String(step.summary || "").replace(/<!--report:[a-z_]+ [\s\S]*?-->/g, "").slice(0, 1500)}`)
     .join("\n");
   const content = [
     "You check whether the reads below answer the person's question. Reply with JSON only.",

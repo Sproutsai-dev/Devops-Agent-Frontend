@@ -1,7 +1,23 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { createElement, useEffect, useMemo, useState } from "react";
+import { Cpu, Database, Search, Server } from "lucide-react";
 import { api } from "@/lib/core";
+import {
+  EmptyState,
+  INK,
+  MOTION,
+  MUTED,
+  PageHeader,
+  PageShell,
+  Pill,
+  SectionHeading,
+  Segmented,
+  Skeleton,
+  StatRow,
+  StatTile,
+  relativeTime,
+} from "@/components/ui/page-kit";
 
 type Resource = { name: string; group: string; location: string };
 type Inventory = {
@@ -15,25 +31,118 @@ type Inventory = {
   machines: Resource[];
   other: number;
 };
-type Machine = { name: string; os: string; online: boolean; self: boolean };
-type Tagged = { id: string; pem: string; product: string; env: string; role: string; tags: string[]; pemPresent?: boolean };
+type Machine = {
+  name: string;
+  os: string;
+  online: boolean;
+  self: boolean;
+  ip?: string;
+  lastSeen?: string;
+  dns?: string;
+};
+type KeyState = "on_disk" | "missing" | "not_needed" | "not_mapped";
+type FleetMachine = {
+  id: string;
+  sources: ("azure" | "tailscale" | "config")[];
+  configured: boolean;
+  product: string;
+  env: string;
+  role: string;
+  tags: string[];
+  pem: string;
+  keyState: KeyState;
+  azure?: {
+    name: string;
+    group: string;
+    size: string;
+    power: string;
+    privateIp: string;
+    publicIp: string;
+    location: string;
+    os: string;
+  };
+  tailnet?: {
+    name: string;
+    dns: string;
+    ip: string;
+    os: string;
+    online: boolean;
+    lastSeen: string;
+  };
+};
+type TailState =
+  | "running"
+  | "stopped"
+  | "needs_login"
+  | "starting"
+  | "not_installed"
+  | "error";
+
+const norm = (value: string) => value.toLowerCase().replace(/[^a-z0-9]/g, "");
+
+function roleIcon(role: string, tags: string[]) {
+  const all = `${role} ${tags.join(" ")}`;
+  if (/db|database|mongo/i.test(all)) return Database;
+  if (/dgx|spark|gpu/i.test(all)) return Cpu;
+  if (/elastic|search|windows/i.test(all)) return Search;
+  return Server;
+}
+function roleLabel(role: string, tags: string[]) {
+  const all = `${role} ${tags.join(" ")}`;
+  if (/db|database/i.test(all)) return "db";
+  if (/dgx|spark|gpu/i.test(all)) return "gpu";
+  if (/elastic|windows/i.test(all)) return "elastic";
+  return role || "server";
+}
 
 export default function FleetPage() {
   const [azure, setAzure] = useState<Inventory | null>(null);
+  const [azureLoaded, setAzureLoaded] = useState(false);
   const [machines, setMachines] = useState<Machine[]>([]);
-  const [tagged, setTagged] = useState<Tagged[]>([]);
+  const [fleet, setFleet] = useState<FleetMachine[]>([]);
+  const [fleetNote, setFleetNote] = useState("");
+  const [tail, setTail] = useState<{
+    ok: boolean;
+    state?: TailState;
+    detail: string;
+  } | null>(null);
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState("");
+  const [filter, setFilter] = useState<
+    "all" | "prod" | "test" | "missing" | "new"
+  >("all");
+  const [peerFilter, setPeerFilter] = useState<"online" | "all">("online");
 
   useEffect(() => {
-    void api("azure/resources").then((r) => r.json()).then(setAzure).catch(() => setAzure(null));
+    void api("azure/resources")
+      .then((r) => r.json())
+      .then(setAzure)
+      .catch(() => setAzure(null))
+      .finally(() => setAzureLoaded(true));
     void api("fleet")
       .then((r) => r.json())
       .then((data) => {
         setMachines(data.machines || []);
-        setTagged(data.tagged || []);
+        setFleet(data.inventory?.machines || []);
+        setFleetNote(
+          data.inventory?.azure && !data.inventory.azure.ok
+            ? data.inventory.azure.detail
+            : "",
+        );
+        setTail({
+          ok: Boolean(data.ok),
+          state: data.state,
+          detail: data.detail || "",
+        });
       })
-      .catch(() => setMachines([]));
+      .catch(() => {
+        setMachines([]);
+        setTail({
+          ok: false,
+          state: "error",
+          detail: "The fleet route did not answer.",
+        });
+      });
   }, []);
 
   async function ping(name: string) {
@@ -45,78 +154,701 @@ export default function FleetPage() {
       body: JSON.stringify({ name, action: "ping" }),
     });
     const data = await res.json().catch(() => ({}));
-    setNote(`${name}: ${data.detail || "No answer."}${data.output ? ` ${data.output}` : ""}`);
+    setNote(
+      `${name}: ${data.detail || "No answer."}${data.output ? ` ${data.output}` : ""}`,
+    );
     setBusy("");
   }
 
+  const peers = useMemo(() => machines.filter((m) => !m.self), [machines]);
+  const online = peers.filter((m) => m.online).length;
+  const running = tail?.state === "running" || (tail?.ok && !tail.state);
+  const missing = fleet.filter((m) => m.keyState === "missing");
+  const discovered = fleet.filter((m) => !m.configured);
+  const shownFleet = fleet.filter((m) =>
+    filter === "prod"
+      ? /prod/i.test(m.env)
+      : filter === "test"
+        ? /test|stag/i.test(m.env)
+        : filter === "missing"
+          ? m.keyState === "missing"
+          : filter === "new"
+            ? !m.configured
+            : true,
+  );
+  const shownPeers =
+    peerFilter === "online" && running ? peers.filter((p) => p.online) : peers;
+
+  const [active, setActive] = useState("");
+  const vmsRunning = fleet.filter((m) =>
+    /running/i.test(m.azure?.power || ""),
+  ).length;
+
   return (
-    <div className="flex-1 overflow-auto px-6 py-6">
-      <h1 className="mb-1 text-2xl font-semibold tracking-tight">Fleet</h1>
-      <p className="mb-5 max-w-3xl text-sm text-[#6B7280]">
-        Machines are reached through Tailscale, and a write is not sent until an admin approves it.
-      </p>
-
-      <section className="mb-6 rounded-2xl border border-[#E6E8EF] bg-white p-4">
-        <h2 className="text-sm font-semibold">Azure {azure?.subscription ? `· ${azure.subscription}` : ""}</h2>
-        <p className="mt-1 text-sm text-[#6B7280]">{azure?.detail || "Checking Azure…"}</p>
-        <div className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-          <Count label="Key vaults" items={azure?.vaults || []} />
-          <Count label="Registries" items={azure?.registries || []} />
-          <Count label="Storage" items={azure?.storage || []} />
-          <Count label="Virtual machines" items={azure?.machines || []} />
+    <PageShell
+      wide
+      header={
+        <PageHeader
+          wide
+          kicker="Infrastructure"
+          title="The fleet"
+          subtitle="Every machine the console can reach: Azure VMs, the servers on the tailnet, and the keys SSH uses. Nothing is changed on a machine until an admin approves it."
+        >
+          <StatRow>
+            <StatTile
+              label="Azure VMs"
+              value={azure?.machines?.length ?? 0}
+              hint={`${vmsRunning} running${azure?.subscription ? ` · ${azure.subscription}` : ""}`}
+              loading={!azureLoaded}
+            />
+            <StatTile
+              label="Machines"
+              value={fleet.length}
+              hint={
+                discovered.length
+                  ? `${discovered.length} found but not configured`
+                  : "all configured"
+              }
+              loading={!tail}
+            />
+            <StatTile
+              label="Tailscale"
+              value={running ? `${online}/${peers.length}` : tail ? "Off" : ""}
+              tone={running ? "green" : "rose"}
+              hint={
+                running
+                  ? "peers online"
+                  : tail?.state === "stopped"
+                    ? "stopped on this Mac"
+                    : tail?.state === "needs_login"
+                      ? "signed out"
+                      : "not reachable"
+              }
+              loading={!tail}
+            />
+            <StatTile
+              label="Missing keys"
+              value={missing.length}
+              tone={missing.length ? "amber" : "green"}
+              hint={
+                missing.length
+                  ? "PEM not in the creds folder"
+                  : "every keyed machine has its PEM"
+              }
+              loading={!tail}
+            />
+          </StatRow>
+        </PageHeader>
+      }
+    >
+      {/* The rack and the register: the same machines, drawn and listed. Hovering one lights the other. */}
+      <section className="mb-14 grid grid-cols-1 gap-12 [&>*]:min-w-0">
+        <div>
+          <p className="smallcaps mb-3">The rack</p>
+          <Rack
+            machines={fleet}
+            running={Boolean(running)}
+            active={active}
+            onActive={setActive}
+            loading={!tail}
+          />
+          <p className={`mt-4 max-w-2xl text-[13px] leading-6 ${MUTED}`}>
+            One slab per machine, grouped by where it lives. The lamp is its
+            state: green running or online, amber not reporting, grey switched
+            off or unknown.
+          </p>
         </div>
-      </section>
-
-      <section className="mb-6 rounded-2xl border border-[#E6E8EF] bg-white p-4">
-        <h2 className="text-sm font-semibold">PEM tags</h2>
-        <p className="mt-1 text-sm text-[#6B7280]">A question is matched to these tags, then SSH uses that PEM.</p>
-        <div className="mt-3 space-y-2">
-          {tagged.map((machine) => (
-            <div key={machine.id} className="rounded-xl border border-[#E6E8EF] px-3 py-2">
-              <div className="text-sm font-medium">{machine.id}</div>
-              <div className="text-xs text-[#6B7280]">
-                {machine.pem} · {machine.pemPresent ? "key on disk" : "key missing"} · {machine.tags.join(", ")}
-              </div>
+        <div className="min-w-0">
+          <SectionHeading
+            title="Register"
+            count={shownFleet.length}
+            hint={
+              fleetNote ||
+              "Live from Azure and Tailscale, with tags and keys from config."
+            }
+            right={
+              <Segmented
+                value={filter}
+                onChange={setFilter}
+                options={[
+                  { value: "all", label: "All", count: fleet.length },
+                  {
+                    value: "prod",
+                    label: "Prod",
+                    count: fleet.filter((m) => /prod/i.test(m.env)).length,
+                  },
+                  {
+                    value: "test",
+                    label: "Test",
+                    count: fleet.filter((m) => /test|stag/i.test(m.env)).length,
+                  },
+                  {
+                    value: "missing",
+                    label: "Missing key",
+                    count: missing.length,
+                  },
+                  ...(discovered.length
+                    ? [
+                        {
+                          value: "new" as const,
+                          label: "New",
+                          count: discovered.length,
+                        },
+                      ]
+                    : []),
+                ]}
+              />
+            }
+          />
+          {!tail ? (
+            <div className="space-y-3">
+              <Skeleton className="h-5 w-full" />
+              <Skeleton className="h-5 w-11/12" />
+              <Skeleton className="h-5 w-10/12" />
             </div>
-          ))}
-          {!tagged.length && <p className="text-sm text-[#6B7280]">No tagged machines loaded.</p>}
+          ) : shownFleet.length === 0 ? (
+            <EmptyState
+              title={
+                filter === "missing"
+                  ? "Every keyed machine has its PEM."
+                  : "No machines in this view."
+              }
+              body={
+                filter === "missing"
+                  ? "Machines reached over Tailscale need no key, so they never show here."
+                  : "Pick another filter. Azure VMs and tailnet servers appear here on their own."
+              }
+            />
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full min-w-[44rem] text-left text-[14px]">
+                <thead>
+                  <tr className="smallcaps">
+                    <th className="py-2 pr-4 font-semibold">Machine</th>
+                    <th className="py-2 pr-4 font-semibold">Kind</th>
+                    <th className="py-2 pr-4 font-semibold">Where</th>
+                    <th className="py-2 pr-4 font-semibold">Key</th>
+                    <th className="py-2 text-right font-semibold">State</th>
+                  </tr>
+                </thead>
+                <tbody className="reveal">
+                  {shownFleet.map((machine, index) => (
+                    <RegisterRow
+                      key={machine.id}
+                      index={index}
+                      machine={machine}
+                      running={Boolean(running)}
+                      active={active === machine.id}
+                      onActive={setActive}
+                    />
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
         </div>
       </section>
 
-      <section className="rounded-2xl border border-[#E6E8EF] bg-white p-4">
-        <h2 className="text-sm font-semibold">Tailscale</h2>
-        <div className="mt-3 space-y-2">
-          {machines.filter((machine) => !machine.self).map((machine) => (
-            <div key={`${machine.name}-${machine.os}`} className="flex items-center justify-between gap-3 rounded-xl border border-[#E6E8EF] px-3 py-2">
-              <div>
-                <div className="text-sm font-medium">{machine.name}</div>
-                <div className="text-xs text-[#6B7280]">{machine.os || "unknown"} · {machine.online ? "online" : "offline"}</div>
-              </div>
-              {machine.online && (
-                <button
-                  type="button"
-                  className="rounded-lg bg-[#6D5EF6] px-3 py-1.5 text-sm font-medium text-white disabled:opacity-50"
-                  disabled={busy === machine.name}
-                  onClick={() => void ping(machine.name)}
-                >
-                  {busy === machine.name ? "Checking…" : "Check"}
-                </button>
+      {/* Azure resources, set as a short index rather than tiles. */}
+      <section className="mb-14">
+        <SectionHeading
+          title={
+            azure?.subscription && /azure/i.test(azure.subscription)
+              ? azure.subscription
+              : `Azure${azure?.subscription ? `, ${azure.subscription}` : ""}`
+          }
+          hint={
+            azure?.detail ||
+            (azureLoaded ? "Azure did not answer." : "Checking Azure…")
+          }
+          right={
+            azure?.groups?.length ? (
+              <span className={`text-[13px] ${MUTED}`}>
+                {azure.groups.length} resource groups
+              </span>
+            ) : null
+          }
+        />
+        <div className="grid gap-x-10 gap-y-6 sm:grid-cols-2 xl:grid-cols-4">
+          <ResourceIndex
+            label="Key vaults"
+            items={azure?.vaults || []}
+            loading={!azureLoaded}
+          />
+          <ResourceIndex
+            label="Registries"
+            items={azure?.registries || []}
+            loading={!azureLoaded}
+          />
+          <ResourceIndex
+            label="Storage"
+            items={azure?.storage || []}
+            loading={!azureLoaded}
+          />
+          <ResourceIndex
+            label="Virtual machines"
+            items={azure?.machines || []}
+            loading={!azureLoaded}
+          />
+        </div>
+      </section>
+
+      {/* Tailscale */}
+      <section>
+        <SectionHeading
+          title="Tailscale network"
+          count={peers.length || undefined}
+          hint={
+            running
+              ? tail?.detail
+              : tail
+                ? "Last known peers, from this Mac's Tailscale client."
+                : "Reading the tailnet…"
+          }
+          right={
+            running && peers.length ? (
+              <Segmented
+                value={peerFilter}
+                onChange={setPeerFilter}
+                options={[
+                  { value: "online", label: "Online", count: online },
+                  { value: "all", label: "All", count: peers.length },
+                ]}
+              />
+            ) : null
+          }
+        />
+        {tail && !running ? (
+          <div className="mb-6 max-w-3xl border-l-2 border-[var(--bad)] py-1 pl-5">
+            <p className={`display text-lg ${INK}`}>
+              {tail.state === "stopped"
+                ? "Tailscale is stopped on this Mac."
+                : tail.state === "needs_login"
+                  ? "Tailscale is signed out."
+                  : tail.state === "not_installed"
+                    ? "The Tailscale CLI was not found."
+                    : tail.state === "starting"
+                      ? "Tailscale is starting."
+                      : "Tailscale did not answer."}
+            </p>
+            <p className={`mt-1 text-[14px] leading-7 ${MUTED}`}>
+              {tail.detail.split(/`([^`]+)`/).map((part, i) =>
+                i % 2 ? (
+                  <code
+                    key={i}
+                    className="font-mono text-[12.5px] text-[var(--ink)]"
+                  >
+                    {part}
+                  </code>
+                ) : (
+                  part
+                ),
               )}
-            </div>
-          ))}
-        </div>
-        {note && <p className="mt-3 text-sm text-[#6B7280]">{note}</p>}
+            </p>
+          </div>
+        ) : null}
+        {!tail ? (
+          <div className="space-y-3">
+            <Skeleton className="h-4 w-1/3" />
+            <Skeleton className="h-4 w-2/3" />
+          </div>
+        ) : shownPeers.length ? (
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[40rem] text-left text-[14px]">
+              <thead>
+                <tr className="smallcaps">
+                  <th className="py-2 pr-4 font-semibold">Peer</th>
+                  <th className="py-2 pr-4 font-semibold">Address</th>
+                  <th className="py-2 pr-4 font-semibold">System</th>
+                  <th className="py-2 pr-4 font-semibold">State</th>
+                  <th className="py-2 text-right font-semibold" />
+                </tr>
+              </thead>
+              <tbody>
+                {shownPeers.map((machine) => (
+                  <tr
+                    key={`${machine.name}-${machine.os}-${machine.dns}`}
+                    className={`${MOTION} border-t border-[var(--rule)] hover:bg-[color-mix(in_srgb,var(--ink)_3%,transparent)]`}
+                  >
+                    <td className="py-2.5 pr-4">
+                      <div className={`font-medium ${INK}`}>{machine.name}</div>
+                      {machine.dns &&
+                      norm(machine.dns.split(".")[0]) !== norm(machine.name) ? (
+                        <div className={`text-xs ${MUTED}`}>
+                          {machine.dns.split(".")[0]}
+                        </div>
+                      ) : null}
+                    </td>
+                    <td
+                      className={`py-2.5 pr-4 font-mono text-[12.5px] ${MUTED}`}
+                    >
+                      {machine.ip || "—"}
+                    </td>
+                    <td
+                      className={`py-2.5 pr-4 text-[13px] capitalize ${MUTED}`}
+                    >
+                      {machine.os || "unknown"}
+                    </td>
+                    <td className="py-2.5 pr-4">
+                      <div className="flex items-baseline gap-2">
+                        <Pill
+                          tone={
+                            machine.online ? "ok" : running ? "bad" : "muted"
+                          }
+                          dot
+                        >
+                          {machine.online
+                            ? "online"
+                            : running
+                              ? "offline"
+                              : "unknown"}
+                        </Pill>
+                        {!machine.online && machine.lastSeen ? (
+                          <span className={`text-xs ${MUTED}`}>
+                            seen {relativeTime(machine.lastSeen)}
+                          </span>
+                        ) : null}
+                      </div>
+                    </td>
+                    <td className="py-2.5 text-right">
+                      {machine.online ? (
+                        <button
+                          type="button"
+                          className="ink-link text-[13px] font-medium disabled:opacity-50"
+                          disabled={busy === machine.name}
+                          onClick={() => void ping(machine.name)}
+                        >
+                          {busy === machine.name ? "Checking…" : "Check →"}
+                        </button>
+                      ) : null}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        ) : (
+          <EmptyState
+            title="No machines on the tailnet."
+            body="When this Mac is connected to Tailscale, every peer appears here with its address and state."
+          />
+        )}
+        {note ? (
+          <p className="mt-4 border-l-2 border-[var(--signal)] pl-4 text-[14px]">
+            {note}
+          </p>
+        ) : null}
       </section>
+    </PageShell>
+  );
+}
+
+function ResourceIndex({
+  label,
+  items,
+  loading,
+}: {
+  label: string;
+  items: Resource[];
+  loading: boolean;
+}) {
+  const [all, setAll] = useState(false);
+  const limit = 6;
+  const shown = all ? items : items.slice(0, limit);
+  return (
+    <div className="border-t border-[var(--ink)] pt-3">
+      <div className="flex items-baseline justify-between">
+        <p className={`text-[14px] font-semibold ${INK}`}>{label}</p>
+        {loading ? (
+          <Skeleton className="h-6 w-8" />
+        ) : (
+          <span className="figure text-3xl leading-none">{items.length}</span>
+        )}
+      </div>
+      <ul className={`mt-3 space-y-1 text-[13px] ${MUTED}`}>
+        {loading ? (
+          <li>
+            <Skeleton className="h-3.5 w-24" />
+          </li>
+        ) : items.length === 0 ? (
+          <li className="italic">None visible</li>
+        ) : (
+          shown.map((item) => (
+            <li
+              key={`${item.group}-${item.name}`}
+              className="truncate font-mono text-[12.5px]"
+              title={`${item.name} · ${item.group}${item.location ? ` · ${item.location}` : ""}`}
+            >
+              {item.name}
+            </li>
+          ))
+        )}
+      </ul>
+      {!loading && items.length > limit ? (
+        <button
+          type="button"
+          onClick={() => setAll(!all)}
+          className="ink-link mt-2 text-[12.5px] font-medium"
+        >
+          {all ? "Show fewer" : `and ${items.length - limit} more`}
+        </button>
+      ) : null}
     </div>
   );
 }
 
-function Count({ label, items }: { label: string; items: Resource[] }) {
+type Lamp = "ok" | "warn" | "off";
+function lampOf(machine: FleetMachine, running: boolean): Lamp {
+  if (machine.azure) return /running/i.test(machine.azure.power) ? "ok" : "off";
+  if (machine.tailnet)
+    return running ? (machine.tailnet.online ? "ok" : "warn") : "off";
+  return "off";
+}
+const LAMP_COLOR: Record<Lamp, string> = {
+  ok: "#3f9b6b",
+  warn: "#d08a1c",
+  off: "#9a9384",
+};
+const SLAB_COLOR: Record<string, string> = {
+  prod: "#e6dcc7",
+  test: "#dfe2d6",
+  other: "#e9e4da",
+};
+
+function rackGroup(machine: FleetMachine) {
+  if (machine.azure) return "Azure";
+  if (/dgx|spark|gpu/i.test(`${machine.role} ${machine.id}`)) return "GPU";
+  if (/elastic|windows|es-node/i.test(`${machine.role} ${machine.id}`))
+    return "Elastic";
+  return "Tailnet";
+}
+
+/** A rack in CSS 3D: one upright cabinet per group, each machine a front-facing unit that slides out when hovered or when its row is. */
+function Rack({
+  machines,
+  running,
+  active,
+  onActive,
+  loading,
+}: {
+  machines: FleetMachine[];
+  running: boolean;
+  active: string;
+  onActive: (id: string) => void;
+  loading: boolean;
+}) {
+  const groups = ["Azure", "GPU", "Elastic", "Tailnet"]
+    .map((name) => ({
+      name,
+      items: machines.filter((m) => rackGroup(m) === name),
+    }))
+    .filter((g) => g.items.length);
+  if (loading) return <Skeleton className="h-72 w-full" />;
+  if (!machines.length)
+    return <p className={`text-[14px] italic ${MUTED}`}>No machines yet.</p>;
+  // Every cabinet gets the same number of slots so they stand on one baseline at one height.
+  const slots = Math.max(...groups.map((g) => g.items.length)) + 1;
   return (
-    <div className="rounded-xl bg-[#F6F7FB] p-3">
-      <div className="text-xs text-[#6B7280]">{label}</div>
-      <div className="mt-1 text-2xl font-semibold">{items.length}</div>
-      <div className="mt-1 text-xs text-[#6B7280]">{items.map((item) => item.name).join(", ") || "None visible"}</div>
+    <div className="flex justify-center overflow-hidden border-y border-[var(--rule)] px-4 pt-8 pb-12">
+      <div
+        className="grid grid-cols-1 items-end gap-x-14 gap-y-12 sm:grid-cols-2 xl:flex xl:gap-14"
+        aria-label="Rack of machines"
+      >
+        {groups.map((group) => (
+          <div key={group.name} className="w-[13.5rem]">
+            <p className="smallcaps mb-4 flex items-baseline justify-between !text-[var(--ink)]">
+              {group.name}
+              <span className="figure text-[13px] tracking-normal text-[var(--quiet)] normal-case">
+                {group.items.length}{" "}
+                {group.items.length === 1 ? "machine" : "machines"}
+              </span>
+            </p>
+            <div className="cabinet-stage">
+              <div className="cabinet">
+                <div className="cabinet-body">
+                  <span className="cabinet-side" aria-hidden />
+                  {group.items.map((machine) => {
+                    const lamp = lampOf(machine, running);
+                    const env = /prod/i.test(machine.env)
+                      ? "prod"
+                      : /test|stag/i.test(machine.env)
+                        ? "test"
+                        : "other";
+                    return (
+                      <button
+                        key={machine.id}
+                        type="button"
+                        className="unit text-left"
+                        data-active={active === machine.id}
+                        style={{ ["--slab" as string]: SLAB_COLOR[env] }}
+                        onMouseEnter={() => onActive(machine.id)}
+                        onMouseLeave={() => onActive("")}
+                        onFocus={() => onActive(machine.id)}
+                        onBlur={() => onActive("")}
+                        title={`${machine.id} · ${machine.env || "no env"} · ${lamp === "ok" ? "running" : lamp === "warn" ? "not reporting" : "off or unknown"}`}
+                        aria-label={`${machine.id}, ${lamp === "ok" ? "running" : lamp === "warn" ? "not reporting" : "off or unknown"}`}
+                      >
+                        <span className="unit-face">
+                          <span
+                            className={`h-2 w-2 shrink-0 rounded-full ${lamp === "ok" ? "led" : ""}`}
+                            style={{
+                              background: LAMP_COLOR[lamp],
+                              boxShadow:
+                                lamp === "off"
+                                  ? "none"
+                                  : `0 0 6px ${LAMP_COLOR[lamp]}`,
+                            }}
+                          />
+                          <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-[#2a2720]">
+                            {machine.id}
+                          </span>
+                          <span className="flex shrink-0 gap-[2px]" aria-hidden>
+                            {[0, 1, 2].map((i) => (
+                              <span
+                                key={i}
+                                className="h-3 w-[2px] bg-[#1c1a16]/25"
+                              />
+                            ))}
+                          </span>
+                        </span>
+                        <span className="unit-side" aria-hidden />
+                      </button>
+                    );
+                  })}
+                  {Array.from({ length: slots - group.items.length }).map(
+                    (_, i) => (
+                      <span
+                        key={`blank-${i}`}
+                        className="unit-blank"
+                        aria-hidden
+                      />
+                    ),
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+        ))}
+      </div>
     </div>
   );
+}
+
+function RegisterRow({
+  machine,
+  running,
+  active,
+  onActive,
+  index,
+}: {
+  machine: FleetMachine;
+  running: boolean;
+  active: boolean;
+  onActive: (id: string) => void;
+  index: number;
+}) {
+  const vm = machine.azure;
+  const net = machine.tailnet;
+  const lamp = lampOf(machine, running);
+  return (
+    <tr
+      style={{ ["--i" as string]: index }}
+      onMouseEnter={() => onActive(machine.id)}
+      onMouseLeave={() => onActive("")}
+      className={`${MOTION} border-t border-[var(--rule)] align-top ${active ? "bg-[color-mix(in_srgb,var(--ink)_4%,transparent)]" : ""}`}
+    >
+      <td className="py-3 pr-4">
+        <div className="flex items-center gap-2">
+          {createElement(roleIcon(machine.role, machine.tags), {
+            className: "h-3.5 w-3.5 text-[var(--quiet)]",
+            strokeWidth: 1.5,
+          })}
+          <span className={`font-medium ${INK}`}>{machine.id}</span>
+        </div>
+        {net?.name && norm(net.name) !== norm(machine.id) ? (
+          <div className={`mt-0.5 pl-5.5 font-mono text-[11.5px] ${MUTED}`}>
+            {net.name}
+          </div>
+        ) : null}
+        {!machine.configured ? (
+          <div className="mt-0.5 pl-5.5 text-[11.5px] text-[var(--signal)] italic">
+            found, not in config
+          </div>
+        ) : null}
+      </td>
+      <td className={`py-3 pr-4 text-[13px] ${MUTED}`}>
+        <span
+          className={
+            /prod/i.test(machine.env) ? "font-semibold text-[var(--ink)]" : ""
+          }
+        >
+          {machine.env || "—"}
+        </span>
+        <span> · {roleLabel(machine.role, machine.tags)}</span>
+        {machine.product ? <span> · {machine.product}</span> : null}
+      </td>
+      <td className={`py-3 pr-4 text-[13px] ${MUTED}`}>
+        {vm ? (
+          <div title={`${vm.group} · ${vm.location}`}>
+            Azure {vm.size.replace(/^Standard_/, "")}{" "}
+            <span className="font-mono text-[12px]">{vm.privateIp}</span>
+          </div>
+        ) : null}
+        {net ? (
+          <div>
+            Tailnet <span className="font-mono text-[12px]">{net.ip}</span>
+            {!running && net.lastSeen ? (
+              <span> · seen {relativeTime(net.lastSeen)}</span>
+            ) : null}
+          </div>
+        ) : null}
+        {!vm && !net ? <span>config only</span> : null}
+      </td>
+      <td className="py-3 pr-4">
+        <KeyPill machine={machine} />
+        {machine.pem ? (
+          <div
+            className={`mt-0.5 max-w-[12rem] truncate font-mono text-[11.5px] ${MUTED}`}
+            title={machine.pem}
+          >
+            {machine.pem}
+          </div>
+        ) : null}
+      </td>
+      <td className="py-3 text-right">
+        <Pill
+          tone={lamp === "ok" ? "ok" : lamp === "warn" ? "warn" : "muted"}
+          dot
+        >
+          {vm
+            ? vm.power || "unknown"
+            : net
+              ? running
+                ? net.online
+                  ? "online"
+                  : "offline"
+                : "unknown"
+              : "unknown"}
+        </Pill>
+      </td>
+    </tr>
+  );
+}
+
+function KeyPill({ machine }: { machine: FleetMachine }) {
+  if (machine.keyState === "on_disk")
+    return (
+      <Pill tone="ok" dot>
+        on disk
+      </Pill>
+    );
+  if (machine.keyState === "missing")
+    return (
+      <Pill tone="warn" dot>
+        missing
+      </Pill>
+    );
+  if (machine.keyState === "not_needed")
+    return <Pill tone="muted">none · Tailscale SSH</Pill>;
+  return <Pill tone="muted">not mapped</Pill>;
 }

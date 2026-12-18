@@ -177,6 +177,34 @@ async function handle(request: Request, ctx: { params: Promise<{ path: string[] 
     );
   }
 
+  // The backend planner's view of what exists: Fleet (Azure, tailnet, config) and the servers Prometheus scrapes.
+  // Read-only, compact, and only for the backend's token.
+  if (joined === "internal/snapshot" && request.method === "GET") {
+    const expected = process.env.OPS_INTERNAL_TOKEN || "";
+    const given = request.headers.get("x-ops-token") || "";
+    const { timingSafeEqual } = await import("node:crypto");
+    const same = expected.length > 0 && given.length === expected.length && timingSafeEqual(Buffer.from(given), Buffer.from(expected));
+    if (!same) return jsonError("not found", 404);
+    const { fleetInventory } = await import("../../../../lib/fleet-inventory");
+    const { listGrafanaServers } = await import("../../../../lib/connectors/live");
+    const [inventory, servers] = await Promise.all([fleetInventory().catch(() => null), listGrafanaServers().catch(() => null)]);
+    return Response.json({
+      machines: (inventory?.machines || []).map((m) => ({
+        id: m.id,
+        env: m.env,
+        role: m.role,
+        configured: m.configured,
+        keyless: m.keyState === "not_needed",
+        key: m.keyState,
+        azure: m.azure ? { name: m.azure.name, group: m.azure.group, size: m.azure.size, power: m.azure.power, ip: m.azure.privateIp, os: m.azure.os } : null,
+        tailnet: m.tailnet ? { name: m.tailnet.name, ip: m.tailnet.ip, online: m.tailnet.online, os: m.tailnet.os } : null,
+      })),
+      servers: servers?.entries || [],
+      azure: inventory?.azure || null,
+      tailscale: inventory?.tailscale || null,
+    });
+  }
+
   // Sign-in has no session yet. The cookie is what later requests use.
   if (request.method === "POST" && (joined === "login" || joined === "logout")) {
     const { closeSession, openSession, readSessionCookie } = await import("../../../../lib/operators");
@@ -197,7 +225,13 @@ async function handle(request: Request, ctx: { params: Promise<{ path: string[] 
     if (recent.length >= 8) return jsonError("Too many sign-in attempts. Wait a few minutes.", 429);
     recent.push(now);
     loginHits.__loginHits.set(ip, recent);
-    const opened = await openSession(String(body.username || ""), String(body.password || ""));
+    // A directory failure is not a wrong password. The password is checked only after the operator row loads.
+    let opened: Awaited<ReturnType<typeof openSession>> = null;
+    try {
+      opened = await openSession(String(body.username || ""), String(body.password || ""));
+    } catch {
+      return jsonError("The operator directory is not reachable, so the password was not checked.", 503);
+    }
     if (!opened) return jsonError("Username or password is wrong.", 401);
     const { SESSION_SECONDS } = await import("../../../../lib/jwt");
     // One week, matching the exp claim inside the JWT.
@@ -615,6 +649,8 @@ async function handle(request: Request, ctx: { params: Promise<{ path: string[] 
 
   const runMatch = joined.match(/^runs\/([^/]+)$/);
   if (runMatch && request.method === "GET") {
+    const { loadRun } = await import("../../../../lib/engine/runtime");
+    await loadRun(runMatch[1]);
     const packed = packFor(runMatch[1], principal);
     if (!packed) return jsonError("not found", 404);
     return Response.json({ ...packed, capabilities: capabilities(principal.role), kill_switch: globalStore.killSwitch });
@@ -622,6 +658,8 @@ async function handle(request: Request, ctx: { params: Promise<{ path: string[] 
 
   const eventsMatch = joined.match(/^runs\/([^/]+)\/events$/);
   if (eventsMatch && request.method === "GET") {
+    const { loadRun } = await import("../../../../lib/engine/runtime");
+    await loadRun(eventsMatch[1]);
     const run = globalStore.runs[eventsMatch[1]];
     if (!canAccessRun(run, principal)) return jsonError("not found", 404);
     const after = Number(url.searchParams.get("after") || 0);
@@ -659,6 +697,12 @@ async function handle(request: Request, ctx: { params: Promise<{ path: string[] 
     const file = reportDownload(reportMatch[1], principal);
     if (!file) return jsonError("not found", 404);
     return Response.json(file);
+  }
+
+  if (joined === "suggestions" && request.method === "GET") {
+    // Example questions from what is running now. No fixed service names.
+    const { liveSuggestions } = await import("../../../../lib/connectors/live");
+    return Response.json({ suggestions: await liveSuggestions() });
   }
 
   if (joined === "health/services") {
@@ -699,7 +743,10 @@ async function handle(request: Request, ctx: { params: Promise<{ path: string[] 
     } catch {
       tagged = [];
     }
-    return Response.json({ ...fleet, pemCount: pem.files.length, pemDir: Boolean(pem.dir), user: process.env.VM_SSH_USER || "azureuser", tagged });
+    // Machines merged from live Azure VMs, the tailnet and the config overrides. Cached for a minute.
+    const { fleetInventory } = await import("../../../../lib/fleet-inventory");
+    const inventory = await fleetInventory(new URL(request.url).searchParams.get("refresh") === "1");
+    return Response.json({ ...fleet, pemCount: pem.files.length, pemDir: Boolean(pem.dir), user: process.env.VM_SSH_USER || "azureuser", tagged, inventory });
   }
 
   if (joined === "fleet/task" && request.method === "POST") {
@@ -884,6 +931,13 @@ async function handle(request: Request, ctx: { params: Promise<{ path: string[] 
     const denied = adminOnly(principal);
     if (denied) return denied;
     const { countedSource, sourceIsConnected } = await import("../../../../lib/integrations");
+    // Statuses are only as fresh as the last probe. After a restart nothing has been probed, so the header said
+    // "2 of 6 answering" until someone opened Integrations. Probe stale sources here: wait the first time, refresh in the background after.
+    const stale = listConnectors().filter((item) => !item.lastTest || Date.now() - Date.parse(item.lastTest) > 5 * 60_000);
+    if (stale.length) {
+      const probes = Promise.allSettled(stale.map((item) => testConnector(item.id)));
+      if (stale.some((item) => !item.lastTest)) await Promise.race([probes, new Promise((done) => setTimeout(done, 10_000))]);
+    }
     const connectors = listConnectors()
       .filter((item) => countedSource(item))
       .map((item) => ({ ...item, configured: sourceIsConnected(item) }));
@@ -939,7 +993,14 @@ async function handle(request: Request, ctx: { params: Promise<{ path: string[] 
     const denied = adminOnly(principal);
     if (denied) return denied;
     const llm = getLlmSettings();
-    return Response.json({ llm: { ...llm, apiKeySet: llm.apiKeySet }, vault: false });
+    // Model names and region only. The Bedrock token is reported as set or not, never sent.
+    const { bedrockTarget, configuredModel } = await import("../../../../lib/llm/hosted");
+    const bedrock = bedrockTarget();
+    const hosted = configuredModel();
+    const active = bedrock.token
+      ? { provider: "Amazon Bedrock", model: bedrock.model, where: bedrock.region, fallback: hosted.model !== "hosted" && !hosted.model.startsWith("/") ? hosted.model : "" }
+      : { provider: "Hosted endpoint", model: hosted.model, where: hosted.host, fallback: "" };
+    return Response.json({ llm: { ...llm, apiKeySet: llm.apiKeySet }, vault: false, active });
   }
 
   if (joined === "settings/llm" && request.method === "POST") {

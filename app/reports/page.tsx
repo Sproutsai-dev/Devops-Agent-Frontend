@@ -28,14 +28,14 @@ export default function ReportsPage() {
   return (
     <div className="flex-1 overflow-auto p-4 md:p-6">
       <h1 className="mb-1 text-lg font-semibold">Reports</h1>
-      <p className="mb-4 text-sm text-[#6B7280]">Finished runs export as Markdown. Cost reports stay in shadow until Azure is connected.</p>
-      {runs.length === 0 && <p className="text-sm text-[#6B7280]">Finished runs appear here as PDF, DOCX or Markdown.</p>}
+      <p className="mb-4 text-sm text-[var(--quiet)]">Finished runs export as Markdown. Cost reports stay in shadow until Azure is connected.</p>
+      {runs.length === 0 && <p className="text-sm text-[var(--quiet)]">Finished runs appear here as PDF, DOCX or Markdown.</p>}
       <ul className="space-y-2">
         {runs.map((r) => (
-          <li key={r.run_id} className="flex items-center justify-between gap-3 rounded-xl border border-[#E3E7EE] bg-white px-4 py-3">
-            <Link href={`/releases/${r.run_id}`} className="min-w-0 text-sm hover:text-[#6D5EF6]">
+          <li key={r.run_id} className="flex items-center justify-between gap-3 rounded-[3px] border border-[var(--rule)] bg-[color-mix(in_srgb,var(--paper)_55%,white)] px-4 py-3">
+            <Link href={`/releases/${r.run_id}`} className="min-w-0 text-sm hover:text-[var(--signal)]">
               <div className="truncate font-medium">{r.prompt}</div>
-              <div className="text-xs text-[#6B7280]">
+              <div className="text-xs text-[var(--quiet)]">
                 {r.run_id} · {r.workflow.replaceAll("_", " ")}
               </div>
             </Link>

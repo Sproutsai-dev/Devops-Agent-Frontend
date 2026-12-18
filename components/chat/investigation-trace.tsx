@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { api } from "@/lib/core";
+import { stripRichMarker } from "@/lib/report-text";
 
 type Step = { id: number; tool: string; command?: string; status?: string; summary?: string };
 type Run = { run_id: string; state: string; workflow?: string; plan?: { steps: Step[] } };
@@ -15,7 +16,8 @@ type TraceEvent = {
  * Prune image ids stay in the stored log. The terminal shows the command and the reclaimed total.
  * A saved log that was cut off before that line says so, instead of listing image ids.
  */
-function terminalOutput(text: string) {
+function terminalOutput(raw: string) {
+  const text = stripRichMarker(raw);
   const prune = /untagged:\s*sha256:|deleted:\s*sha256:|Deleted Images:|Total reclaimed space:/i.test(text);
   if (!prune) return text;
   const space = text.match(/Total reclaimed space:\s*\S+/i)?.[0];
@@ -96,7 +98,7 @@ export function InvestigationTrace({ run }: { run: Run }) {
   }
 
   return (
-    <section className="rounded-xl border border-[#E3E7EE] bg-white p-4">
+    <section className="rounded-[3px] border border-[var(--rule)] bg-[color-mix(in_srgb,var(--paper)_55%,white)] p-4">
       <div className="mb-2 flex items-center justify-between text-sm">
         <span className="font-medium">
           {run.workflow === "ssh"
@@ -111,22 +113,22 @@ export function InvestigationTrace({ run }: { run: Run }) {
                 ? "Container change"
                 : "Investigation trace"}
         </span>
-        <span className="tabular-nums text-[#6B7280]">{pct}%</span>
+        <span className="tabular-nums text-[var(--quiet)]">{pct}%</span>
       </div>
       <div
-        className="mb-3 h-2 overflow-hidden rounded-full bg-[#E3E7EE]"
+        className="mb-3 h-[3px] overflow-hidden bg-[var(--rule)]"
         role="progressbar"
         aria-valuenow={pct}
         aria-valuemin={0}
         aria-valuemax={100}
         aria-label="Investigation progress"
       >
-        <div className="h-full rounded-full bg-[#6D5EF6] transition-all" style={{ width: `${pct}%` }} />
+        <div className="h-full rounded-full bg-[var(--ink)] transition-all" style={{ width: `${pct}%` }} />
       </div>
-      <div className="ops-terminal-log rounded-lg bg-[#0F172A] p-3 font-mono text-xs leading-5 text-[#E5E7EB]">
-        {lines.length === 0 && <p className="text-[#93C5FD]">Waiting for the first source…</p>}
+      <div className="ops-terminal-log bg-[#1c1a16] p-3 font-mono text-xs leading-5 text-[#e9e1cc]">
+        {lines.length === 0 && <p className="text-[#d8c79a]">Waiting for the first source…</p>}
         {lines.map((line, index) => (
-          <p key={`${line.kind}-${index}`} className={line.kind === "cmd" ? "whitespace-pre-wrap text-[#93C5FD]" : "whitespace-pre-wrap text-[#D1D5DB]"}>
+          <p key={`${line.kind}-${index}`} className={line.kind === "cmd" ? "whitespace-pre-wrap text-[#d8c79a]" : "whitespace-pre-wrap text-[#cfc6b0]"}>
             {line.kind === "cmd" ? `$ ${line.text}` : line.text}
             {running && index === lines.length - 1 ? <span className="ops-terminal-cursor" /> : null}
           </p>

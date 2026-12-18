@@ -4,9 +4,13 @@ import { createContext, useContext, useEffect, useState, type ReactNode } from "
 import { readJson } from "@/lib/api";
 import { canonicalServerName } from "@/lib/server-name";
 
+export type ServerEntry = { id: string; label: string; aliases: string[]; group: string; metrics: boolean };
+
 type StageValue = {
   stage: string;
   servers: string[];
+  /** Every server with its group, aliases and whether Prometheus scrapes it. */
+  entries: ServerEntry[];
   detail: string;
   setStage: (next: string) => void;
 };
@@ -14,6 +18,7 @@ type StageValue = {
 const StageContext = createContext<StageValue>({
   stage: "",
   servers: [],
+  entries: [],
   detail: "",
   setStage: () => undefined,
 });
@@ -22,13 +27,14 @@ const StageContext = createContext<StageValue>({
 export function StageProvider({ children }: { children: ReactNode }) {
   const [stage, setStageState] = useState("");
   const [servers, setServers] = useState<string[]>([]);
+  const [entries, setEntries] = useState<ServerEntry[]>([]);
   const [detail, setDetail] = useState("");
 
   useEffect(() => {
     let cancelled = false;
 
     async function load() {
-      const data = await readJson<{ servers?: string[]; detail?: string }>("/api/v1/grafana/servers");
+      const data = await readJson<{ servers?: string[]; detail?: string; entries?: ServerEntry[] }>("/api/v1/grafana/servers");
       if (cancelled) return;
       // One row per host. A saved sprouts-prod-vm selection stays on sprouts-prod.
       const seen = new Set<string>();
@@ -41,10 +47,13 @@ export function StageProvider({ children }: { children: ReactNode }) {
         return [canonical];
       });
       setServers(next);
+      setEntries(Array.isArray(data?.entries) ? data.entries : next.map((id) => ({ id, label: id, aliases: [], group: "Servers", metrics: true })));
       setDetail(data?.detail || (data ? "" : "Grafana server list could not be loaded."));
       setStageState((current) => {
-        const saved = canonicalServerName(window.localStorage.getItem("ops-stage") || current);
+        const saved = window.localStorage.getItem("ops-stage") || current;
         if (saved && next.includes(saved)) return saved;
+        const folded = canonicalServerName(saved);
+        if (folded && next.includes(folded)) return folded;
         return next[0] || "";
       });
     }
@@ -63,7 +72,7 @@ export function StageProvider({ children }: { children: ReactNode }) {
     window.localStorage.setItem("ops-stage", next);
   }
 
-  return <StageContext.Provider value={{ stage, servers, detail, setStage }}>{children}</StageContext.Provider>;
+  return <StageContext.Provider value={{ stage, servers, entries, detail, setStage }}>{children}</StageContext.Provider>;
 }
 
 export function useStage() {

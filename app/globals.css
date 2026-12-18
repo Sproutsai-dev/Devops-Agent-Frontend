@@ -9,7 +9,13 @@
   --color-foreground: var(--foreground);
   --font-sans: var(--font-sans);
   --font-mono: var(--font-geist-mono);
-  --font-heading: var(--font-sans);
+  --font-heading: var(--font-display);
+  --font-display: var(--font-display);
+  --color-paper: var(--paper);
+  --color-ink: var(--ink);
+  --color-rule: var(--rule);
+  --color-quiet: var(--quiet);
+  --color-signal: var(--signal);
   --color-sidebar-ring: var(--sidebar-ring);
   --color-sidebar-border: var(--sidebar-border);
   --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
@@ -49,15 +55,24 @@
 }
 
 :root {
-  /* SproutsAI console tokens (section 23.6). */
-  --background: #f6f4ef;
-  --foreground: #1f2937;
+  /* Editorial tokens: warm paper, ink, hairline rules, one signal colour. */
+  --paper: #f3efe6;
+  --paper-deep: #ebe5d8;
+  --ink: #1c1a16;
+  --rule: rgba(28, 26, 22, 0.16);
+  --quiet: #6e675b;
+  --signal: #4a3bd1;
+  --ok: #2f6b4f;
+  --warn: #9a5b0b;
+  --bad: #a3261c;
+  --background: #f3efe6;
+  --foreground: #1c1a16;
   --card: #ffffff;
   --card-foreground: #1f2937;
   --popover: #ffffff;
   --popover-foreground: #1f2937;
-  --primary: #6d5ef6;
-  --primary-foreground: #ffffff;
+  --primary: #1c1a16;
+  --primary-foreground: #f3efe6;
   --secondary: oklch(0.97 0 0);
   --secondary-foreground: oklch(0.205 0 0);
   --muted: oklch(0.97 0 0);
@@ -73,7 +88,7 @@
   --chart-3: oklch(0.439 0 0);
   --chart-4: oklch(0.371 0 0);
   --chart-5: oklch(0.269 0 0);
-  --radius: 0.625rem;
+  --radius: 0.25rem;
   --sidebar: oklch(0.985 0 0);
   --sidebar-foreground: oklch(0.145 0 0);
   --sidebar-primary: oklch(0.205 0 0);
@@ -85,8 +100,17 @@
 }
 
 .dark {
-  --background: oklch(0.145 0 0);
-  --foreground: oklch(0.985 0 0);
+  --paper: #16150f;
+  --paper-deep: #1f1d16;
+  --ink: #ece6d6;
+  --rule: rgba(236, 230, 214, 0.16);
+  --quiet: #a39b89;
+  --signal: #a99cff;
+  --ok: #7fc19f;
+  --warn: #e0a95a;
+  --bad: #ef8a7f;
+  --background: #16150f;
+  --foreground: #ece6d6;
   --card: oklch(0.205 0 0);
   --card-foreground: oklch(0.985 0 0);
   --popover: oklch(0.205 0 0);
@@ -124,6 +148,14 @@
   }
   body {
     @apply bg-background text-foreground;
+    font-feature-settings: "ss01", "kern";
+  }
+  h1,
+  h2,
+  h3 {
+    font-family: var(--font-display), Georgia, serif;
+    font-variation-settings: "opsz" 72, "SOFT" 30;
+    letter-spacing: -0.01em;
   }
   html {
     @apply font-sans;
@@ -157,8 +189,8 @@ nextjs-portal {
 .sprouts-bars span {
   width: 4px;
   height: 22px;
-  border-radius: 2px;
-  background: #6d5ef6;
+  border-radius: 1px;
+  background: var(--ink);
   animation: sprouts-bar 0.9s ease-in-out infinite;
 }
 
@@ -170,11 +202,11 @@ nextjs-portal {
   align-items: center;
   gap: 14px;
   width: fit-content;
-  border-radius: 16px;
-  border: 1px solid #e3e7ee;
-  background: #fff;
-  padding: 14px 18px;
-  box-shadow: 0 8px 30px rgba(109, 94, 246, 0.08);
+  border-radius: 0;
+  border: 0;
+  border-left: 2px solid var(--ink);
+  background: transparent;
+  padding: 6px 16px;
 }
 
 .ops-processing-orb {
@@ -189,14 +221,14 @@ nextjs-portal {
   inset: 0;
   border-radius: 999px;
   border: 2px solid transparent;
-  border-top-color: #6d5ef6;
-  border-right-color: #c4b5fd;
+  border-top-color: var(--ink);
+  border-right-color: var(--rule);
   animation: ops-spin 0.9s linear infinite;
 }
 
 .ops-processing-orb span:last-child {
   inset: 7px;
-  border-top-color: #8b7cf7;
+  border-top-color: var(--signal);
   border-right-color: transparent;
   animation-duration: 1.3s;
   animation-direction: reverse;
@@ -206,7 +238,9 @@ nextjs-portal {
   display: block;
   font-size: 14px;
   font-weight: 600;
-  color: #1f2937;
+  color: var(--ink);
+  font-family: var(--font-display), Georgia, serif;
+  font-weight: 500;
 }
 
 .ops-processing-dots {
@@ -219,7 +253,7 @@ nextjs-portal {
   width: 6px;
   height: 6px;
   border-radius: 999px;
-  background: #6d5ef6;
+  background: var(--quiet);
   animation: ops-dot 1s ease-in-out infinite;
 }
 
@@ -232,7 +266,7 @@ nextjs-portal {
   overflow-y: scroll;
   scrollbar-gutter: stable;
   scrollbar-width: thin;
-  scrollbar-color: #94a3b8 #0f172a;
+  scrollbar-color: #8a826f #1c1a16;
 }
 
 .ops-terminal-log::-webkit-scrollbar {
@@ -240,11 +274,11 @@ nextjs-portal {
 }
 
 .ops-terminal-log::-webkit-scrollbar-track {
-  background: #0f172a;
+  background: #1c1a16;
 }
 
 .ops-terminal-log::-webkit-scrollbar-thumb {
-  background: #94a3b8;
+  background: #8a826f;
   border-radius: 999px;
 }
 
@@ -253,7 +287,7 @@ nextjs-portal {
   width: 7px;
   height: 12px;
   margin-left: 4px;
-  background: #86efac;
+  background: #d8c79a;
   vertical-align: text-bottom;
   animation: ops-cursor 1s steps(1) infinite;
 }
@@ -292,4 +326,207 @@ nextjs-portal {
 }
 .sprouts-bars span:nth-child(4) {
   animation-delay: 0.36s;
+}
+
+/* ---- Editorial layer ------------------------------------------------------------------------ */
+
+/* Paper grain: a fixed SVG noise tile, a few percent strong, under every page. */
+.paper {
+  background-color: var(--paper);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.85' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 0.11 0 0 0 0 0.1 0 0 0 0 0.08 0 0 0 .07 0'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+}
+
+.display {
+  font-family: var(--font-display), Georgia, serif;
+  font-variation-settings: "opsz" 96, "SOFT" 40;
+  letter-spacing: -0.02em;
+}
+
+.figure {
+  font-family: var(--font-display), Georgia, serif;
+  font-variant-numeric: tabular-nums lining-nums;
+  font-variation-settings: "opsz" 144, "SOFT" 0;
+  letter-spacing: -0.03em;
+}
+
+.smallcaps {
+  font-size: 0.68rem;
+  font-weight: 600;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: var(--quiet);
+}
+
+.rule-t {
+  border-top: 1px solid var(--rule);
+}
+.rule-b {
+  border-bottom: 1px solid var(--rule);
+}
+.rule-double {
+  border-top: 3px double var(--rule);
+}
+
+/* A thin ink underline that grows on hover, for text links. */
+.ink-link {
+  background: linear-gradient(currentColor, currentColor) 0 100% / 0 1px no-repeat;
+  transition: background-size 0.25s ease;
+}
+.ink-link:hover {
+  background-size: 100% 1px;
+}
+
+/* Staggered reveal: each child sets --i. Off under reduced motion. */
+@keyframes rise {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+.reveal > * {
+  animation: rise 0.55s cubic-bezier(0.2, 0.7, 0.2, 1) both;
+  animation-delay: calc(var(--i, 0) * 45ms);
+}
+
+/* The fleet rack: upright cabinets in CSS 3D, front-facing units that slide out on hover. */
+/* Each cabinet has its own camera, a little above and to the left, so all four look alike. */
+.cabinet-stage {
+  perspective: 1100px;
+  perspective-origin: 30% -10%;
+}
+.cabinet {
+  position: relative;
+  transform-style: preserve-3d;
+  transform: rotateX(-4deg) rotateY(-18deg);
+}
+.cabinet-body {
+  position: relative;
+  transform-style: preserve-3d;
+  background: #2b2823;
+  border: 1px solid #14120f;
+  padding: 12px 12px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.cabinet-side {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  right: 0;
+  width: 90px;
+  transform-origin: right center;
+  transform: rotateY(-90deg);
+  background: linear-gradient(90deg, #1d1b17, #34302a);
+  border: 1px solid #14120f;
+}
+.cabinet-top {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  height: 90px;
+  transform-origin: top center;
+  transform: rotateX(90deg);
+  background: #3d3931;
+  border: 1px solid #14120f;
+}
+.unit {
+  position: relative;
+  display: block;
+  height: 34px;
+  width: 100%;
+  transform-style: preserve-3d;
+  transition: transform 0.35s cubic-bezier(0.2, 0.7, 0.2, 1);
+  outline: none;
+}
+.unit:hover,
+.unit:focus-visible,
+.unit[data-active="true"] {
+  transform: translateZ(34px);
+}
+.unit-face {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 10px;
+  background: var(--slab, #ddd5c3);
+  border: 1px solid #14120f;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.45);
+}
+.unit:focus-visible .unit-face {
+  outline: 2px solid var(--signal);
+  outline-offset: 1px;
+}
+.unit-top {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  height: 34px;
+  transform-origin: top center;
+  transform: rotateX(90deg);
+  background: color-mix(in srgb, var(--slab, #ddd5c3) 78%, #1c1a16);
+  border: 1px solid #14120f;
+}
+.unit-side {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  right: 0;
+  width: 34px;
+  transform-origin: right center;
+  transform: rotateY(-90deg);
+  background: color-mix(in srgb, var(--slab, #ddd5c3) 55%, #1c1a16);
+  border: 1px solid #14120f;
+}
+.unit-blank {
+  height: 34px;
+  border: 1px dashed rgba(255, 255, 255, 0.09);
+}
+@keyframes led {
+  50% {
+    opacity: 0.35;
+  }
+}
+.led {
+  animation: led 2.4s ease-in-out infinite;
+}
+
+/* Slow tilt for the dashboard masthead, driven by --tx / --ty from the pointer. */
+.tilt {
+  transform: perspective(900px) rotateX(var(--ty, 0deg)) rotateY(var(--tx, 0deg));
+  transition: transform 0.6s cubic-bezier(0.2, 0.7, 0.2, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .reveal > *,
+  .led {
+    animation: none;
+  }
+  .cabinet {
+    transform: none;
+  }
+  .unit,
+  .tilt,
+  .ink-link {
+    transition: none;
+  }
+  .unit:hover,
+  .unit:focus-visible,
+  .unit[data-active="true"] {
+    transform: none;
+  }
+  .unit[data-active="true"] .unit-face {
+    outline: 2px solid var(--ink);
+  }
+  .tilt {
+    transform: none;
+  }
 }

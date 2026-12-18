@@ -36,6 +36,7 @@ export const STEP_LABELS: Record<string, string> = {
   "cost.query": "Query Azure cost",
   "azure.cost_review": "Review Azure cost and VM usage for savings",
   "report.render": "Render the cost report",
+  "report.answer": "Answer from the figures in this chat",
 };
 
 export function stepLabel(tool: string, args?: { find?: string }) {

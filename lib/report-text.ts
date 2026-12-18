@@ -21,9 +21,18 @@ export type ApiHit = { method: string; path: string; count: number };
 
 export type ApiFinding = { lead: string; top: ApiHit; others: ApiHit[]; note: string };
 
+/** The structured line a tool appends for the chat card, and the bare PDF link line. Neither is for reading. */
+export function stripRichMarker(text: string) {
+  return text
+    .replace(/<!--report:[a-z_]+ [\s\S]*?-->/g, "")
+    .replace(/^PDF report: \S+[ \t]*$/gm, "")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
 /** Drop markdown marks so a report reads as sentences. */
 export function stripReportMarkup(text: string) {
-  return text
+  return stripRichMarker(text)
     .replace(/\*\*/g, "")
     .replace(/`/g, "")
     .replace(/^#{1,6}\s*/gm, "")
@@ -180,7 +189,7 @@ function gap(summary: string) {
 
 function explain(step: ReportStep, service: string): { title: string; detail: string } {
   const name = service || "the service";
-  const summary = step.summary || "";
+  const summary = stripRichMarker(step.summary || "");
   const down = failed(step);
   const why = gap(summary);
 

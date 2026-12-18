@@ -39,28 +39,28 @@ export function RunsList({
   });
 
   return (
-    <aside className="flex h-full w-full flex-col overflow-hidden border-r border-[#E3E7EE] bg-white md:w-80 md:shrink-0">
-      <div className="flex items-center gap-2 border-b border-[#E3E7EE] p-3">
-        <select className="rounded-md border border-[#E3E7EE] px-2 py-1 text-sm" value={filter} onChange={(e) => setFilter(e.target.value)}>
+    <aside className="flex h-full w-full flex-col overflow-hidden border-r border-[var(--rule)] bg-[color-mix(in_srgb,var(--paper)_55%,white)] md:w-80 md:shrink-0">
+      <div className="flex items-center gap-2 border-b border-[var(--rule)] p-3">
+        <select className="rounded-md border border-[var(--rule)] px-2 py-1 text-sm" value={filter} onChange={(e) => setFilter(e.target.value)}>
           <option>All</option>
           <option>Needs approval</option>
           <option>Failed</option>
         </select>
-        <input className="min-w-0 flex-1 rounded-md border border-[#E3E7EE] px-2 py-1 text-sm" placeholder="Search runs" value={q} onChange={(e) => setQ(e.target.value)} />
+        <input className="min-w-0 flex-1 rounded-md border border-[var(--rule)] px-2 py-1 text-sm" placeholder="Search runs" value={q} onChange={(e) => setQ(e.target.value)} />
       </div>
       <div className="flex-1 overflow-auto">
-        {shown.length === 0 && <p className="p-4 text-sm text-[#6B7280]">No runs yet. Ask from Home.</p>}
+        {shown.length === 0 && <p className="p-4 text-sm text-[var(--quiet)]">No runs yet. Ask from Home.</p>}
         {shown.map((r) => (
           <Link
             key={r.run_id}
             href={`/releases/${r.run_id}`}
-            className={`block border-b border-[#E3E7EE] px-4 py-3 hover:bg-[#F3F0FF] ${selectedId === r.run_id ? "bg-[#F3F0FF]" : ""}`}
+            className={`block border-b border-[var(--rule)] px-4 py-3 hover:bg-[color-mix(in_srgb,var(--ink)_4%,transparent)] ${selectedId === r.run_id ? "bg-[color-mix(in_srgb,var(--ink)_4%,transparent)]" : ""}`}
           >
             <div className="text-sm font-medium">{r.prompt.slice(0, 72)}</div>
-            <div className="text-xs text-[#6B7280]">
+            <div className="text-xs text-[var(--quiet)]">
               {r.workflow.replaceAll("_", " ")} · {(r.services || []).join(", ")}
             </div>
-            <div className="text-xs capitalize text-[#6B7280]">{r.state.replaceAll("_", " ")}</div>
+            <div className="text-xs capitalize text-[var(--quiet)]">{r.state.replaceAll("_", " ")}</div>
           </Link>
         ))}
       </div>

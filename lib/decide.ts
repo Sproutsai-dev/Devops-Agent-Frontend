@@ -56,6 +56,10 @@ export type Decision = {
   slots: Record<string, unknown>;
   remediation_id?: string;
   remediation?: Remediation;
+  /** Who planned it: Claude from the live snapshot, the exact-ask fast path, or the rules when Claude did not answer. */
+  planner?: "claude" | "fast_path" | "rules" | "rules_fallback" | "";
+  planner_note?: string;
+  plan_ms?: number;
 };
 
 export type Remediation = {
@@ -221,8 +225,19 @@ const KIND_LABELS: Record<string, string> = {
   datasource: "Data source",
 };
 
+const PLANNER_LABELS: Record<string, string> = {
+  claude: "Planned by Claude from the live snapshot",
+  fast_path: "Exact ask: planned by the rules (fast path)",
+  rules: "Planned by the rules",
+  rules_fallback: "Planned by the rules because Claude did not answer",
+};
+
 export function confidenceLines(decision: Decision) {
-  return (decision.resolutions || [])
+  const head = decision.planner
+    ? [`${PLANNER_LABELS[decision.planner] || decision.planner}${decision.planner_note ? ` (${decision.planner_note})` : ""}${decision.plan_ms ? `, ${(decision.plan_ms / 1000).toFixed(1)} s` : ""}`]
+    : [];
+  return head.concat(
+    (decision.resolutions || [])
     .map((item) => {
       const kind = String(item?.kind || "").trim();
       if (!kind) return "";
@@ -230,9 +245,12 @@ export function confidenceLines(decision: Decision) {
       const name = kind === "resource_group" && raw === "subscription" ? "the whole subscription" : raw;
       const label = KIND_LABELS[kind] || kind.replaceAll("_", " ");
       const rule = String(item.rule || "").replaceAll("_", " ");
-      return `${label}: ${name} (confidence ${item.confidence ?? "?"}${rule ? `, ${rule}` : ""})`;
+      const cites = /\(cites ([^)]+)\)/.exec(String(item.chosen?.why || ""))?.[1];
+      const confidence = item.rule === "claude_cited" ? item.chosen?.score ?? item.confidence : item.confidence;
+      return `${label}: ${name} (confidence ${confidence ?? "?"}${cites ? `, cites ${cites}` : rule ? `, ${rule}` : ""})`;
     })
-    .filter(Boolean);
+    .filter(Boolean),
+  );
 }
 
 /** Error classes the report and the fix loop use. */

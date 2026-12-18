@@ -47,7 +47,7 @@ export function AgentCanvas({ workflow, steps }: { workflow: string; steps: Step
   }, [steps, workflow]);
 
   return (
-    <div className="h-[min(520px,70vh)] rounded-xl border border-[#E3E7EE] bg-white">
+    <div className="h-[min(520px,70vh)] rounded-[3px] border border-[var(--rule)] bg-[color-mix(in_srgb,var(--paper)_55%,white)]">
       <ReactFlow nodes={nodes} edges={edges} fitView>
         <Background />
         <MiniMap />

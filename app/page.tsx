@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { Composer } from "@/components/chat/composer";
@@ -13,6 +13,7 @@ import { useStage } from "@/lib/stage-context";
 import { displayServerName } from "@/lib/server-name";
 import { toast } from "sonner";
 import { api } from "@/lib/core";
+import { EmptyState, Pill, StatRow, StatTile } from "@/components/ui/page-kit";
 
 type Prompt = { id: string; title: string; prompt: string };
 type Svc = { name: string; status: string };
@@ -94,94 +95,112 @@ function HomeBody() {
 
   if (booting) {
     return (
-      <div className="flex flex-1 flex-col items-center justify-center gap-3">
+      <div className="paper flex flex-1 flex-col items-center justify-center gap-3">
         <SproutsBars />
-        <p className="text-sm text-[#6B7280]">Loading the dashboard</p>
+        <p className="display text-base italic text-[var(--quiet)]">Reading the morning papers…</p>
       </div>
     );
   }
 
+  const hour = new Date().getHours();
+  const greeting = hour < 5 ? "Working late" : hour < 12 ? "Good morning" : hour < 17 ? "Good afternoon" : "Good evening";
+  const where = stage ? displayServerName(stage) : "";
+  const headline = down
+    ? `${down} service${down === 1 ? " is" : "s are"} down${where ? ` on ${where}` : ""}.`
+    : approvals.length
+      ? `${approvals.length} plan${approvals.length === 1 ? " is" : "s are"} waiting for you.`
+      : degraded
+        ? `${degraded} service${degraded === 1 ? "" : "s"} running rough${where ? ` on ${where}` : ""}.`
+        : "Everything is quiet.";
+
   return (
-    <div className="flex h-full min-h-0">
+    <div className="paper flex h-full min-h-0">
       {openRecents && <Recents />}
       <div className={pending ? "flex min-h-0 flex-1 flex-col" : "flex flex-1 flex-col overflow-auto"}>
         {/* Same parent and slot order in both views, so the composer stays mounted when the chat view opens. */}
-        <div className={pending ? "flex min-h-0 w-full flex-1 flex-col" : "mx-auto flex w-full max-w-4xl flex-1 flex-col px-6 py-8"}>
+        <div className={pending ? "flex min-h-0 w-full flex-1 flex-col" : "mx-auto flex w-full max-w-5xl flex-1 flex-col px-6 pt-12 pb-16 lg:px-10"}>
           {pending ? (
             <div className="flex-1 overflow-auto px-4 py-6">
-              <div className="mx-auto max-w-2xl space-y-4">
-                <div className="flex justify-end">
-                  <div className="max-w-[80%] rounded-2xl bg-[#6D5EF6] px-4 py-2 text-sm text-white">{pending}</div>
-                </div>
+              <div className="mx-auto max-w-2xl space-y-5">
+                <p className="display ml-auto max-w-[80%] border-r-2 border-[var(--ink)] pr-4 text-right text-lg">{pending}</p>
                 <ProcessingCard />
               </div>
             </div>
           ) : (
-            <div>
-              <h1 className="mb-2 text-center text-3xl font-semibold tracking-tight text-[#1F2430]">What can I help you with?</h1>
-              <p className="mb-6 text-center text-sm text-[#6B7280]">
-                Ask about releases, incidents, costs or health. Reads and staging run now. Patch, production, VM, and Azure wait for an admin.
-              </p>
-            </div>
+            <Masthead greeting={greeting} headline={headline} />
           )}
-          <div className={pending ? "border-t border-[#E3E7EE] bg-[#F7F8FB] px-4 py-3" : ""}>
+          <div className={pending ? "border-t border-[var(--rule)] px-4 py-3" : "mt-8"}>
             <Composer projectId={projectId} onSending={setPending} onStop={() => setPending("")} />
           </div>
           {!pending && (
-          <>
-          <div className="mt-4 flex flex-wrap justify-center gap-2">
-            {prompts.map((prompt) => (
-              <Chip key={prompt.id} title={prompt.title} onPick={() => void startFromChip(prompt.prompt)} />
-            ))}
-          </div>
+            <>
+              {prompts.length ? (
+                <p className={`mt-4 text-[14px] leading-7 text-[var(--quiet)]`}>
+                  <span className="smallcaps mr-3">Try</span>
+                  {prompts.map((prompt, index) => (
+                    <span key={prompt.id}>
+                      {index ? <span className="mx-2 text-[var(--rule)]">/</span> : null}
+                      <Chip title={prompt.title} onPick={() => void startFromChip(prompt.prompt)} />
+                    </span>
+                  ))}
+                </p>
+              ) : null}
 
-          <div className="mt-8 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-            <Stat label="Needs approval" value={String(approvals.length)} href="/inbox" hint="Review plans" />
-            <Stat
-              label="Services healthy"
-              value={services.length ? `${healthy}/${services.length}` : "—"}
-              href="/health"
-              hint={[degraded ? `${degraded} degraded` : "", down ? `${down} down` : ""].filter(Boolean).join(" · ") || (stage ? displayServerName(stage) : "") || detail || "Grafana"}
-            />
-            <Stat label="Releases this week" value={String(releases)} href="/inbox" hint={failed ? `${failed} failed` : "0 failed"} />
-            <Stat label="Environment" value={stage ? displayServerName(stage) : "—"} href="/health" hint={detail || "From the Grafana server list"} />
-          </div>
+              <div className="reveal mt-14 border-t border-[var(--ink)] pt-5">
+                <StatRow>
+                  <Stat tone={approvals.length ? "amber" : "green"} label="Needs approval" value={String(approvals.length)} href="/inbox" hint="review the plans" />
+                  <Stat
+                    tone={down ? "rose" : "green"}
+                    label="Services healthy"
+                    value={services.length ? `${healthy}/${services.length}` : "—"}
+                    href="/health"
+                    hint={[degraded ? `${degraded} degraded` : "", down ? `${down} down` : ""].filter(Boolean).join(" · ") || where || detail || "Grafana"}
+                  />
+                  <Stat tone="violet" label="Releases this week" value={String(releases)} href="/inbox" hint={failed ? `${failed} failed` : "none failed"} />
+                  <Stat tone="blue" label="Reading from" value={where || "—"} href="/health" hint={detail || "from the Grafana server list"} />
+                </StatRow>
+              </div>
 
-          <h2 className="mt-8 mb-3 text-xs font-semibold tracking-wide text-[#9CA3AF]">NEEDS YOUR ATTENTION</h2>
-          <div className="space-y-2">
-            {approvals.slice(0, 3).map((item) => (
-              <div key={item.id} className="flex items-center justify-between gap-3 rounded-2xl border border-[#E6E8EF] bg-white px-4 py-3 dark:border-white/10 dark:bg-[#1C2230]">
+              <section className="mt-12 grid gap-8 md:grid-cols-[12rem_minmax(0,1fr)]">
                 <div>
-                  <div className="text-sm font-medium">{item.title}</div>
-                  <div className="text-xs text-[#6B7280]">Waiting for an admin{stage ? ` · ${displayServerName(stage)}` : ""}</div>
+                  <h2 className="display text-2xl leading-tight">Needs your attention</h2>
+                  <p className="mt-2 text-[13px] leading-6 text-[var(--quiet)]">Approvals first, then services that stopped answering.</p>
                 </div>
-                <Link href="/inbox" className="rounded-lg px-3 py-1.5 text-sm font-medium text-white" style={{ background: "#6D5EF6" }}>
-                  Review
-                </Link>
-              </div>
-            ))}
-            {attention.slice(0, 4).map((service) => (
-              <div key={service.name} className="flex items-center justify-between gap-3 rounded-2xl border border-[#E6E8EF] bg-white px-4 py-3 dark:border-white/10 dark:bg-[#1C2230]">
-                <div>
-                  <div className="text-sm font-medium">
-                    <span className={service.status === "down" ? "text-[#E5484D]" : "text-[#D97706]"}>{service.status}</span>{" "}
-                    {service.name}
-                  </div>
-                  <div className="text-xs text-[#6B7280]">From the latest health check{stage ? ` · ${displayServerName(stage)}` : ""}</div>
-                </div>
-                <Link
-                  href={`/health?service=${encodeURIComponent(service.name)}`}
-                  className="rounded-lg bg-[#6D5EF6] px-3 py-1.5 text-sm font-medium text-white"
-                >
-                  Investigate
-                </Link>
-              </div>
-            ))}
-            {approvals.length === 0 && attention.length === 0 && (
-              <p className="text-sm text-[#6B7280]">Nothing is waiting{stage ? ` in ${displayServerName(stage)}` : ""}.</p>
-            )}
-          </div>
-          </>
+                <ol className="reveal border-t border-[var(--rule)]">
+                  {approvals.slice(0, 3).map((item, index) => (
+                    <li key={item.id} style={{ ["--i" as string]: index }} className="grid grid-cols-[2rem_minmax(0,1fr)_auto] items-baseline gap-3 border-b border-[var(--rule)] py-3.5">
+                      <span className="figure text-lg text-[var(--warn)]">{index + 1}</span>
+                      <div className="min-w-0">
+                        <p className="truncate text-[15px] font-semibold">{item.title}</p>
+                        <p className="text-[13px] text-[var(--quiet)]">Waiting for an admin{where ? ` · ${where}` : ""}</p>
+                      </div>
+                      <Link href="/inbox" className="ink-link text-[13.5px] font-medium">
+                        Review →
+                      </Link>
+                    </li>
+                  ))}
+                  {attention.slice(0, 4).map((service, index) => (
+                    <li key={service.name} style={{ ["--i" as string]: index + 3 }} className="grid grid-cols-[2rem_minmax(0,1fr)_auto] items-baseline gap-3 border-b border-[var(--rule)] py-3.5">
+                      <span className="figure text-lg text-[var(--bad)]">{approvals.slice(0, 3).length + index + 1}</span>
+                      <div className="min-w-0">
+                        <p className="truncate text-[15px] font-semibold">
+                          {service.name} <Pill tone="bad">{service.status}</Pill>
+                        </p>
+                        <p className="text-[13px] text-[var(--quiet)]">From the latest health check{where ? ` · ${where}` : ""}</p>
+                      </div>
+                      <Link href={`/health?service=${encodeURIComponent(service.name)}`} className="ink-link text-[13.5px] font-medium">
+                        Investigate →
+                      </Link>
+                    </li>
+                  ))}
+                  {approvals.length === 0 && attention.length === 0 && (
+                    <li className="py-4">
+                      <EmptyState title="All clear." body={`Nothing is waiting${where ? ` on ${where}` : ""}. Approvals and failing services show up here.`} />
+                    </li>
+                  )}
+                </ol>
+              </section>
+            </>
           )}
         </div>
       </div>
@@ -189,14 +208,66 @@ function HomeBody() {
   );
 }
 
-function Stat({ label, value, hint, href }: { label: string; value: string; hint: string; href: string }) {
+/**
+ * The masthead tilts a few degrees toward the pointer, slowly, like a printed card picked up off the desk.
+ * The lines sit at different depths so they part a little as it turns. Off under reduced motion.
+ */
+function Masthead({ greeting, headline }: { greeting: string; headline: string }) {
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const node = ref.current;
+    if (!node || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    let frame = 0;
+    function move(event: PointerEvent) {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => {
+        if (!node) return;
+        const x = event.clientX / window.innerWidth - 0.5;
+        const y = event.clientY / window.innerHeight - 0.5;
+        node.style.setProperty("--tx", `${(x * 7).toFixed(2)}deg`);
+        node.style.setProperty("--ty", `${(-y * 5).toFixed(2)}deg`);
+      });
+    }
+    window.addEventListener("pointermove", move);
+    return () => {
+      cancelAnimationFrame(frame);
+      window.removeEventListener("pointermove", move);
+    };
+  }, []);
+  const today = new Date().toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "long" });
   return (
-    <Link href={href} className="rounded-2xl border border-[#E6E8EF] bg-white p-4 dark:border-white/10 dark:bg-[#1C2230]">
-      <div className="text-xs text-[#6B7280]">{label}</div>
-      <div className="mt-1 text-2xl font-semibold capitalize">{value}</div>
-      <div className="mt-1 text-xs text-[#6D5EF6]">{hint}</div>
-    </Link>
+    <div ref={ref} className="tilt" style={{ transformStyle: "preserve-3d" }}>
+      <div className="flex items-baseline justify-between border-b-[3px] border-double border-[var(--ink)] pb-2" style={{ transform: "translateZ(10px)" }}>
+        <span className="smallcaps">The operations desk</span>
+        <span className="smallcaps">{today}</span>
+      </div>
+      <p className="display mt-6 text-[1.35rem] italic text-[var(--quiet)]" style={{ transform: "translateZ(24px)" }}>
+        {greeting}.
+      </p>
+      <h1 className="display mt-1 max-w-4xl text-[clamp(2.6rem,6vw,4.6rem)] leading-[0.98] font-[380]" style={{ transform: "translateZ(40px)" }}>
+        {headline}
+      </h1>
+      <p className="mt-5 max-w-xl text-[15px] leading-7 text-[var(--quiet)]" style={{ transform: "translateZ(18px)" }}>
+        Ask about releases, incidents, cost or health. Reads and staging run at once; patches, production, machines and Azure wait for an admin.
+      </p>
+    </div>
   );
+}
+
+function Stat({
+  label,
+  value,
+  hint,
+  href,
+  tone,
+}: {
+  label: string;
+  value: string;
+  hint: string;
+  href: string;
+  tone: "violet" | "green" | "amber" | "blue" | "rose" | "slate";
+}) {
+  return <StatTile tone={tone} label={label} value={<span className={value.length > 8 ? "text-[1.6rem]" : ""}>{value}</span>} hint={hint} href={href} />;
 }
 
 export default function HomePage() {
@@ -215,11 +286,7 @@ export default function HomePage() {
 
 function Chip({ title, onPick }: { title: string; onPick: () => void }) {
   return (
-    <button
-      type="button"
-      className="rounded-full border border-[#E6E8EF] bg-white px-3 py-1.5 text-sm text-[#374151] hover:bg-[#F3F0FF] dark:border-white/10 dark:bg-[#1C2230]"
-      onClick={onPick}
-    >
+    <button type="button" className="ink-link text-[var(--ink)]" onClick={onPick}>
       {title}
     </button>
   );

@@ -52,7 +52,7 @@ export function LoginCard({ onDone }: { onDone?: () => void }) {
   }
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-white">
+    <div className="flex h-screen w-screen overflow-hidden bg-[color-mix(in_srgb,var(--paper)_55%,white)]">
       <section className="relative hidden w-[58%] overflow-hidden md:block" aria-hidden>
         <div className="ops-wash absolute inset-0" />
         <svg className="ops-dots absolute inset-0 h-full w-full" xmlns="http://www.w3.org/2000/svg">
@@ -72,8 +72,8 @@ export function LoginCard({ onDone }: { onDone?: () => void }) {
               <article key={card.title} className="ops-float-card" style={{ left: card.x, top: card.y, animationDelay: card.delay, borderColor: card.tone }}>
                 <span className="ops-dot" style={{ background: card.tone }} />
                 <div>
-                  <div className="text-sm font-semibold text-[#1F2430]">{card.title}</div>
-                  <div className="text-xs text-[#6B7280]">{card.detail}</div>
+                  <div className="text-sm font-semibold text-[var(--ink)]">{card.title}</div>
+                  <div className="text-xs text-[var(--quiet)]">{card.detail}</div>
                 </div>
               </article>
             ))}
@@ -82,8 +82,8 @@ export function LoginCard({ onDone }: { onDone?: () => void }) {
         <div className="absolute left-8 top-8 flex items-center gap-3">
           <span className="h-9 w-9 rounded-full" style={{ background: "conic-gradient(from 120deg, #F6A34A, #F07A3A, #E85D4C, #F6A34A)" }} />
           <div>
-            <div className="text-sm font-semibold text-[#1F2430]">sprouts</div>
-            <div className="text-xs text-[#6B7280]">Ops Studio</div>
+            <div className="text-sm font-semibold text-[var(--ink)]">sprouts</div>
+            <div className="text-xs text-[var(--quiet)]">Ops Studio</div>
           </div>
         </div>
       </section>
@@ -91,35 +91,35 @@ export function LoginCard({ onDone }: { onDone?: () => void }) {
         <form onSubmit={(event) => void submit(event)} className={`ops-form relative w-full max-w-sm ${shake ? "ops-shake" : ""}`}>
           <div className="mb-8 flex items-center gap-2 md:hidden">
             <span className="h-8 w-8 rounded-full" style={{ background: "conic-gradient(from 120deg, #F6A34A, #F07A3A, #E85D4C, #F6A34A)" }} />
-            <span className="text-sm font-semibold text-[#1F2430]">sprouts Ops Studio</span>
+            <span className="text-sm font-semibold text-[var(--ink)]">sprouts Ops Studio</span>
           </div>
-          <div className="mb-2 text-sm font-semibold tracking-tight text-[#5B4BDB]">Sprouts Ops</div>
-          <h1 className="text-[28px] font-semibold tracking-tight text-[#111827]">Welcome back</h1>
-          <p className="mt-1 text-sm text-[#6B7280]">Enter your username and password.</p>
-          <label className="ops-field mt-8 block text-xs font-medium text-[#6B7280]">
+          <div className="mb-2 text-sm font-semibold tracking-tight text-[var(--signal)]">Sprouts Ops</div>
+          <h1 className="text-[28px] font-semibold tracking-tight text-[var(--ink)]">Welcome back</h1>
+          <p className="mt-1 text-sm text-[var(--quiet)]">Enter your username and password.</p>
+          <label className="ops-field mt-8 block text-xs font-medium text-[var(--quiet)]">
             Username
             <input
               value={username}
               onChange={(event) => setUsername(event.target.value)}
               disabled={busy}
-              className="ops-input mt-1.5 w-full rounded-lg border border-[#E5E7EB] bg-white px-3 py-2.5 text-sm text-[#111827] outline-none disabled:opacity-60"
+              className="ops-input mt-1.5 w-full rounded-lg border border-[var(--rule)] bg-[color-mix(in_srgb,var(--paper)_55%,white)] px-3 py-2.5 text-sm text-[var(--ink)] outline-none disabled:opacity-60"
               autoComplete="username"
               placeholder="Username"
             />
           </label>
-          <label className="ops-field mt-4 block text-xs font-medium text-[#6B7280]" style={{ animationDelay: "0.08s" }}>
+          <label className="ops-field mt-4 block text-xs font-medium text-[var(--quiet)]" style={{ animationDelay: "0.08s" }}>
             Password
             <input
               type="password"
               value={password}
               onChange={(event) => setPassword(event.target.value)}
               disabled={busy}
-              className="ops-input mt-1.5 w-full rounded-lg border border-[#E5E7EB] bg-white px-3 py-2.5 text-sm text-[#111827] outline-none disabled:opacity-60"
+              className="ops-input mt-1.5 w-full rounded-lg border border-[var(--rule)] bg-[color-mix(in_srgb,var(--paper)_55%,white)] px-3 py-2.5 text-sm text-[var(--ink)] outline-none disabled:opacity-60"
               autoComplete="current-password"
               placeholder="Password"
             />
           </label>
-          {error && <p className="mt-3 text-xs text-[#E5484D]">{error}</p>}
+          {error && <p className="mt-3 text-xs text-[var(--bad)]">{error}</p>}
           <button type="submit" disabled={busy} className={`ops-submit mt-6 flex w-full items-center justify-center gap-2 rounded-lg py-2.5 text-sm font-medium text-white ${busy ? "ops-busy" : ""}`}>
             {busy && <SproutsBars className="scale-75" />}
             <span>{busy ? "Signing in" : "Sign in"}</span>
@@ -127,7 +127,7 @@ export function LoginCard({ onDone }: { onDone?: () => void }) {
           {busy && (
             <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-3 bg-white/80">
               <SproutsBars />
-              <p className="text-sm text-[#6B7280]">Signing in</p>
+              <p className="text-sm text-[var(--quiet)]">Signing in</p>
             </div>
           )}
         </form>

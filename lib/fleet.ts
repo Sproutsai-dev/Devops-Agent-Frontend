@@ -6,35 +6,76 @@ import { formatEdgeEvidence, latestEdgeReport, listEdgeHosts, queueEdgeJob } fro
 
 const exec = promisify(execFile);
 
-export type Machine = { name: string; os: string; online: boolean; dns: string; self: boolean };
+export type Machine = { name: string; os: string; online: boolean; dns: string; self: boolean; ip?: string; lastSeen?: string };
+export type TailscaleState = "running" | "stopped" | "needs_login" | "starting" | "not_installed" | "error";
 
-type TailscalePeer = { HostName?: string; DNSName?: string; OS?: string; Online?: boolean };
+type TailscalePeer = { HostName?: string; DNSName?: string; OS?: string; Online?: boolean; TailscaleIPs?: string[]; LastSeen?: string };
+
+// A GUI-started Node process often has no /usr/local/bin on PATH, so the usual install places are tried too.
+const TAILSCALE_BINS = ["tailscale", "/usr/local/bin/tailscale", "/opt/homebrew/bin/tailscale", "/Applications/Tailscale.app/Contents/MacOS/Tailscale"];
+
+async function tailscaleStatus(): Promise<{ stdout: string; bin: string } | { error: "not_installed" | "error"; message: string }> {
+  let last = "";
+  for (const bin of TAILSCALE_BINS) {
+    try {
+      const { stdout } = await exec(bin, ["status", "--json"], { timeout: 8000 });
+      return { stdout, bin };
+    } catch (err) {
+      const e = err as NodeJS.ErrnoException & { stdout?: string; stderr?: string };
+      if (e.code === "ENOENT") continue;
+      // `status` exits non-zero when stopped or signed out but still prints JSON.
+      if (e.stdout && e.stdout.trim().startsWith("{")) return { stdout: e.stdout, bin };
+      last = (e.stderr || e.message || "").trim().split("\n")[0];
+    }
+  }
+  return last ? { error: "error", message: last } : { error: "not_installed", message: "" };
+}
 
 /** Machines on the tailnet. The address used to call a sub-agent stays off the page. */
-export async function listMachines(): Promise<{ ok: boolean; detail: string; machines: Machine[] }> {
-  try {
-    const { stdout } = await exec("tailscale", ["status", "--json"], { timeout: 8000 });
-    const data = JSON.parse(stdout) as { Self?: TailscalePeer; Peer?: Record<string, TailscalePeer> };
-    const self = data.Self;
-    const machines: Machine[] = [];
-    if (self?.HostName) {
-      machines.push({ name: self.HostName, os: self.OS || "", online: true, dns: (self.DNSName || "").replace(/\.$/, ""), self: true });
-    }
-    for (const peer of Object.values(data.Peer || {})) {
-      if (!peer.HostName) continue;
-      machines.push({
-        name: peer.HostName,
-        os: peer.OS || "",
-        online: Boolean(peer.Online),
-        dns: (peer.DNSName || "").replace(/\.$/, ""),
-        self: false,
-      });
-    }
-    machines.sort((a, b) => Number(b.online) - Number(a.online) || a.name.localeCompare(b.name));
-    return { ok: true, detail: `${machines.filter((item) => item.online && !item.self).length} machines online.`, machines };
-  } catch {
-    return { ok: false, detail: "Tailscale is installed but not signed in on this Mac.", machines: [] };
+export async function listMachines(): Promise<{ ok: boolean; state: TailscaleState; detail: string; machines: Machine[] }> {
+  const status = await tailscaleStatus();
+  if ("error" in status) {
+    return status.error === "not_installed"
+      ? { ok: false, state: "not_installed", detail: "The Tailscale CLI was not found on this Mac (looked in PATH, /usr/local/bin, /opt/homebrew/bin and the Tailscale app). Install Tailscale, then reload.", machines: [] }
+      : { ok: false, state: "error", detail: `Tailscale did not answer: ${status.message || "unknown error"}.`, machines: [] };
   }
+  let data: { BackendState?: string; Health?: string[]; Self?: TailscalePeer; Peer?: Record<string, TailscalePeer> };
+  try {
+    data = JSON.parse(status.stdout);
+  } catch {
+    return { ok: false, state: "error", detail: "Tailscale answered, but its status could not be read.", machines: [] };
+  }
+  const backend = data.BackendState || "";
+  const state: TailscaleState =
+    backend === "Running" ? "running" : backend === "Stopped" ? "stopped" : backend === "NeedsLogin" || backend === "NeedsMachineAuth" ? "needs_login" : backend === "Starting" ? "starting" : "error";
+  const live = state === "running";
+  const machines: Machine[] = [];
+  const self = data.Self;
+  const toMachine = (peer: TailscalePeer, isSelf: boolean): Machine => ({
+    name: peer.HostName || "",
+    os: peer.OS || "",
+    // Peers of a stopped client come from its last network map: their Online flag is stale, so none counts as online.
+    online: isSelf ? live : live && Boolean(peer.Online),
+    dns: (peer.DNSName || "").replace(/\.$/, ""),
+    self: isSelf,
+    ip: peer.TailscaleIPs?.find((ip) => !ip.includes(":")) || "",
+    lastSeen: peer.LastSeen && !peer.LastSeen.startsWith("0001") ? peer.LastSeen : "",
+  });
+  if (self?.HostName) machines.push(toMachine(self, true));
+  for (const peer of Object.values(data.Peer || {})) if (peer.HostName) machines.push(toMachine(peer, false));
+  machines.sort((a, b) => Number(b.online) - Number(a.online) || a.name.localeCompare(b.name));
+  const peers = machines.filter((m) => !m.self);
+  const detail =
+    state === "running"
+      ? `${peers.filter((m) => m.online).length} of ${peers.length} machines online.`
+      : state === "stopped"
+        ? `Tailscale is stopped on this Mac, so no machine can be reached. Open the Tailscale app and click Connect (or run \`tailscale up\`).${peers.length ? ` The ${peers.length} machines below are from its last network map.` : ""}`
+        : state === "needs_login"
+          ? "Tailscale on this Mac is signed out. Sign in from the Tailscale app (or run `tailscale login`)."
+          : state === "starting"
+            ? "Tailscale is still starting on this Mac. Reload in a few seconds."
+            : `Tailscale reports state "${backend || "unknown"}". ${(data.Health || []).join(" ")}`.trim();
+  return { ok: live, state, detail, machines };
 }
 
 export function pemFolder() {

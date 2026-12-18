@@ -77,9 +77,9 @@ export default function AgentMapPage() {
 
   return (
     <div className="flex h-full flex-col">
-      <header className="border-b border-[#E3E7EE] bg-white px-6 py-3">
+      <header className="border-b border-[var(--rule)] bg-[color-mix(in_srgb,var(--paper)_55%,white)] px-6 py-3">
         <h1 className="text-lg font-semibold">Agent map</h1>
-        <p className="text-xs text-[#6B7280]">Live architecture. Green = last probe succeeded. Grey = not connected. Red = unreachable.</p>
+        <p className="text-xs text-[var(--quiet)]">Live architecture. Green = last probe succeeded. Grey = not connected. Red = unreachable.</p>
       </header>
       <div className="flex-1">
         <ReactFlow nodes={nodes} edges={edges} fitView minZoom={0.4} nodesConnectable={false}>

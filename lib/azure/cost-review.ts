@@ -536,5 +536,44 @@ export async function azureCostReview(opts: { days?: number; group?: string; run
     pdfPath = `/api/v1/reports/${file}`;
     lines.push("", `PDF report: ${pdfPath}`);
   }
+  // The chat renders a card from this. It is the last line so plain readers can drop it.
+  const round = (value: number | null | undefined, digits = 1) => (value == null || !Number.isFinite(value) ? null : Number(value.toFixed(digits)));
+  const monthlyCost = costs.rows.length ? monthly(totalCost) : null;
+  const rich = {
+    days,
+    metricDays: metricDays ? Math.round(metricDays) : null,
+    resources: resources.length,
+    vms: vms.length,
+    currency,
+    windowCost: costs.rows.length ? round(totalCost, 2) : null,
+    monthlyCost: round(monthlyCost, 2),
+    totalSaving: round(totalSaving, 2),
+    savingPct: monthlyCost ? round((totalSaving / monthlyCost) * 100, 1) : null,
+    pdf: pdfPath,
+    services: services.map(([name, cost]) => ({ name, cost: round(cost, 2) })),
+    vmRows: vms.map((vm) => {
+      const use = matched.get(vm.name);
+      const actual = costOf(vm.name);
+      return {
+        name: vm.name,
+        size: vm.size,
+        state: (vm.power || "").replace(/^VM /, ""),
+        cpuAvg: round(use?.cpuAvg), cpuP95: round(use?.cpuP95), cpuMax: round(use?.cpuMax),
+        memAvg: round(use?.memAvg), memP95: round(use?.memP95),
+        days: use?.days != null ? Math.round(use.days) : null,
+        monthly: actual ? round(monthly(actual), 2) : null,
+        reserved: reservedVm(vm.name),
+        grafanaHost: use ? use.host || use.instance : null,
+      };
+    }),
+    findings: findings.map((f) => ({ ...f, monthly: round(f.monthly, 2) })),
+    notes: [
+      ...(costs.rows.length ? [] : [costs.note]),
+      ...(metrics.source ? [] : [`CPU and memory: ${metrics.note || "no host metrics came back."}`]),
+      ...(unmatched.length ? [`No Grafana host metrics matched: ${unmatched.join(", ")}. These were not sized.`] : []),
+      "Estimates use Azure retail list prices and the actual cost per resource; discounts on your agreement can change the figures. Nothing was changed in Azure.",
+    ].filter(Boolean),
+  };
+  lines.push(`<!--report:cost_review ${JSON.stringify(rich).replace(/--/g, "\\u002d\\u002d")}-->`);
   return { ok: true, summary: lines.join("\n"), pdf: pdfPath, findings, totalSaving, currency };
 }

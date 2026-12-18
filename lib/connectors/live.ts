@@ -18,6 +18,7 @@ import {
 import { matchContainer } from "../container-request";
 import { machinePhrase } from "../labels";
 import { clockRange } from "../log-window";
+import { classifyHealth, DOWN_AFTER_SEC } from "../health-classify";
 import { ensureTailscale, fleetTailscaleHost, isAllowedSshCommand, isWriteSshCommand, loadMachines, machineDirectory, openMachine, readMachinePem, signIn } from "../machines";
 import { canonicalServerName, displayServerName } from "../server-name";
 import { catalogServices, jobsForQuestion, matchCatalog, pickJobForQuestion, pickStagingJob, STAGING_PIPELINES } from "../service-catalog";
@@ -128,8 +129,9 @@ function redact(text: string) {
   return redactSecrets(text).slice(0, 700);
 }
 
+/** A service or container name made safe for a query. Empty stays empty: there is no default service. */
 function safeName(value: string) {
-  return value.replace(/[^a-zA-Z0-9._-]/g, "") || "sptsbackend";
+  return (value || "").replace(/[^a-zA-Z0-9._-]/g, "");
 }
 
 async function jenkinsAuth() {
@@ -325,7 +327,16 @@ export async function searchLogs(container: string) {
   return found.lines;
 }
 
-type GrafanaServerList = { servers: string[]; connected: boolean; detail: string };
+export type ServerEntry = {
+  /** The value the Health board reads: a Prometheus instance (or log environment), else the Fleet id. */
+  id: string;
+  label: string;
+  /** Other names for the same machine, e.g. spark-539e for dgx-1. */
+  aliases: string[];
+  group: "Azure VMs" | "GPU / DGX" | "Elastic" | "Other tailnet";
+  metrics: boolean;
+};
+type GrafanaServerList = { servers: string[]; connected: boolean; detail: string; entries?: ServerEntry[] };
 
 const SERVER_DROPDOWN_NAMES = ["server", "servers", "instance", "host", "hostname", "node", "vm", "environment", "env"];
 
@@ -530,8 +541,51 @@ export async function listGrafanaServers(): Promise<GrafanaServerList> {
       }
     : await readGrafanaServerDropdown();
   if (!instances.length && body.servers.length) body.servers = uniqueServers(body.servers);
+  // Every server, not only the ones Prometheus scrapes: Fleet (Azure, tailnet, config) joined with the instances.
+  body.entries = await serverEntries(body.servers);
+  body.servers = body.entries.map((entry) => entry.id);
   grafanaServerCache = { at: Date.now(), body };
   return body;
+}
+
+const GROUP_ORDER: ServerEntry["group"][] = ["Azure VMs", "GPU / DGX", "Elastic", "Other tailnet"];
+
+function groupFor(name: string, azure: boolean, role = ""): ServerEntry["group"] {
+  const low = name.toLowerCase();
+  if (azure || /^sprouts-|^metantz/.test(low)) return "Azure VMs";
+  if (role === "dgx" || /^(dgx|spark)-/.test(low)) return "GPU / DGX";
+  if (role === "elastic" || role === "windows" || /elastic|^es-node/.test(low)) return "Elastic";
+  return "Other tailnet";
+}
+
+/** The union of Prometheus instances and the Fleet inventory, grouped, with friendly names and aliases. */
+async function serverEntries(instances: string[]): Promise<ServerEntry[]> {
+  const { fleetInventory } = await import("../fleet-inventory");
+  // The inventory is cached; on a cold start it is not waited for longer than a few seconds.
+  const inventory = await Promise.race([
+    fleetInventory().catch(() => null),
+    new Promise<null>((resolve) => setTimeout(() => resolve(null), 4000)),
+  ]);
+  const scraped = new Map(instances.map((name) => [name.toLowerCase(), name]));
+  const used = new Set<string>();
+  const entries: ServerEntry[] = [];
+  for (const machine of inventory?.machines || []) {
+    const names = [machine.id, machine.azure?.name || "", machine.tailnet?.name || ""].filter(Boolean);
+    const instance = names.map((name) => scraped.get(canonicalServerName(name).toLowerCase()) || scraped.get(name.toLowerCase())).find(Boolean) || "";
+    if (instance && used.has(instance.toLowerCase())) continue;
+    if (instance) used.add(instance.toLowerCase());
+    const id = instance || machine.id;
+    const label = displayServerName(machine.id);
+    const aliases = [...new Set([machine.id, machine.tailnet?.name || "", instance].filter((name) => name && name.toLowerCase() !== label.toLowerCase()))];
+    entries.push({ id, label, aliases, group: groupFor(machine.id, Boolean(machine.azure), machine.role), metrics: Boolean(instance) });
+  }
+  for (const instance of instances) {
+    if (used.has(instance.toLowerCase())) continue;
+    entries.push({ id: instance, label: displayServerName(instance), aliases: [], group: groupFor(instance, false), metrics: true });
+  }
+  return entries.sort(
+    (a, b) => GROUP_ORDER.indexOf(a.group) - GROUP_ORDER.indexOf(b.group) || Number(b.metrics) - Number(a.metrics) || a.label.localeCompare(b.label),
+  );
 }
 
 export async function queryGrafana(expr: string) {
@@ -662,6 +716,39 @@ export async function azureResourceHealth(group = "") {
         : `Resource health: ${health.length} resources report Available.`,
     );
   }
+  // The chat renders a card from this. It is the last line so plain readers can drop it.
+  const rich = {
+    total: rows.length,
+    scope: where,
+    source,
+    groups: [...rows.reduce((map, row) => {
+      const raw = row.group || "(no group)";
+      const key = [...map.keys()].find((k) => k.toLowerCase() === raw.toLowerCase()) || raw;
+      map.set(key, [...(map.get(key) || []), row]);
+      return map;
+    }, new Map<string, AzureResourceRow[]>()).entries()]
+      .sort((a, b) => a[0].localeCompare(b[0]))
+      .map(([name, list]) => ({
+        name,
+        regions: [...new Set(list.map((row) => row.location).filter(Boolean))],
+        resources: [...list]
+          .sort((a, b) => a.type.localeCompare(b.type) || a.name.localeCompare(b.name))
+          .map((row) => ({ name: row.name, type: azureTypeLabel(row.type) })),
+      })),
+    types: [...rows.reduce((map, row) => map.set(azureTypeLabel(row.type), (map.get(azureTypeLabel(row.type)) || 0) + 1), new Map<string, number>()).entries()]
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .map(([type, count]) => ({ type, count })),
+    health: health === null
+      ? { state: "unknown", total: 0, unavailable: [] as string[] }
+      : {
+          state: health.length ? "read" : "empty",
+          total: health.length,
+          unavailable: health
+            .filter((row) => row.properties?.availabilityState && row.properties.availabilityState !== "Available")
+            .map((row) => row.name || "unnamed"),
+        },
+  };
+  lines.push(`<!--report:azure_inventory ${JSON.stringify(rich).replace(/--/g, "\\u002d\\u002d")}-->`);
   return lines.join("\n");
 }
 
@@ -1631,6 +1718,7 @@ export async function acrTags(repo: string) {
 /** Read the running container, or start a second one from that image. Ports and env values stay on the VM. */
 async function vmContainerStep(step: Step, live: boolean): Promise<{ ok: boolean; summary: string }> {
   const service = safeName(step.args?.service || "");
+  if (!service) return { ok: false, summary: "No service or container was named, so nothing was read on the server." };
   const opened = await openMachine(step.args?.machine || "", service);
   if (!opened.ok) return { ok: false, summary: opened.summary };
   const listed = await sshExec(opened.host, opened.user, opened.pem, "docker ps -a --format '{{.Names}}|{{.Image}}'");
@@ -1941,7 +2029,8 @@ export async function executeStep(
     }
     if (step.tool === "obs.verify_release") {
       // This runs only after the Jenkins build has recorded SUCCESS. It reads that service's containers.
-      const name = safeName(step.args?.service || "sptsbackend");
+      const name = safeName(step.args?.service || "");
+      if (!name) return { ok: false, summary: "The release step did not say which service to verify, so nothing was read." };
       const reading = await readServiceSignals(name, "prometheus");
       const down = /has no container series/i.test(reading);
       return { ok: !down, summary: `After the pipeline completed. ${reading}` };
@@ -1950,7 +2039,7 @@ export async function executeStep(
       const named = (step.args?.service || "").trim();
       if (!named) return { ok: false, summary: "No service in that question matched the registry, so nothing was read." };
       const name = safeName(named);
-      return { ok: true, summary: await readServiceSignals(name, "prometheus") };
+      return { ok: true, summary: await readServiceSignals(name, "prometheus", step.args?.instances || "") };
     }
     if (step.tool === "grafana.query") {
       const named = (step.args?.service || "").trim();
@@ -1974,7 +2063,9 @@ export async function executeStep(
       return { ok: true, summary: (await azureCost(month)).summary };
     }
     if (step.tool === "acr.list_tags" || step.tool === "acr.get_digest") {
-      return { ok: true, summary: (await acrTags("sptsbackend")).summary };
+      const repo = safeName(step.args?.repo || step.args?.service || "");
+      if (!repo) return { ok: false, summary: "No image repository was named, so no tags were read." };
+      return { ok: true, summary: (await acrTags(repo)).summary };
     }
     if (step.tool.startsWith("git.")) {
       const gh = await envOrVault("GITHUB_TOKEN");
@@ -2087,7 +2178,8 @@ export async function executeStep(
       return { ok: false, summary: `${opened.summary}${fromAzure}`.trim() };
     }
     if (step.tool === "vm.status") {
-      const name = safeName(step.args?.service || "sptsbackend");
+      const name = safeName(step.args?.service || step.args?.unit || "");
+      if (!name) return { ok: false, summary: "No service was named, so no status was read on the server." };
       const output = await vmReadStatus(name, step.args?.machine || "");
       return { ok: true, summary: output };
     }
@@ -2114,6 +2206,11 @@ export async function executeStep(
       if (!liveWrites && write) return { ok: true, summary: `Would run on ${opened.machine.id} as ${opened.user}. The key file is ${opened.machine.pem}.` };
       return { ok: true, summary: `Signed in to ${opened.machine.id} as ${opened.user}.` };
     }
+    if (step.tool === "report.answer") {
+      // A follow-up answered from figures already in the chat. Nothing is read or run.
+      const answer = (step.args?.answer || "").trim();
+      return answer ? { ok: true, summary: answer } : { ok: false, summary: "The answer step came without an answer." };
+    }
     if (step.tool === "report.render") {
       return { ok: true, summary: "Report rendered from live query results" };
     }
@@ -2127,8 +2224,25 @@ export type HealthTile = {
   name: string;
   status: string;
   error_rate: number;
+  /** Where the up/down evidence came from, e.g. "Prometheus · cAdvisor on sprouts-prod". */
   tag: string;
   full_release: boolean;
+  /** Why it is degraded or down, in words. Empty when healthy. */
+  reason?: string;
+  /** Error-looking log lines per minute over the last hour, from Loki. -1 when unknown. */
+  errors_per_min?: number;
+  /** The same, averaged over the 23 hours before. -1 when unknown. */
+  baseline_per_min?: number;
+  /** CPU as a percent of one core. -1 when unknown. */
+  cpu_pct?: number;
+  mem_bytes?: number;
+  /** Memory as a percent of the container limit. -1 when no limit. */
+  mem_pct?: number;
+  /** Loki has log lines for this container. */
+  logs?: boolean;
+  /** Twelve five-minute points over the last hour. */
+  trace?: number[];
+  trace_kind?: "errors" | "cpu" | "none";
 };
 
 /** Jenkins registry names from ops-agents config/services.yaml. Shown until Prometheus answers. */
@@ -2199,7 +2313,7 @@ export function namedService(prompt: string) {
 
 /** The command line shown in the investigation trace. It matches what the step actually runs. */
 export function commandFor(step: { tool: string; job?: string; args?: Record<string, string> }) {
-  const service = safeName(step.args?.service || step.args?.container || "sptsbackend");
+  const service = safeName(step.args?.service || step.args?.container || "") || "(no service named)";
   switch (step.tool) {
     case "release.branch":
       return "read the patch release branch from the registry. No build is started.";
@@ -2537,11 +2651,16 @@ function escapeProm(value: string) {
  * The same container and host charts the Grafana metrics dashboards show.
  * Prometheus is queried directly, or through the Grafana metrics datasource.
  */
-async function readServiceSignals(name: string, source: "prometheus" | "grafana") {
+async function readServiceSignals(name: string, source: "prometheus" | "grafana", onlyInstances = "") {
   const known = await knownContainers();
   const containers = containerCandidates(safeName(name), known);
   const asked = containers.length ? containers : [safeName(name)];
-  const selector = `name=~"${asked.join("|")}"`;
+  // The decision may narrow the read to the host the question named (qwen36-prod on spark-dd23).
+  const hosts = onlyInstances
+    .split(",")
+    .map((item) => safeInstance(item))
+    .filter(Boolean);
+  const selector = `name=~"${asked.join("|")}"${hosts.length ? `,instance=~"${hosts.map(escapeProm).join("|")}"` : ""}`;
   const query = source === "grafana" ? queryGrafanaSeries : queryPrometheus;
   const [cpu, memory, receive, seen] = await Promise.all([
     query(`sum by (instance) (rate(container_cpu_user_seconds_total{${selector}}[5m])) * 100`, 8000),
@@ -2584,6 +2703,40 @@ async function readServiceSignals(name: string, source: "prometheus" | "grafana"
   return `${label} for ${asked.join(", ")}. ${containerLine}. ${hostLine}.`.slice(0, 1200);
 }
 
+export type Suggestion = { kind: "slow" | "errors"; service: string; host: string; prompt: string };
+
+let suggestionCache: { at: number; body: Suggestion[] } | null = null;
+
+/** Example questions built from what is running now: a real container on a real host, and one Loki has logs for. */
+export async function liveSuggestions(): Promise<Suggestion[]> {
+  if (suggestionCache && Date.now() - suggestionCache.at < 5 * 60 * 1000) return suggestionCache.body;
+  const out: Suggestion[] = [];
+  let rows: { metric: Record<string, string> }[] = [];
+  try {
+    rows = (await queryPrometheus('max by (name, instance) (container_last_seen{name!="",name!="/",name!="POD"})', 8000)).data?.result || [];
+  } catch {
+    rows = [];
+  }
+  const running = rows
+    .map((row) => ({ name: row.metric.name || "", host: row.metric.instance || "" }))
+    .filter((row) => SERVICE_NAME.test(row.name) && !SKIP_CONTAINERS.has(row.name) && !/exporter$/.test(row.name) && row.host);
+  const slow = running.find((row) => /prod/.test(row.host)) || running[0];
+  if (slow) {
+    out.push({ kind: "slow", service: slow.name, host: slow.host, prompt: `Why is ${slow.name} slow on ${displayServerName(slow.host)} in the last hour?` });
+  }
+  let logged: string[] = [];
+  try {
+    logged = await containersFromLogs("sprouts-prod");
+  } catch {
+    logged = [];
+  }
+  const runningNames = new Set(running.map((row) => row.name));
+  const errors = logged.find((name) => runningNames.has(name) && name !== slow?.name) || logged[0];
+  if (errors) out.push({ kind: "errors", service: errors, host: "", prompt: `Show errors for ${errors} in the last 30 minutes` });
+  suggestionCache = { at: Date.now(), body: out };
+  return out;
+}
+
 /** Container names that have logs in one environment. */
 async function containersFromLogs(env: string): Promise<string[]> {
   const res = await lokiProxy(`/loki/api/v1/label/container/values?query=${encodeURIComponent(`{service_name="${env}"}`)}`);
@@ -2607,73 +2760,251 @@ async function containerAges(selector: string) {
   return freshest;
 }
 
-function tile(name: string, status: "healthy" | "down", tag: string, known: Map<string, boolean>): HealthTile {
-  return { name, status, error_rate: -1, tag, full_release: known.get(name) || known.get(RELEASE_ALIAS[name] || "") || false };
+type PromRow = { metric: Record<string, string>; value?: [number, string]; values?: [number, string][] };
+
+/** Prometheus directly, else the Prometheus datasource inside Grafana metrics. Null when neither answers. */
+async function promRows(expr: string, timeoutMs = 12000): Promise<PromRow[] | null> {
+  try {
+    return ((await queryPrometheus(expr, timeoutMs)) as { data?: { result?: PromRow[] } }).data?.result || [];
+  } catch {
+    try {
+      return ((await queryGrafanaSeries(expr, timeoutMs)) as { data?: { result?: PromRow[] } }).data?.result || [];
+    } catch {
+      return null;
+    }
+  }
 }
 
-export async function liveHealth(instance = ""): Promise<{ services: HealthTile[]; source: "prometheus" | "registry"; checked_at: string; detail: string }> {
+function byName(rows: PromRow[] | null, label = "name") {
+  const out = new Map<string, number>();
+  for (const row of rows || []) {
+    const name = row.metric[label] || "";
+    const value = Number(row.value?.[1]);
+    if (!name || !Number.isFinite(value)) continue;
+    out.set(name, Math.max(out.get(name) ?? -Infinity, value));
+  }
+  return out;
+}
+
+function seriesByName(rows: PromRow[] | null, label = "name") {
+  const out = new Map<string, number[]>();
+  for (const row of rows || []) {
+    const name = row.metric[label] || "";
+    if (!name) continue;
+    out.set(name, (row.values || []).map((pair) => Number(pair[1]) || 0));
+  }
+  return out;
+}
+
+/** Lines that look like errors. Matched case-insensitively against each log line. */
+const ERROR_LINE = '|~ "(?i)(error|exception|traceback|fatal|panic)"';
+
+type LokiRows = { data?: { result?: { metric?: Record<string, string>; value?: [number, string]; values?: [number, string][] }[] } };
+
+async function lokiMetric(path: string, timeoutMs: number) {
+  const res = await lokiProxy(path, timeoutMs).catch(() => null);
+  if (!res?.ok) return null;
+  return ((await res.json().catch(() => null)) as LokiRows | null)?.data?.result || null;
+}
+
+/** Error-line counts per container from Loki: the last hour, the 24 hours before, and a 12-point trace. */
+async function lokiErrorSignals(env: string) {
+  const stream = `{service_name="${env}"} ${ERROR_LINE}`;
+  const nowNs = BigInt(Date.now()) * 1_000_000n;
+  const instant = (range: string) =>
+    lokiMetric(`/loki/api/v1/query?query=${encodeURIComponent(`sum by (container) (count_over_time(${stream} [${range}]))`)}&time=${nowNs}`, 25000);
+  const hourNs = 3600n * 1_000_000_000n;
+  const [last, day, trace] = await Promise.all([
+    instant("1h"),
+    instant("24h"),
+    lokiMetric(
+      `/loki/api/v1/query_range?query=${encodeURIComponent(`sum by (container) (count_over_time(${stream} [5m]))`)}&start=${nowNs - hourNs}&end=${nowNs}&step=300`,
+      25000,
+    ),
+  ]);
+  const pick = (rows: typeof last) => {
+    const out = new Map<string, number>();
+    for (const row of rows || []) {
+      const name = row.metric?.container || "";
+      if (name) out.set(name, Number(row.value?.[1]) || 0);
+    }
+    return out;
+  };
+  // Loki leaves out the five-minute steps with no matching lines, so each step is placed by its time and the gaps are zero.
+  const startSec = Number((nowNs - hourNs) / 1_000_000_000n);
+  const series = new Map<string, number[]>();
+  for (const row of trace || []) {
+    const name = row.metric?.container || "";
+    if (!name) continue;
+    const points = new Array<number>(13).fill(0);
+    for (const [ts, value] of row.values || []) {
+      const slot = Math.round((Number(ts) - startSec) / 300);
+      if (slot >= 0 && slot < points.length) points[slot] = Number(value) || 0;
+    }
+    series.set(name, points);
+  }
+  return { answered: last !== null, last: pick(last), day: day === null ? null : pick(day), series };
+}
+
+type Signals = {
+  promAnswered: boolean;
+  seen: Map<string, number>;
+  start: Map<string, number>;
+  cpu: Map<string, number>;
+  cpuLimit: Map<string, number>;
+  mem: Map<string, number>;
+  memLimit: Map<string, number>;
+  oom: Map<string, number>;
+  cpuTrace: Map<string, number[]>;
+  hosts: Map<string, string>;
+};
+
+/** cAdvisor readings per container name for one Prometheus selector. Up or down is decided from these alone. */
+async function promSignals(selector: string): Promise<Signals> {
+  const sel = `{${selector}}`;
+  const [seen, start, cpu, cpuLimit, mem, memLimit, oom, cpuTrace, hosts] = await Promise.all([
+    promRows(`max by (name) (max_over_time(container_last_seen${sel}[24h]))`, 15000),
+    promRows(`max by (name) (container_start_time_seconds${sel})`),
+    promRows(`sum by (name) (rate(container_cpu_usage_seconds_total${sel}[5m]))`),
+    promRows(`max by (name) (container_spec_cpu_quota${sel} / container_spec_cpu_period${sel})`),
+    promRows(`max by (name) (container_memory_working_set_bytes${sel})`),
+    promRows(`max by (name) (container_spec_memory_limit_bytes${sel} > 0 < 1e15)`),
+    promRows(`sum by (name) (increase(container_oom_events_total${sel}[1h]))`),
+    promRows(`sum by (name) (rate(container_cpu_usage_seconds_total${sel}[5m]))[1h:5m]`, 15000),
+    promRows(`max by (name, instance) (container_last_seen${sel})`),
+  ]);
+  const hostOf = new Map<string, string>();
+  for (const row of hosts || []) if (row.metric.name && row.metric.instance) hostOf.set(row.metric.name, row.metric.instance);
+  return {
+    promAnswered: seen !== null,
+    seen: byName(seen),
+    start: byName(start),
+    cpu: byName(cpu),
+    cpuLimit: byName(cpuLimit),
+    mem: byName(mem),
+    memLimit: byName(memLimit),
+    oom: byName(oom),
+    cpuTrace: seriesByName(cpuTrace),
+    hosts: hostOf,
+  };
+}
+
+function boardTile(
+  name: string,
+  known: Map<string, boolean>,
+  prom: Signals,
+  logs: Awaited<ReturnType<typeof lokiErrorSignals>> | null,
+  where: string,
+): HealthTile {
+  const now = Date.now() / 1000;
+  const lastSeen = prom.seen.get(name);
+  const started = prom.start.get(name);
+  const cpuCores = prom.cpu.get(name);
+  const cpuLimit = prom.cpuLimit.get(name);
+  const mem = prom.mem.get(name);
+  const memLimit = prom.memLimit.get(name);
+  const errors1h = logs?.answered ? (logs.last.get(name) ?? 0) : undefined;
+  const day = logs?.day?.get(name);
+  const baselinePerHour = logs?.day && errors1h !== undefined ? Math.max(0, ((day ?? 0) - errors1h) / 23) : undefined;
+  const verdict = classifyHealth({
+    promAnswered: prom.promAnswered,
+    lastSeenAgeSec: lastSeen === undefined ? undefined : Math.max(0, now - lastSeen),
+    uptimeSec: started === undefined || started <= 0 ? undefined : now - started,
+    oomKills1h: prom.oom.get(name),
+    cpuOfLimitPct: cpuCores !== undefined && cpuLimit && cpuLimit > 0 ? (cpuCores / cpuLimit) * 100 : undefined,
+    memOfLimitPct: mem !== undefined && memLimit ? (mem / memLimit) * 100 : undefined,
+    errors1h,
+    baselinePerHour,
+  });
+  const host = prom.hosts.get(name) || where;
+  const errorTrace = logs?.series.get(name);
+  const hasLogs = Boolean(errorTrace?.length || (logs?.last.get(name) ?? 0) > 0 || (day ?? 0) > 0);
+  return {
+    name,
+    status: verdict.status,
+    error_rate: -1,
+    tag: prom.promAnswered ? `Prometheus · cAdvisor on ${displayServerName(host)}` : "Prometheus did not answer",
+    full_release: known.get(name) || known.get(RELEASE_ALIAS[name] || "") || false,
+    reason: verdict.reason,
+    errors_per_min: errors1h === undefined ? -1 : errors1h / 60,
+    baseline_per_min: baselinePerHour === undefined ? -1 : baselinePerHour / 60,
+    cpu_pct: cpuCores === undefined ? -1 : cpuCores * 100,
+    mem_bytes: mem === undefined ? -1 : mem,
+    mem_pct: mem !== undefined && memLimit ? (mem / memLimit) * 100 : -1,
+    logs: hasLogs,
+    trace: errorTrace?.length ? errorTrace : prom.cpuTrace.get(name) || [],
+    trace_kind: errorTrace?.length ? "errors" : prom.cpuTrace.get(name)?.length ? "cpu" : "none",
+  };
+}
+
+const boardCache = new Map<string, { at: number; body: Awaited<ReturnType<typeof liveHealthUncached>> }>();
+
+export async function liveHealth(instance = "") {
+  const key = safeInstance(instance);
+  const hit = boardCache.get(key);
+  if (hit && Date.now() - hit.at < 60_000) return hit.body;
+  const body = await liveHealthUncached(instance);
+  boardCache.set(key, { at: Date.now(), body });
+  return body;
+}
+
+async function liveHealthUncached(
+  instance = "",
+): Promise<{ services: HealthTile[]; source: "prometheus" | "registry"; checked_at: string; detail: string }> {
   const known = new Map(REGISTRY.map((svc) => [svc.name, svc.full_release]));
   const wanted = safeInstance(instance);
   const checked_at = new Date().toISOString();
+  const usable = (name: string) => SERVICE_NAME.test(name) && !SKIP_CONTAINERS.has(name);
 
-  // A log environment lists the containers Grafana logs has for that environment, not every host mixed together.
+  // A log environment (sprouts-prod): its app hosts in Prometheus decide up or down; Loki adds error counts.
   if (wanted && LOG_ENVS.includes(wanted as (typeof LOG_ENVS)[number])) {
-    const names = await containersFromLogs(wanted);
-    let ages = new Map<string, number>();
-    try {
-      ages = await containerAges(`container_last_seen{instance=~"${instancePattern(wanted)}",name!=""}`);
-    } catch {
-      ages = new Map();
-    }
-    const services = (names.length ? names : [...ages.keys()]).sort().map((name) => {
-      const age = ages.get(name);
-      const status = age !== undefined && age > 120 ? "down" : "healthy";
-      return tile(name, status, "Grafana logs", known);
-    });
-    for (const name of services.map((service) => service.name)) discovered.add(name);
+    const [prom, logs, logNames] = await Promise.all([
+      promSignals(`instance=~"${instancePattern(wanted)}",name!="",name!="/",name!="POD"`),
+      lokiErrorSignals(wanted).catch(() => null),
+      containersFromLogs(wanted).catch(() => [] as string[]),
+    ]);
+    const names = [...new Set([...prom.seen.keys(), ...logNames])].filter(usable).sort();
+    const services = names.map((name) => boardTile(name, known, prom, logs, wanted));
+    for (const name of names) discovered.add(name);
     return {
-      source: services.length ? "prometheus" : "registry",
+      source: prom.promAnswered && services.length ? "prometheus" : "registry",
       services,
       checked_at,
-      detail: `Services in ${wanted}, from Grafana logs.`,
+      detail: `Services on the ${wanted} hosts. Up or down from Prometheus (cAdvisor); error counts from Loki${logs?.answered ? "" : ", which did not answer"}.`,
     };
   }
 
   // One host: cAdvisor containers, or the Windows workloads Prometheus can actually see.
   if (wanted) {
     const pattern = instancePattern(wanted);
-    const selector = pattern
-      ? `container_last_seen{instance=~"${pattern}",name!="",name!="/",name!="POD"}`
-      : `container_last_seen{instance="${wanted}",name!="",name!="/",name!="POD"}`;
-    let ages = new Map<string, number>();
-    try {
-      ages = await containerAges(selector);
-    } catch {
-      ages = new Map();
-    }
-    const services = [...ages.entries()]
-      .sort((a, b) => a[0].localeCompare(b[0]))
-      .map(([name, age]) => tile(name, age <= 120 ? "healthy" : "down", "Prometheus", known));
+    const env = logEnvForInstance(wanted);
+    const [prom, logs] = await Promise.all([
+      promSignals(pattern ? `instance=~"${pattern}",name!="",name!="/",name!="POD"` : `instance="${wanted}",name!="",name!="/",name!="POD"`),
+      env ? lokiErrorSignals(env).catch(() => null) : Promise.resolve(null),
+    ]);
+    const names = [...prom.seen.keys()].filter(usable).sort();
+    const services = names.map((name) => boardTile(name, known, prom, logs, wanted));
     // Docker Desktop containers are not scraped here. Elasticsearch and Tailscale are.
     if (!services.length && /^elastic-node-[12]$/.test(wanted)) {
-      try {
-        const elastic = await queryPrometheus(`elasticsearch_node_api_up{instance="${wanted}"}`, 8000);
-        if ((elastic.data?.result || []).some((row) => row.value?.[1] === "1")) {
-          services.push(tile("elasticsearch", "healthy", "Elasticsearch", known));
-        }
-        const tailscale = await queryPrometheus(`windows_process_info{instance="${wanted}",process=~"tailscaled|tailscale-ipn"}`, 8000);
-        if ((tailscale.data?.result || []).length) services.push(tile("tailscale", "healthy", "Tailscale", known));
-      } catch {
-        // The detail below still says what could not be read.
-      }
+      const plain = (name: string, ok: boolean, tag: string): HealthTile => ({
+        name,
+        status: ok ? "healthy" : "down",
+        error_rate: -1,
+        tag,
+        full_release: false,
+        reason: ok ? "" : `${tag} reports it down`,
+      });
+      const elastic = await promRows(`elasticsearch_node_api_up{instance="${wanted}"}`);
+      if (elastic?.length) services.push(plain("elasticsearch", elastic.some((row) => row.value?.[1] === "1"), "Prometheus · elasticsearch exporter"));
+      const tailscale = await promRows(`windows_process_info{instance="${wanted}",process=~"tailscaled|tailscale-ipn"}`);
+      if (tailscale?.length) services.push(plain("tailscale", true, "Prometheus · windows exporter"));
     }
     for (const name of services.map((service) => service.name)) discovered.add(name);
-    const env = logEnvForInstance(wanted);
     const label = displayServerName(wanted);
     const windows = /^elastic-node-[12]$/.test(wanted);
     const found = services.map((service) => service.name);
     return {
-      source: services.length ? "prometheus" : "registry",
+      source: prom.promAnswered && services.length ? "prometheus" : "registry",
       services,
       checked_at,
       detail: windows
@@ -2682,20 +3013,28 @@ export async function liveHealth(instance = ""): Promise<{ services: HealthTile[
           : `${label} did not report Elasticsearch or Tailscale.`
         : services.length
           ? `Services on ${label}${env ? ` (${env})` : ""}.`
-          : `No containers on ${label}.`,
+          : prom.promAnswered
+            ? `No containers on ${label}.`
+            : "Prometheus did not answer.",
     };
   }
 
-  // No instance selected: every running container, still without padding names that are not actually running.
+  // No instance selected: every running container, up or down by last-seen age only (kept light, used by other pages).
   let ages = new Map<string, number>();
   try {
     ages = await containerAges('container_last_seen{name!="",name!="/",name!="POD"}');
   } catch {
     ages = new Map();
   }
-  const services = [...ages.entries()]
+  const services: HealthTile[] = [...ages.entries()]
     .sort((a, b) => a[0].localeCompare(b[0]))
-    .map(([name, age]) => tile(name, age <= 120 ? "healthy" : "down", "Prometheus", known));
+    .map(([name, age]) => ({
+      name,
+      status: age <= DOWN_AFTER_SEC ? "healthy" : "down",
+      error_rate: -1,
+      tag: "Prometheus · cAdvisor",
+      full_release: known.get(name) || known.get(RELEASE_ALIAS[name] || "") || false,
+    }));
   for (const name of services.map((service) => service.name)) discovered.add(name);
   return { source: services.length ? "prometheus" : "registry", services, checked_at, detail: "All instances." };
 }

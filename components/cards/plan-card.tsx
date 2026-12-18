@@ -1,7 +1,6 @@
 "use client";
 
 import { useState } from "react";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { stepLabel } from "@/lib/labels";
@@ -10,10 +9,10 @@ import { toast } from "sonner";
 import { Check } from "lucide-react";
 
 const TIER: Record<string, string> = {
-  T0: "bg-gray-100 text-gray-700",
-  T1: "bg-amber-100 text-amber-800",
-  T2: "bg-red-100 text-red-700",
-  T3: "bg-[repeating-linear-gradient(45deg,#fecaca,#fecaca_6px,#fff_6px,#fff_12px)] text-red-800",
+  T0: "text-[var(--quiet)]",
+  T1: "text-[var(--warn)]",
+  T2: "text-[var(--bad)]",
+  T3: "text-[var(--bad)] underline decoration-double",
 };
 
 export function PlanCard({
@@ -59,58 +58,72 @@ export function PlanCard({
   }
 
   return (
-    <div className="rounded-xl border border-[#E3E7EE] bg-white p-4">
+    <div className="border-y border-[var(--ink)] py-4">
       <div className="mb-3 flex items-center justify-between">
         <div>
-          <p className="text-sm font-semibold">Plan · {run.workflow.replaceAll("_", " ")}</p>
-          <p className="text-xs text-[#6B7280]">{plan.steps.length} steps</p>
+          <p className="display text-lg capitalize">The plan: {run.workflow.replaceAll("_", " ")}</p>
+          <p className="text-xs text-[var(--quiet)]">
+            {plan.steps.length} step{plan.steps.length === 1 ? "" : "s"}
+          </p>
         </div>
-        <span className={`rounded-full px-2 py-0.5 text-xs font-medium ${TIER[plan.max_tier]}`}>{plan.max_tier}</span>
+        <span className={`figure text-xl ${TIER[plan.max_tier]}`}>{plan.max_tier}</span>
       </div>
-      <ol className="space-y-2">
-        {plan.steps.map((step) => (
-          <li key={step.id} className="flex items-start gap-2 text-sm">
-            <span className={`mt-0.5 rounded px-1.5 py-0.5 text-[10px] font-medium ${TIER[step.tier]}`}>{step.tier}</span>
-            <div>
-              <div className="font-medium">{stepLabel(step.tool, step.args)}</div>
-              {step.job && <div className="font-mono text-xs text-[#6B7280]">{step.job}</div>}
-              {step.args?.command && <div className="font-mono text-xs text-[#6B7280]">{step.args.command}</div>}
+      <ol className="divide-y divide-[var(--rule)]">
+        {plan.steps.map((step, index) => (
+          <li key={step.id} className="relative flex items-start gap-3 py-2.5 text-sm">
+            <span
+              className={`figure flex w-7 shrink-0 justify-end pt-0.5 text-lg leading-none ${
+                step.status === "succeeded" ? "text-[var(--ok)]" : step.status === "failed" ? "text-[var(--bad)]" : "text-[var(--quiet)]"
+              }`}
+            >
+              {step.status === "succeeded" ? <Check className="h-4 w-4" /> : index + 1}
+            </span>
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-medium">{stepLabel(step.tool, step.args)}</span>
+                <span className={`text-[10.5px] font-semibold tracking-[0.12em] ${TIER[step.tier]}`}>{step.tier}</span>
+              </div>
+              {step.job && <div className="mt-1 inline-block font-mono text-xs text-[var(--quiet)]">{step.job}</div>}
+              {step.args?.command && <div className="mt-1 bg-[#1c1a16] px-2 py-1 font-mono text-xs text-[#e9e1cc]">$ {step.args.command}</div>}
               {step.summary && step.summary.length < 220 && !/untagged:|Deleted Images|Total reclaimed/i.test(step.summary) && (
                 <div
                   className={`text-xs ${
-                    step.status === "failed" ? "text-[#E5484D]" : step.status === "skipped" ? "text-[#6B7280]" : "text-[#16A34A]"
+                    step.status === "failed" ? "text-[var(--bad)]" : step.status === "skipped" ? "text-[var(--quiet)]" : "text-[var(--ok)]"
                   }`}
                 >
                   {step.summary}
                 </div>
               )}
             </div>
-            {step.status && <Badge variant="outline" className="ml-auto text-[10px]">{step.status}</Badge>}
+            {step.status && <span className="smallcaps ml-auto !text-[9.5px]">{step.status}</span>}
           </li>
         ))}
       </ol>
       {plan.max_tier === "T2" && waiting && (
         <div className="mt-3">
-          <p className="mb-1 text-xs text-[#6B7280]">Type the target name to confirm this deletion: {plan.typed_target}</p>
+          <p className="mb-1 text-xs text-[var(--quiet)]">Type the target name to confirm this deletion: {plan.typed_target}</p>
           <Input value={typed} onChange={(e) => setTyped(e.target.value)} placeholder={plan.typed_target} />
         </div>
       )}
       {waiting && (
         <div className="mt-4 flex flex-wrap items-center justify-end gap-2">
-          <Button variant="ghost" className="text-[#E5484D]" onClick={() => decide("cancel")}>
+          <Button variant="ghost" className="text-[var(--bad)] hover:bg-transparent hover:underline" onClick={() => decide("cancel")}>
             Reject
           </Button>
           {canApprove ? (
-            <Button className="bg-[#6D5EF6]" onClick={() => decide("approve")}>
+            <Button
+              className="rounded-[3px] bg-[var(--ink)] px-5 text-[var(--paper)] hover:bg-[color-mix(in_srgb,var(--ink)_86%,var(--signal))]"
+              onClick={() => decide("approve")}
+            >
               {run.gate === "requester" ? "Confirm" : "Approve"}
             </Button>
           ) : (
-            <p className="text-xs text-[#6B7280]">Waiting for an admin. The email and the notification are already sent.</p>
+            <p className="text-xs italic text-[var(--quiet)]">Waiting for an admin. The email and the notification are already sent.</p>
           )}
         </div>
       )}
       {confirmed && (
-        <p className="mt-3 inline-flex items-center gap-1 text-sm font-medium text-[#15803D]">
+        <p className="mt-3 inline-flex items-center gap-1 text-sm font-medium text-[var(--ok)]">
           <Check className="h-4 w-4" /> Confirmed
         </p>
       )}

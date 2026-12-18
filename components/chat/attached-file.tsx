@@ -46,9 +46,9 @@ export function AttachedFile({ file }: { file: StoredFile }) {
       <button
         type="button"
         onClick={() => setOpen(true)}
-        className="inline-flex max-w-full items-center gap-2 rounded-xl border border-[#E3E7EE] bg-white px-3 py-2 text-left text-sm text-[#1F2937] shadow-[0_4px_16px_rgba(31,36,48,0.05)]"
+        className="inline-flex max-w-full items-center gap-2 rounded-[3px] border border-[var(--rule)] bg-[color-mix(in_srgb,var(--paper)_55%,white)] px-3 py-2 text-left text-sm text-[var(--ink)] "
       >
-        <Paperclip className="h-4 w-4 shrink-0 text-[#6D5EF6]" />
+        <Paperclip className="h-4 w-4 shrink-0 text-[var(--signal)]" />
         <span className="min-w-0 truncate">{file.name}</span>
       </button>
       {open && typeof document !== "undefined"
@@ -58,18 +58,18 @@ export function AttachedFile({ file }: { file: StoredFile }) {
                 role="dialog"
                 aria-modal="true"
                 aria-label={file.name}
-                className="flex max-h-[80vh] w-full max-w-2xl flex-col rounded-xl bg-white text-sm text-[#1F2937] shadow-[0_16px_50px_rgba(31,36,48,0.18)] ring-1 ring-[#E3E7EE]"
+                className="flex max-h-[80vh] w-full max-w-2xl flex-col rounded-[3px] bg-[color-mix(in_srgb,var(--paper)_55%,white)] text-sm text-[var(--ink)]  ring-1 ring-[var(--rule)]"
                 onClick={(event) => event.stopPropagation()}
               >
-                <div className="flex items-center justify-between gap-3 border-b border-[#E3E7EE] px-4 py-3">
+                <div className="flex items-center justify-between gap-3 border-b border-[var(--rule)] px-4 py-3">
                   <p className="min-w-0 truncate font-medium">{file.name}</p>
-                  <button type="button" aria-label="Close file" onClick={() => setOpen(false)} className="text-[#6B7280]">
+                  <button type="button" aria-label="Close file" onClick={() => setOpen(false)} className="text-[var(--quiet)]">
                     <X className="h-4 w-4" />
                   </button>
                 </div>
-                <pre className="min-h-0 flex-1 overflow-auto whitespace-pre-wrap px-4 py-3 text-xs leading-5 text-[#374151]">{file.text}</pre>
-                <div className="flex justify-end border-t border-[#E3E7EE] bg-[#F7F8FB] px-4 py-3">
-                  <button type="button" onClick={() => downloadFile(file)} className="rounded-lg bg-[#6D5EF6] px-3 py-1.5 text-sm text-white">
+                <pre className="min-h-0 flex-1 overflow-auto whitespace-pre-wrap px-4 py-3 text-xs leading-5 text-[var(--ink)]">{file.text}</pre>
+                <div className="flex justify-end border-t border-[var(--rule)] bg-[color-mix(in_srgb,var(--ink)_4%,transparent)] px-4 py-3">
+                  <button type="button" onClick={() => downloadFile(file)} className="rounded-lg bg-[var(--ink)] px-3 py-1.5 text-sm text-white">
                     Download
                   </button>
                 </div>

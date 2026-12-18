@@ -11,8 +11,11 @@ import { SproutsBars } from "@/components/sprouts/bars";
 import { InvestigationTrace } from "@/components/chat/investigation-trace";
 import { ServiceReport } from "@/components/chat/service-report";
 import { ApiFindingView } from "@/components/chat/api-finding";
-import { investigationWriteup, parseApiFinding, parseRunningServices, plainSignInReport, stripReportMarkup, writeupFromStored, type Writeup } from "@/lib/report-text";
+import { FormattedSummary, RichReportCard, parseRichReport } from "@/components/chat/rich-report";
+import { AssistantMark, suggestedPrompts } from "@/components/ui/page-kit";
+import { useLiveSuggestions } from "@/lib/use-suggestions";
 import { api } from "@/lib/core";
+import { investigationWriteup, parseApiFinding, parseRunningServices, plainSignInReport, stripReportMarkup, writeupFromStored, type Writeup } from "@/lib/report-text";
 
 type Chat = { id: string; title: string; project_id: string; report: string | null; run_id: string | null; owner_id: string };
 type Msg = { id: string; role: "user" | "assistant"; content: string; payload: Record<string, unknown> | null };
@@ -35,71 +38,50 @@ type Run = {
 function reportFor(run: Run) {
   if (run.state === "awaiting_approval" || run.state === "running") return null;
   if (run.workflow === "reply" || run.workflow === "ssh" || !run.report) return null;
+  const question = run.prompt.split("\nAttached file:")[0];
+  // A cost review or inventory step gets its own card. Any other step stays in the plain report.
+  const steps = (run.plan?.steps || []).filter((step) => step.status && step.status !== "skipped");
+  const rich = steps.map((step) => (step.status === "succeeded" ? parseRichReport(step.summary) : null));
+  const plain = steps.filter((_, index) => !rich[index]);
+  const cards = rich.filter((item): item is NonNullable<typeof item> => Boolean(item));
   // This card belongs to this run only. A later question has its own run.
-  const fromRun = run.plan?.steps?.length
-    ? investigationWriteup({
-        service: run.services?.[0] || "the service",
-        prompt: run.prompt.split("\nAttached file:")[0],
-        steps: run.plan.steps.map((step) => ({ tool: step.tool, status: step.status, summary: step.summary })),
-      })
-    : writeupFromStored(run.report, run.services?.[0] || "the service", run.prompt);
-  const pdf = (run.plan?.steps || []).map((step) => (step.summary || "").match(/PDF report: \/api\/v1\/(reports\/[a-zA-Z0-9_.-]+\.pdf)/)?.[1]).find(Boolean);
+  const fromRun = !cards.length
+    ? run.plan?.steps?.length
+      ? investigationWriteup({
+          service: run.services?.[0] || "the service",
+          prompt: question,
+          steps: run.plan.steps.map((step) => ({ tool: step.tool, status: step.status, summary: step.summary })),
+        })
+      : writeupFromStored(run.report, run.services?.[0] || "the service", run.prompt)
+    : plain.length
+      ? investigationWriteup({
+          service: run.services?.[0] || "the service",
+          prompt: question,
+          steps: plain.map((step) => ({ tool: step.tool, status: step.status, summary: step.summary })),
+        })
+      : null;
   return (
     <>
-      {pdf ? <PdfDownload path={pdf} /> : null}
-      <ReportCard writeup={fromRun} fallback={run.report} />
+      {cards.map((report, index) => (
+        <RichReportCard key={`${run.run_id}-${index}`} report={report} question={question} />
+      ))}
+      {fromRun || !cards.length ? <ReportCard writeup={fromRun} fallback={run.report} /> : null}
     </>
-  );
-}
-
-/** The cost review's PDF. Fetched with the console session, then saved under its own file name. */
-function PdfDownload({ path }: { path: string }) {
-  const [busy, setBusy] = useState(false);
-  const [failed, setFailed] = useState("");
-  return (
-    <div className="mb-2 flex items-center gap-3">
-      <button
-        type="button"
-        disabled={busy}
-        className="rounded-lg bg-[#6D5EF6] px-3 py-1.5 text-sm text-white disabled:opacity-50"
-        onClick={async () => {
-          setBusy(true);
-          setFailed("");
-          try {
-            const res = await api(path);
-            if (!res.ok) throw new Error(res.status === 404 ? "The PDF is no longer on the console." : `Download failed (${res.status}).`);
-            const url = URL.createObjectURL(await res.blob());
-            const link = document.createElement("a");
-            link.href = url;
-            link.download = path.split("/").pop() || "report.pdf";
-            link.click();
-            setTimeout(() => URL.revokeObjectURL(url), 5000);
-          } catch (err) {
-            setFailed(err instanceof Error ? err.message : "Download failed.");
-          } finally {
-            setBusy(false);
-          }
-        }}
-      >
-        {busy ? "Preparing PDF…" : "Download PDF report"}
-      </button>
-      {failed ? <span className="text-xs text-[#B42318]">{failed}</span> : null}
-    </div>
   );
 }
 
 function ReportCard({ writeup, fallback }: { writeup: Writeup | null; fallback: string | null }) {
   if (!writeup) {
     return (
-      <article className="rounded-2xl border border-[#E3E7EE] bg-white p-4 text-sm whitespace-pre-wrap">
-        <p className="mb-2 text-xs font-medium text-[#6D5EF6]">Investigation report</p>
+      <article className="border-t border-[var(--ink)] pt-4 text-sm whitespace-pre-wrap">
+        <p className="smallcaps mb-2">Investigation report</p>
         {fallback}
       </article>
     );
   }
   return (
-    <article className="rounded-2xl border border-[#E3E7EE] bg-white p-5 text-sm text-[#1F2937]">
-      <p className="mb-2 text-xs font-medium text-[#6D5EF6]">Investigation report</p>
+    <article className="border-t border-[var(--ink)] pt-4 text-[14.5px] text-[var(--ink)]">
+      <p className="smallcaps mb-2">Investigation report</p>
       <p className="mb-4 leading-6">{writeup.lead}</p>
       <ol className="space-y-4">
         {writeup.steps.map((step, index) => {
@@ -112,19 +94,20 @@ function ReportCard({ writeup, fallback }: { writeup: Writeup | null; fallback: 
               {finding ? (
                 <ApiFindingView finding={finding} />
               ) : (
-                <p className="mt-1 whitespace-pre-wrap leading-6 text-[#4B5563]">{stripReportMarkup(step.detail)}</p>
+                <FormattedSummary text={stripReportMarkup(step.detail)} />
               )}
             </li>
           );
         })}
       </ol>
-      <p className="mt-4 border-t border-[#E3E7EE] pt-3 leading-6 text-[#374151]">{writeup.conclusion}</p>
+      <p className="display mt-4 border-t border-[var(--rule)] pt-3 text-[1.05rem] leading-7 italic">{writeup.conclusion}</p>
     </article>
   );
 }
 
 export default function ChatPage() {
   const params = useParams<{ id: string }>();
+  const liveSuggestions = useLiveSuggestions();
   const [chat, setChat] = useState<Chat | null>(null);
   const [messages, setMessages] = useState<Msg[]>([]);
   const [runs, setRuns] = useState<Record<string, Run>>({});
@@ -226,8 +209,28 @@ export default function ChatPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [params.id, watch]);
 
+  // A chat with one short exchange (a greeting) gets a hero with ideas instead of a lonely bubble.
+  const shortChat = messages.filter((item) => item.role === "user").length <= 1 && !Object.values(runs).some((item) => item.plan?.steps?.length);
+  const [sendingHint, setSendingHint] = useState(false);
+  async function askHere(prompt: string) {
+    if (!chat) return;
+    setSendingHint(true);
+    setPendingFrom(messages.length);
+    setPending(prompt);
+    try {
+      await api("chats", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ content: prompt, chat_id: chat.id, project_id: chat.project_id }),
+      });
+    } finally {
+      setSendingHint(false);
+      setWatch((value) => value + 1);
+    }
+  }
+
   return (
-    <div className="flex h-full min-h-0">
+    <div className="paper flex h-full min-h-0">
       <Recents activeId={params.id} />
       <div className="flex min-w-0 flex-1 flex-col">
         {loading && (
@@ -236,14 +239,14 @@ export default function ChatPage() {
           </div>
         )}
         {!loading && !chat && (
-          <div className="p-8 text-sm text-[#6B7280]">
+          <div className="p-8 text-sm text-[var(--quiet)]">
             {hidden === "forbidden" ? "This chat belongs to another operator." : "This chat is no longer here."}
           </div>
         )}
         {chat && (
           <>
-            <div ref={thread} className="flex-1 overflow-auto px-4 py-6">
-              <div className="mx-auto max-w-2xl space-y-4">
+            <div ref={thread} className="paper flex-1 overflow-auto px-6 py-10">
+              <div className="mx-auto max-w-3xl space-y-6">
                 {messages.map((m) => {
                   const own = runs[String(m.payload?.run_id || "")];
                   const ssh = own?.workflow === "ssh" || m.payload?.workflow === "ssh";
@@ -265,7 +268,11 @@ export default function ChatPage() {
                       <div key={m.id} className="flex justify-end">
                         <div className="flex max-w-[80%] flex-col items-end gap-2">
                           {file ? <AttachedFile file={file} /> : null}
-                          {question ? <div className="rounded-2xl bg-[#6D5EF6] px-4 py-2 text-sm text-white">{question}</div> : null}
+                          {question ? (
+                            <div className="display border-r-2 border-[var(--ink)] pr-4 text-right text-[1.15rem] leading-7 text-[var(--ink)]">
+                              {question}
+                            </div>
+                          ) : null}
                         </div>
                       </div>
                     );
@@ -273,7 +280,11 @@ export default function ChatPage() {
                   const listed = ssh && text ? parseRunningServices(text) : null;
                   const command = own?.plan?.steps?.map((step) => step.command).filter(Boolean).join("\n") || "";
                   return (
-                    <div key={m.id} className="space-y-4">
+                    <div key={m.id} className="flex gap-3">
+                      <div className="pt-1">
+                        <AssistantMark size="sm" />
+                      </div>
+                      <div className="min-w-0 flex-1 space-y-4">
                       {listed ? (
                         <ServiceReport where={listed.where} noun={listed.noun} names={listed.names} command={command} />
                       ) : text ? (
@@ -287,24 +298,50 @@ export default function ChatPage() {
                       ) : null}
                       {own && ssh ? <InvestigationTrace run={own} /> : null}
                       {own && !listed && !ssh ? reportFor(own) : null}
+                      </div>
                     </div>
                   );
                 })}
+                {!pendingLive && shortChat ? (
+                  <div className="border-t-[3px] border-double border-[var(--ink)] pt-4">
+                    <p className="smallcaps">Where to next</p>
+                    <h2 className="display mt-1 text-xl italic">Pick up one of these, or ask anything below.</h2>
+                    <ol className="mt-3">
+                      {suggestedPrompts(liveSuggestions).map((item, index) => (
+                        <li key={item.title} className="border-b border-[var(--rule)]">
+                          <button
+                            type="button"
+                            disabled={sendingHint}
+                            onClick={() => void askHere(item.prompt)}
+                            className="group grid w-full grid-cols-[1.75rem_minmax(0,1fr)_auto] items-baseline gap-3 py-3 text-left disabled:opacity-60"
+                          >
+                            <span className="figure text-lg text-[var(--quiet)]">{index + 1}</span>
+                            <span className="min-w-0">
+                              <span className="block text-[15px] font-semibold group-hover:underline group-hover:decoration-1 group-hover:underline-offset-4">{item.title}</span>
+                              <span className="mt-0.5 line-clamp-2 block text-[13px] leading-5 text-[var(--quiet)]">{item.prompt}</span>
+                            </span>
+                            <span className="text-[var(--quiet)] transition-transform duration-200 group-hover:translate-x-1 motion-reduce:transition-none">→</span>
+                          </button>
+                        </li>
+                      ))}
+                    </ol>
+                  </div>
+                ) : null}
                 {pendingLive && arrived < 1 && (
                   <div className="flex justify-end">
-                    <div className="max-w-[80%] rounded-2xl bg-[#6D5EF6] px-4 py-2 text-sm text-white">{asked}</div>
+                    <div className="display max-w-[80%] border-r-2 border-[var(--ink)] pr-4 text-right text-[1.15rem] leading-7 text-[var(--ink)]">{asked}</div>
                   </div>
                 )}
                 {pendingLive && <ProcessingCard />}
                 {liveHealth && (
-                  <p className="rounded-xl border border-[#E3E7EE] bg-white px-4 py-3 text-sm">
+                  <p className="border-l-2 border-[var(--ink)] pl-4 text-sm">
                     Health endpoint just now: <span className="font-medium">{liveHealth.name}</span> is {liveHealth.status}.
                   </p>
                 )}
                 {run?.state === "running" && run.workflow !== "reply" && run.workflow !== "ssh" && <InvestigationTrace run={run} />}
               </div>
             </div>
-            <div className="border-t border-[#E3E7EE] bg-[#F7F8FB] px-4 py-3">
+            <div className="paper px-4 pt-2 pb-4">
               <Composer
                 chatId={chat.id}
                 projectId={chat.project_id}

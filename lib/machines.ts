@@ -16,6 +16,8 @@ export type Machine = {
   host_hints: string[];
   user?: string;
   host?: string;
+  /** No PEM by design: reached over Tailscale SSH (or a password for the Windows nodes). */
+  keyless?: boolean;
 };
 
 /** The five tagged machines. A missing file leaves the list empty. */
@@ -66,6 +68,8 @@ export function selectMachine(prompt: string): Machine {
     if (machine.product === product) score += 5;
     if (machine.env === env) score += 4;
     if (machine.role === role) score += 4;
+    // A question never lands on the other environment's machine: with no test VM for a product, a test question stays on a test VM.
+    if (machine.env !== env) score -= 20;
     if (score > bestScore) {
       best = machine;
       bestScore = score;

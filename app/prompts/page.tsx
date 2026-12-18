@@ -29,7 +29,7 @@ export default function PromptsPage() {
   }, []);
 
   if (me && me.user.role !== "admin") {
-    return <div className="p-6 text-sm text-[#6B7280]">Prompt library is admin-only. Members still see enabled chips on Home.</div>;
+    return <div className="p-6 text-sm text-[var(--quiet)]">Prompt library is admin-only. Members still see enabled chips on Home.</div>;
   }
 
   async function save() {
@@ -55,14 +55,14 @@ export default function PromptsPage() {
   return (
     <div className="flex-1 overflow-auto p-4 md:p-6">
       <h1 className="mb-1 text-lg font-semibold">Prompt library</h1>
-      <p className="mb-4 max-w-2xl text-sm text-[#6B7280]">
+      <p className="mb-4 max-w-2xl text-sm text-[var(--quiet)]">
         Admins control which chips appear on Home and in the Ask drawer. Members only see prompts that are enabled and not marked admin-only.
       </p>
-      <section className="mb-6 rounded-xl border border-[#E3E7EE] bg-white p-4">
+      <section className="mb-6 rounded-[3px] border border-[var(--rule)] bg-[color-mix(in_srgb,var(--paper)_55%,white)] p-4">
         <h2 className="mb-3 text-sm font-semibold">Add a prompt</h2>
         <div className="grid gap-2 md:grid-cols-2">
           <Input placeholder="Title" value={title} onChange={(e) => setTitle(e.target.value)} />
-          <select className="rounded-lg border border-[#E3E7EE] px-2 text-sm" value={agent} onChange={(e) => setAgent(e.target.value as "release" | "operations")}>
+          <select className="rounded-lg border border-[var(--rule)] px-2 text-sm" value={agent} onChange={(e) => setAgent(e.target.value as "release" | "operations")}>
             <option value="release">Release agent</option>
             <option value="operations">Operations agent</option>
           </select>
@@ -72,16 +72,16 @@ export default function PromptsPage() {
           <input type="checkbox" checked={adminOnly} onChange={(e) => setAdminOnly(e.target.checked)} />
           Admin-only (production, cost, Azure)
         </label>
-        <Button className="mt-3 bg-[#6D5EF6]" disabled={!title.trim() || !prompt.trim()} onClick={() => void save()}>
+        <Button className="mt-3 bg-[var(--ink)]" disabled={!title.trim() || !prompt.trim()} onClick={() => void save()}>
           Save prompt
         </Button>
       </section>
       <ul className="space-y-2">
         {prompts.map((p) => (
-          <li key={p.id} className="flex items-start justify-between gap-3 rounded-xl border border-[#E3E7EE] bg-white p-4">
+          <li key={p.id} className="flex items-start justify-between gap-3 rounded-[3px] border border-[var(--rule)] bg-[color-mix(in_srgb,var(--paper)_55%,white)] p-4">
             <div>
               <div className="text-sm font-medium">{p.title}</div>
-              <div className="text-xs text-[#6B7280]">
+              <div className="text-xs text-[var(--quiet)]">
                 {p.agent} · {p.adminOnly ? "admin only" : "everyone"}
               </div>
               <p className="mt-1 text-sm">{p.prompt}</p>

@@ -2,7 +2,8 @@
 
 import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { ChevronDown } from "lucide-react";
+import { Check, ChevronDown } from "lucide-react";
+import { EmptyState, INK, MOTION, MUTED, PageHeader, PageShell, Pill, type PillTone, Skeleton, StatRow, StatTile } from "@/components/ui/page-kit";
 import { toast } from "sonner";
 import { readJson } from "@/lib/api";
 import { useStage } from "@/lib/stage-context";
@@ -10,14 +11,30 @@ import { displayServerName } from "@/lib/server-name";
 import { formatIst } from "@/lib/time";
 import { api } from "@/lib/core";
 
-type Svc = { name: string; status: string; error_rate: number; tag: string; full_release: boolean };
+type Svc = {
+  name: string;
+  status: string;
+  error_rate: number;
+  tag: string;
+  full_release: boolean;
+  reason?: string;
+  errors_per_min?: number;
+  baseline_per_min?: number;
+  cpu_pct?: number;
+  mem_bytes?: number;
+  mem_pct?: number;
+  logs?: boolean;
+  trace?: number[];
+  trace_kind?: "errors" | "cpu" | "none";
+};
 type HealthBoard = { services?: Svc[]; source?: "prometheus" | "registry"; checked_at?: string; detail?: string };
 
-const STATUS_COLOR: Record<string, string> = {
-  healthy: "text-[#16A34A]",
-  degraded: "text-[#D97706]",
-  down: "text-[#E5484D]",
-  unmonitored: "text-[#6B7280]",
+const STATUS_TONE: Record<string, PillTone> = { healthy: "ok", degraded: "warn", down: "bad", unmonitored: "muted" };
+const LAMP: Record<string, string> = {
+  healthy: "bg-[var(--ok)]",
+  degraded: "bg-[var(--warn)]",
+  down: "bg-[var(--bad)]",
+  unmonitored: "border border-[var(--quiet)] bg-transparent",
 };
 
 export default function HealthPage() {
@@ -29,7 +46,10 @@ export default function HealthPage() {
   const [busy, setBusy] = useState("");
   const [focus, setFocus] = useState("");
   const router = useRouter();
-  const { stage, servers, setStage } = useStage();
+  const { stage, servers, entries, setStage } = useStage();
+  const current = entries.find((entry) => entry.id === stage);
+  const noMetrics = Boolean(current && !current.metrics);
+  const labelFor = (id: string) => entries.find((entry) => entry.id === id)?.label || displayServerName(id);
   const [menuOpen, setMenuOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
 
@@ -72,13 +92,23 @@ export default function HealthPage() {
   useEffect(() => {
     // The board is the selected instance only. Wait until the menu has a name.
     if (!stage) return;
+    if (noMetrics) {
+      // Nothing scrapes this server, so there is no board to read.
+      queueMicrotask(() => {
+        setServices([]);
+        setLoading(false);
+        setError(false);
+        setCheckedAt("");
+      });
+      return;
+    }
     queueMicrotask(() => {
       setLoading(true);
       void load(stage);
     });
     const timer = setInterval(() => void load(stage), 3 * 60 * 1000);
     return () => clearInterval(timer);
-  }, [stage]);
+  }, [stage, noMetrics]);
 
   useEffect(() => {
     if (!focus || loading) return;
@@ -92,7 +122,7 @@ export default function HealthPage() {
     const res = await api("chats", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ content: `Why is ${name} ${how} since 3 pm?` }),
+      body: JSON.stringify({ content: `Why is ${name} ${how}${stage ? ` on ${displayServerName(stage)}` : ""} in the last hour?` }),
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok || !data.chat?.id) {
@@ -108,116 +138,231 @@ export default function HealthPage() {
   // The board shows the service cards and one highlighted clock. The longer explanation stays off this page.
   const checked = !loading && checkedAt ? formatIst(checkedAt) : "";
 
-  return (
-    <div className="flex-1 overflow-auto px-6 py-6">
-      <div className="mb-1 flex flex-wrap items-center justify-between gap-3">
-        <h1 className="text-2xl font-semibold tracking-tight">Service health</h1>
-        <div ref={menuRef} className="relative shrink-0 text-xs font-medium text-[#6B7280]">
-          Environment
-          <button
-            type="button"
-            aria-label="Environment"
-            aria-expanded={menuOpen}
-            disabled={!servers.length}
-            onClick={() => setMenuOpen((open) => !open)}
-            className="mt-1 flex h-10 w-56 items-center justify-between rounded-lg border border-[#D0D5DD] bg-white px-3 text-sm font-semibold text-[#1F2430] shadow-sm outline-none focus:border-[#6D5EF6] focus:ring-2 focus:ring-[#6D5EF6]/20 disabled:bg-[#F4F6FA]"
-          >
-            <span className="truncate">{stage ? displayServerName(stage) : "No hosts"}</span>
-            <ChevronDown className="h-4 w-4 shrink-0 text-[#6B7280]" />
-          </button>
-          {menuOpen && (
-            <div className="absolute right-0 z-30 mt-1 max-h-72 w-56 overflow-auto rounded-lg border border-[#D0D5DD] bg-white py-1 shadow-lg">
-              {servers.map((option) => {
-                const selected = option === stage;
-                return (
-                  <button
-                    key={option.toLowerCase()}
-                    type="button"
-                    className={`block w-full truncate px-3 py-2 text-left text-sm ${selected ? "bg-[#F3F0FF] font-semibold text-[#4C1D95]" : "text-[#1F2430] hover:bg-[#F4F6FA]"}`}
-                    onClick={() => {
-                      setStage(option);
-                      setMenuOpen(false);
-                    }}
-                  >
-                    {displayServerName(option)}
-                  </button>
-                );
-              })}
-            </div>
-          )}
-        </div>
-      </div>
-      {loading && <p className="mb-5 text-sm text-[#6B7280]">Loading service health…</p>}
-      {checked && (
-        <p className="mb-5 text-sm text-[#6B7280]">
-          Last check <span className="rounded-md bg-[#F3F0FF] px-2 py-0.5 font-medium text-[#6D5EF6]">{checked}</span>
-        </p>
-      )}
-      {loading && (
-        <div className="mb-4 h-1.5 overflow-hidden rounded-full bg-[#E3E7EE]" role="progressbar" aria-label="Loading service health">
-          <div className="h-full w-1/3 rounded-full bg-[#6D5EF6]" style={{ animation: "ops-load 1.1s ease-in-out infinite" }} />
-          <style>{`@keyframes ops-load { 0% { transform: translateX(-120%); } 100% { transform: translateX(380%); } }`}</style>
+  const count = (status: string) => services.filter((service) => service.status === status).length;
+  const order: Record<string, number> = { down: 0, degraded: 1, healthy: 2, unmonitored: 3 };
+  const sorted = [...services].sort((a, b) => (order[a.status] ?? 4) - (order[b.status] ?? 4) || a.name.localeCompare(b.name));
+
+  const picker = (
+    <div ref={menuRef} className="relative shrink-0">
+      <p className="smallcaps mb-1">Reading from</p>
+      <button
+        type="button"
+        aria-label="Environment"
+        aria-expanded={menuOpen}
+        disabled={!servers.length}
+        onClick={() => setMenuOpen((open) => !open)}
+        className={`${MOTION} display flex w-64 items-baseline gap-2 border-b border-[var(--ink)] pb-1 text-xl text-[var(--ink)] outline-none focus-visible:border-[var(--signal)] disabled:opacity-60`}
+      >
+        <span className="flex-1 truncate text-left">{stage ? labelFor(stage) : "No hosts"}</span>
+        <ChevronDown className={`${MOTION} h-4 w-4 shrink-0 self-center text-[var(--quiet)] ${menuOpen ? "rotate-180" : ""}`} />
+      </button>
+      {menuOpen && (
+        <div className="paper absolute right-0 z-30 mt-2 max-h-[28rem] w-72 overflow-auto border border-[var(--ink)] p-1 ">
+          {(entries.length ? entries : servers.map((id) => ({ id, label: displayServerName(id), aliases: [] as string[], group: "Servers", metrics: true }))).map((entry, index, list) => {
+            const selected = entry.id === stage;
+            const header = index === 0 || list[index - 1].group !== entry.group;
+            return (
+              <div key={entry.id.toLowerCase()}>
+                {header ? <p className={`smallcaps px-3 pt-3 pb-1 ${index ? "mt-1 border-t border-[var(--rule)]" : ""}`}>{entry.group}</p> : null}
+                <button
+                  type="button"
+                  className={`flex w-full items-center gap-2 px-3 py-1.5 text-left text-sm ${
+                    selected ? "font-semibold text-[var(--ink)]" : "text-[var(--ink)] hover:bg-[color-mix(in_srgb,var(--ink)_5%,transparent)]"
+                  }`}
+                  onClick={() => {
+                    setStage(entry.id);
+                    setMenuOpen(false);
+                  }}
+                >
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate">{entry.label}</span>
+                    {entry.aliases.length ? <span className={`block truncate text-[11px] font-normal ${MUTED}`}>{entry.aliases.join(" · ")}</span> : null}
+                  </span>
+                  {!entry.metrics ? <span className={`shrink-0 text-[11px] italic ${MUTED}`}>no metrics</span> : null}
+                  {selected ? <Check className="h-4 w-4 shrink-0" /> : null}
+                </button>
+              </div>
+            );
+          })}
         </div>
       )}
-      {!loading && error && services.length === 0 && (
-        <p className="text-sm text-[#6B7280]">Service health could not be loaded. The check will try again.</p>
-      )}
-      {!loading && !error && services.length === 0 && (
-        <p className="text-sm text-[#6B7280]">{stage ? `No services on ${displayServerName(stage)}.` : "Choose an instance."}</p>
-      )}
-      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-        {services.map((service) => (
-          <article
-            key={service.name}
-            id={`service-${service.name}`}
-            className={`rounded-2xl border bg-white p-4 dark:border-white/10 dark:bg-[#1C2230] ${
-              focus === service.name ? "border-[#6D5EF6] ring-2 ring-[#6D5EF6]/30" : "border-[#E6E8EF]"
-            }`}
-          >
-            <div className="flex items-center justify-between gap-2">
-              <h2 className="text-sm font-semibold">{service.name}</h2>
-              <span className={`text-xs font-medium ${STATUS_COLOR[service.status] || "text-[#6B7280]"}`}>{service.status}</span>
-            </div>
-            <Spark status={service.status} />
-            <p className="mt-2 text-xs text-[#6B7280]">
-              {service.status === "unmonitored"
-                ? source === "prometheus"
-                  ? "No container or job with this name in Prometheus"
-                  : "Prometheus did not answer"
-                : service.status === "down"
-                  ? "Prometheus reports this target down"
-                  : service.tag && service.tag !== "unmonitored"
-                    ? service.tag
-                    : service.full_release
-                      ? "GOLD"
-                      : "Excluded from GOLD"}
-            </p>
-            {service.status === "down" && (
-              <button
-                type="button"
-                className="mt-3 rounded-lg bg-[#6D5EF6] px-3 py-1.5 text-sm font-medium text-white disabled:opacity-50"
-                disabled={busy === service.name}
-                onClick={() => void investigate(service.name)}
-              >
-                {busy === service.name ? "Opening…" : "Investigate"}
-              </button>
-            )}
-          </article>
-        ))}
-      </div>
     </div>
+  );
+
+  return (
+    <PageShell
+      wide
+      header={
+        <PageHeader
+          wide
+          kicker="Observability"
+          title="Service health"
+          subtitle={
+            <span>
+              Live readings for every service on {stage ? <b className={INK}>{displayServerName(stage)}</b> : "the chosen host"}.{" "}
+              {checked ? (
+                <>
+                  Last read at <span className="font-medium text-[var(--ink)]">{checked}</span>, again every three minutes.
+                </>
+              ) : loading ? (
+                "Checking now…"
+              ) : null}
+            </span>
+          }
+          actions={picker}
+        >
+          <StatRow>
+            <StatTile label="Healthy" value={count("healthy")} tone="green" hint={services.length ? `of ${services.length} services` : "no services yet"} loading={loading} />
+            <StatTile label="Degraded" value={count("degraded")} tone={count("degraded") ? "amber" : "slate"} hint="errors above its baseline, a restart, or near a limit" loading={loading} />
+            <StatTile label="Down" value={count("down")} tone={count("down") ? "rose" : "slate"} hint={count("down") ? "needs a look" : "nothing down"} loading={loading} />
+            <StatTile label="Unmonitored" value={count("unmonitored")} tone="slate" hint={source === "prometheus" ? "no Prometheus target" : "Prometheus did not answer"} loading={loading} />
+          </StatRow>
+        </PageHeader>
+      }
+    >
+      {loading && services.length === 0 ? (
+        <div className="space-y-4">
+          <Skeleton className="h-6 w-full" />
+          <Skeleton className="h-6 w-11/12" />
+          <Skeleton className="h-6 w-10/12" />
+        </div>
+      ) : !loading && error && services.length === 0 ? (
+        <EmptyState title="Service health could not be loaded" body="Prometheus or the console did not answer. The check will try again on its own." />
+      ) : noMetrics ? (
+        <EmptyState
+          title={`${labelFor(stage)} has no metrics.`}
+          body={`This server is in the fleet${current?.aliases.length ? ` (${current.aliases.join(", ")})` : ""}, but Prometheus is not scraping it: no node-exporter or cAdvisor target reports for it. Add it as a scrape target and its services appear here.`}
+        />
+      ) : services.length === 0 ? (
+        <EmptyState
+          title={stage ? `No services on ${displayServerName(stage)}` : "Choose a host"}
+          body={stage ? "Pick another host from Environment. Services appear when Prometheus reports a container or job for this host." : "Hosts come from Grafana. Pick one from Environment to see its services."}
+        />
+      ) : (
+        <div>
+          {/* A strip per service: the lamp, the name and its note, the reading set in figures, and a twelve-tick trace. */}
+          <div className="smallcaps grid grid-cols-[1.5rem_minmax(0,1fr)_7rem_minmax(0,12rem)_9rem] items-end gap-4 border-b border-[var(--ink)] pb-2 max-md:hidden">
+            <span />
+            <span>Service</span>
+            <span className="text-right">Reading</span>
+            <span>Last hour</span>
+            <span />
+          </div>
+          <ol className="reveal">
+            {sorted.map((service, index) => {
+              const tone = STATUS_TONE[service.status] || "muted";
+              const bad = service.status === "down" || service.status === "degraded";
+              // The first line says why (when there is a why); the second says where the up/down evidence came from.
+              const why =
+                service.reason ||
+                (service.status === "unmonitored"
+                  ? source === "prometheus"
+                    ? "No cAdvisor series for this container"
+                    : "Prometheus did not answer"
+                  : service.status === "down"
+                    ? "Prometheus reports this target down"
+                    : "");
+              const evidence = service.tag && service.tag !== "unmonitored" && service.tag !== "registry" ? service.tag : "";
+              const reading = readingFor(service);
+              return (
+                <li
+                  key={service.name}
+                  id={`service-${service.name}`}
+                  style={{ ["--i" as string]: Math.min(index, 20) }}
+                  className={`${MOTION} grid grid-cols-[1.5rem_minmax(0,1fr)_7rem_minmax(0,12rem)_9rem] items-center gap-4 border-b border-[var(--rule)] py-3.5 max-md:grid-cols-[1.5rem_minmax(0,1fr)_6rem] hover:bg-[color-mix(in_srgb,var(--ink)_3%,transparent)] ${
+                    focus === service.name ? "bg-[color-mix(in_srgb,var(--signal)_7%,transparent)]" : ""
+                  }`}
+                >
+                  <span className={`h-2.5 w-2.5 justify-self-center rounded-full ${LAMP[service.status] || LAMP.unmonitored} ${service.status === "down" ? "led" : ""}`} />
+                  <div className="min-w-0">
+                    <div className="flex items-baseline gap-3">
+                      <h2 className={`truncate text-[15.5px] font-semibold ${INK}`} title={service.name}>{service.name}</h2>
+                      <Pill tone={tone}>{service.status}</Pill>
+                    </div>
+                    {why && (
+                      <p className={`mt-0.5 truncate text-[13px] ${bad ? "text-[var(--ink)]" : MUTED}`} title={why}>
+                        {why}
+                      </p>
+                    )}
+                    <p className={`mt-0.5 truncate text-[12px] ${MUTED}`} title={evidence}>
+                      {evidence || (service.full_release ? "In the GOLD release" : "Excluded from GOLD")}
+                      {service.logs ? <span className="ml-2 text-[11px] tracking-wide">· logs in Loki</span> : null}
+                    </p>
+                  </div>
+                  <div className="text-right">
+                    <p className={`figure text-[1.65rem] leading-none ${service.status === "unmonitored" ? MUTED : service.status === "down" ? "text-[var(--bad)]" : INK}`}>
+                      {reading.value}
+                    </p>
+                    <p className="smallcaps mt-1 !text-[9.5px]" title={reading.title}>
+                      {reading.unit}
+                    </p>
+                  </div>
+                  <Trace status={service.status} points={service.trace || []} kind={service.trace_kind || "none"} />
+                  <div className="text-right max-md:col-span-3 max-md:text-left">
+                    <button
+                      type="button"
+                      disabled={busy === service.name}
+                      onClick={() => void investigate(service.name)}
+                      className={`${MOTION} text-[13px] font-medium disabled:opacity-50 ${bad ? "rounded-[3px] bg-[var(--ink)] px-3 py-1.5 text-[var(--paper)]" : "ink-link text-[var(--quiet)] hover:text-[var(--ink)]"}`}
+                    >
+                      {busy === service.name ? "Opening…" : bad ? "Investigate →" : service.status === "unmonitored" ? "Ask →" : "Why slow? →"}
+                    </button>
+                  </div>
+                </li>
+              );
+            })}
+          </ol>
+          <p className={`mt-4 max-w-3xl text-[12.5px] leading-relaxed ${MUTED}`}>
+            Up or down comes from Prometheus: cAdvisor&apos;s last sighting of each container. Degraded means error lines in Loki at least three times the
+            service&apos;s own last-24-hour rate (and at least 30 in the hour), a restart in the last 30 minutes, an out-of-memory kill, or memory or CPU at 90% of
+            its limit. The trace is error lines per five minutes over the last hour, or CPU where a container has no logs.
+          </p>
+        </div>
+      )}
+    </PageShell>
   );
 }
 
-/** Status shape only. Bar height follows the reading; it is not a second metric. */
-function Spark({ status }: { status: string }) {
-  const color = status === "down" ? "#E5484D" : status === "degraded" ? "#D97706" : status === "healthy" ? "#6D5EF6" : "#D1D5DB";
-  const heights = status === "down" ? [8, 14, 6, 18, 4] : status === "degraded" ? [10, 16, 12, 8, 14] : [6, 10, 8, 12, 9];
+/** The figure for a row: errors a minute when Loki has the container, else CPU, else its state. */
+function readingFor(service: Svc): { value: string; unit: string; title: string } {
+  const errors = Number(service.errors_per_min ?? -1);
+  const cpu = Number(service.cpu_pct ?? -1);
+  const mem = Number(service.mem_bytes ?? -1);
+  const memText = mem >= 0 ? (mem >= 1024 ** 3 ? `${(mem / 1024 ** 3).toFixed(1)} GB` : `${Math.round(mem / 1024 ** 2)} MB`) : "";
+  const extra = [cpu >= 0 ? `CPU ${cpu.toFixed(cpu < 10 ? 1 : 0)}%` : "", memText ? `memory ${memText}` : ""].filter(Boolean).join(" · ");
+  if (service.status === "down") return { value: "Down", unit: "not seen", title: extra };
+  if (service.status === "unmonitored" && cpu < 0) return { value: "—", unit: "no target", title: "" };
+  if (errors >= 0) {
+    const base = Number(service.baseline_per_min ?? -1);
+    return {
+      value: errors >= 10 ? errors.toFixed(0) : errors >= 1 ? errors.toFixed(1) : errors > 0 ? errors.toFixed(2) : "0",
+      unit: "errors/min",
+      title: `${base >= 0 ? `Usual: ${base.toFixed(2)}/min over the previous 23 h. ` : ""}${extra}`,
+    };
+  }
+  if (cpu >= 0) return { value: `${cpu.toFixed(cpu < 10 ? 1 : 0)}%`, unit: "cpu", title: extra };
+  return { value: "Up", unit: "target", title: "" };
+}
+
+/** The real last hour: twelve five-minute points, scaled to the row's own peak. */
+function Trace({ status, points, kind }: { status: string; points: number[]; kind: "errors" | "cpu" | "none" }) {
+  const color = status === "down" ? "var(--bad)" : status === "degraded" ? "var(--warn)" : status === "healthy" ? "var(--ink)" : "var(--quiet)";
+  if (!points.length || kind === "none") {
+    return (
+      <svg viewBox="0 0 176 28" className="h-7 w-full max-md:hidden" aria-label="No readings for the last hour" preserveAspectRatio="none">
+        <line x1="0" y1="27.5" x2="176" y2="27.5" stroke="var(--rule)" strokeWidth="1" strokeDasharray="2 3" />
+      </svg>
+    );
+  }
+  const peak = Math.max(...points, kind === "errors" ? 1 : 0.01);
+  const step = points.length > 1 ? 176 / (points.length - 1) : 0;
+  const line = points.map((value, i) => `${(i * step).toFixed(1)},${(26 - (value / peak) * 22).toFixed(1)}`);
+  const label = kind === "errors" ? `Error lines per 5 minutes, peak ${Math.round(peak)}` : `CPU per 5 minutes, peak ${(peak * 100).toFixed(0)}%`;
   return (
-    <div className="mt-3 flex h-6 items-end gap-1" aria-hidden>
-      {heights.map((height, index) => (
-        <span key={index} className="w-1.5 rounded-sm" style={{ height, background: color, opacity: 0.35 + index * 0.12 }} />
-      ))}
-    </div>
+    <svg viewBox="0 0 176 28" className="h-7 w-full max-md:hidden" aria-label={label} preserveAspectRatio="none">
+      <title>{label}</title>
+      <line x1="0" y1="27.5" x2="176" y2="27.5" stroke="var(--rule)" strokeWidth="1" />
+      <polyline points={line.join(" ")} fill="none" stroke={color} strokeWidth="1.4" strokeLinejoin="round" strokeLinecap="round" strokeDasharray={kind === "cpu" ? "3 2" : undefined} vectorEffect="non-scaling-stroke" />
+    </svg>
   );
 }
