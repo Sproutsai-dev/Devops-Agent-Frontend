@@ -682,6 +682,33 @@ async function handle(request: Request, ctx: { params: Promise<{ path: string[] 
     }
   }
 
+  const abortMatch = joined.match(/^runs\/([^/]+)\/abort$/);
+  if (abortMatch && request.method === "POST") {
+    const { abort, loadRun } = await import("../../../../lib/engine/runtime");
+    await loadRun(abortMatch[1]);
+    try {
+      return Response.json(await abort(abortMatch[1], principal));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg === "missing run") return jsonError(msg, 404);
+      return jsonError(msg, 409);
+    }
+  }
+
+  const reviewMatch = joined.match(/^runs\/([^/]+)\/review$/);
+  if (reviewMatch && request.method === "POST") {
+    const { reviewRun, loadRun } = await import("../../../../lib/engine/runtime");
+    await loadRun(reviewMatch[1]);
+    const body = (await request.json().catch(() => ({}))) as { action?: string; note?: string };
+    try {
+      return Response.json(await reviewRun(reviewMatch[1], principal, body.action === "change" ? "change" : "confirm", String(body.note || "").slice(0, 2000), url.origin));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg === "missing run") return jsonError(msg, 404);
+      return jsonError(msg, 409);
+    }
+  }
+
   const cancelMatch = joined.match(/^runs\/([^/]+)\/cancel$/);
   if (cancelMatch && request.method === "POST") {
     try {
@@ -974,6 +1001,13 @@ async function handle(request: Request, ctx: { params: Promise<{ path: string[] 
     return Response.json({ connector: updated });
   }
 
+  if (joined === "settings/aws" && request.method === "GET") {
+    const denied = adminOnly(principal);
+    if (denied) return denied;
+    const { awsStatus } = await import("../../../../lib/decide");
+    return Response.json(await awsStatus(principal, url.searchParams.get("scan") === "1"));
+  }
+
   if (joined === "settings/standards" && request.method === "GET") {
     const denied = adminOnly(principal);
     if (denied) return denied;
@@ -986,7 +1020,7 @@ async function handle(request: Request, ctx: { params: Promise<{ path: string[] 
     if (denied) return denied;
     const body = await request.json();
     const { saveStandards, recordHistory } = await import("../../../../lib/engine/runtime");
-    const saved = await saveStandards({ patchBranch: body.patchBranch, extras: body.extras });
+    const saved = await saveStandards({ patchBranch: body.patchBranch, extras: body.extras, imagePolicy: body.imagePolicy, secondAdminForProd: body.secondAdminForProd });
     if ("error" in saved) return jsonError(saved.error, 400);
     recordHistory({ kind: "key", title: "Standard values updated", detail: "The patch release branch was saved.", href: "/settings?tab=standards" });
     return Response.json(saved);

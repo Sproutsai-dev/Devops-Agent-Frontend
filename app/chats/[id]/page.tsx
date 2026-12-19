@@ -12,6 +12,7 @@ import { InvestigationTrace } from "@/components/chat/investigation-trace";
 import { ServiceReport } from "@/components/chat/service-report";
 import { ApiFindingView } from "@/components/chat/api-finding";
 import { FormattedSummary, RichReportCard, parseRichReport } from "@/components/chat/rich-report";
+import { Markdown } from "@/components/chat/markdown";
 import { AssistantMark, suggestedPrompts } from "@/components/ui/page-kit";
 import { useLiveSuggestions } from "@/lib/use-suggestions";
 import { api } from "@/lib/core";
@@ -36,7 +37,7 @@ type Run = {
 };
 
 function reportFor(run: Run) {
-  if (run.state === "awaiting_approval" || run.state === "running") return null;
+  if (run.state === "awaiting_approval" || run.state === "running" || run.state === "aborting" || run.state === "awaiting_review") return null;
   if (run.workflow === "reply" || run.workflow === "ssh" || !run.report) return null;
   const question = run.prompt.split("\nAttached file:")[0];
   // A cost review or inventory step gets its own card. Any other step stays in the plain report.
@@ -73,9 +74,9 @@ function reportFor(run: Run) {
 function ReportCard({ writeup, fallback }: { writeup: Writeup | null; fallback: string | null }) {
   if (!writeup) {
     return (
-      <article className="border-t border-[var(--ink)] pt-4 text-sm whitespace-pre-wrap">
+      <article className="border-t border-[var(--ink)] pt-4 text-sm">
         <p className="smallcaps mb-2">Investigation report</p>
-        {fallback}
+        <Markdown text={fallback || ""} />
       </article>
     );
   }
@@ -147,7 +148,7 @@ export default function ChatPage() {
     if (latest) setRun(latest);
     setHidden(null);
     setLoading(false);
-    return latest?.state === "running" || latest?.state === "awaiting_approval";
+    return latest?.state === "running" || latest?.state === "awaiting_approval" || latest?.state === "aborting";
   }
 
   useEffect(() => {
@@ -248,6 +249,7 @@ export default function ChatPage() {
             <div ref={thread} className="paper flex-1 overflow-auto px-6 py-10">
               <div className="mx-auto max-w-3xl space-y-6">
                 {messages.map((m) => {
+                  const lastAssistantId = [...messages].reverse().find((item) => item.role !== "user")?.id;
                   const own = runs[String(m.payload?.run_id || "")];
                   const ssh = own?.workflow === "ssh" || m.payload?.workflow === "ssh";
                   const commandText = own?.plan?.steps?.map((step) => step.command).filter(Boolean).join("\n") || "";
@@ -289,6 +291,7 @@ export default function ChatPage() {
                         <ServiceReport where={listed.where} noun={listed.noun} names={listed.names} command={command} />
                       ) : text ? (
                         <AssistantCard
+                          latest={m.id === lastAssistantId}
                           content={text}
                           payload={m.payload}
                           chatId={chat.id}

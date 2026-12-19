@@ -371,7 +371,7 @@ async function finishChatTurn(
     : run.workflow === "fix"
       ? "Investigating the last failure. Each round, what it found, and each command it ran appear below."
     : run.workflow === "reply"
-      ? run.report || "I can't do that from here."
+      ? run.report || "I need a little more to answer that. Tell me the service, server or time you mean."
     : run.plan?.steps.find((step) => step.tool === "plan.hold")
       ? run.plan.steps.find((step) => step.tool === "plan.hold")?.args?.message ||
         "That staging deploy did not start."
@@ -385,6 +385,8 @@ async function finishChatTurn(
       ? `The command on ${machinePhrase(writeWhere)} needs an admin. An email and a notification were sent. Nothing runs until an admin approves it.`
       : writeCommand && principal.role === "admin"
       ? `Running the command on ${machinePhrase(writeWhere)}.`
+      : run.state === "awaiting_review"
+      ? `I planned this, but I am not sure enough of every part to send it for approval. Review the parts I marked below.`
       : run.state === "awaiting_approval"
       ? `Here's a draft plan for ${run.workflow.replaceAll("_", " ")} on ${run.services.join(", ")}. Nothing runs until you approve it.`
       : run.workflow === "ssh"

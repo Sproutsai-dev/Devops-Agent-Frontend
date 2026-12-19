@@ -4,12 +4,13 @@
  */
 import { createHash } from "node:crypto";
 import { find, insert, patch } from "../db";
-import { acrTagNames, commandFor, executeStep, jenkinsJobNames, liveHealth, namedService, probeConnector } from "../connectors/live";
+import { acrDigest, acrTagInfo, acrTagNames, commandFor, executeStep, jenkinsJobNames, liveHealth, namedService, probeConnector, requestJenkinsStop } from "../connectors/live";
 import { catalogServices, matchCatalog, pickStagingJob } from "../service-catalog";
 import { defaultLlmSettings, type LlmSettings } from "../llm/hosted";
 import { containerQueries } from "../container-request";
 import { jenkinsDeployWorkflow, userSentence } from "../intent";
 import { planPrompt } from "../planner";
+import { NEEDS_INPUT, needsInput } from "../connectors/ops-tools";
 import { FOLLOWUP_BUDGET_MS, MAX_FOLLOWUP_ROUNDS, isTransient, planFollowUp, wantsFollowUp } from "./followup";
 import {
   answerRemediation,
@@ -27,11 +28,18 @@ import {
   registerRun,
   submitSteps,
   extendRun,
+  executeOnBackend,
+  openAsk,
+  abortGate,
+  authorizeUndo,
+  reviewDecision,
+  undoOnBackend,
+  type ReviewItem,
   type Decision,
   type DecisionStep,
   type FailureRecord,
 } from "../decide";
-import { applyStandards, getStandards, patchReleaseBranch, type Standards } from "../standards";
+import { applyStandards, getStandards, imagePolicy, patchReleaseBranch, secondAdminForProd, type Standards } from "../standards";
 export type Role = "admin" | "member";
 export type Principal = {
   userId: string;
@@ -53,6 +61,11 @@ export type Step = {
   confidence?: number;
   /** The follow-up round that added this read, when it was not in the first plan. */
   followup?: number;
+  /** The exact command shown at approval. The step runs only if it still builds the same command. */
+  frozen?: string;
+  /** During an abort: whether this step was undone, and what the undo did. */
+  undo_status?: "undone" | "undo_failed" | "cannot_undo" | "undoing";
+  undo_summary?: string;
   error?: { system: string; class: string; target: string; message: string; output: string };
 };
 
@@ -76,6 +89,10 @@ export type Run = {
   /** The backend decision this run came from. Every step is authorized against it. */
   decision_id?: string;
   chat_id?: string;
+  /** A question back to the person when nothing matched or the ask was too vague. */
+  ask?: { question: string; suggestions: string[] } | null;
+  /** "Explain X and then deploy Y": the order, offered as its own plan after the explanation. */
+  next_order?: string;
   /** Open choice card while the run waits for the person's pick. */
   choice?: import("../decide").Choice;
   /** One line per scored target: kind, chosen value, confidence and rule. */
@@ -84,6 +101,19 @@ export type Run = {
   failure?: import("../decide").FailureRecord;
   remediation_id?: string;
   remediation?: import("../decide").Remediation;
+  /** A plan below the review threshold: the uncertain parts the person reviews before anyone can approve. */
+  review?: { items: ReviewItem[]; threshold: number; confidence: number } | null;
+  /** An abort: who asked, where it is, and what it cleaned up. Kept so it continues after a restart. */
+  abort?: {
+    by: string;
+    by_name: string;
+    by_role?: Role;
+    at: number;
+    from: string;
+    state: "stopping" | "waiting" | "undoing" | "aborted" | "failed";
+    detail: string;
+    log: string[];
+  };
 };
 
 export type Event = { seq: number; type: string; payload: Record<string, unknown>; ts: number };
@@ -313,6 +343,13 @@ export async function ensureReady() {
     if (loaded) {
       await import("../templates").then((m) => m.seedTemplates()).catch(() => undefined);
       g.__opsHydrated = true;
+      // An abort that was under way when the console stopped carries on: wait for the provider, then undo.
+      for (const run of Object.values(store.runs)) {
+        if (run.abort && ["stopping", "waiting", "undoing"].includes(run.abort.state)) {
+          run.abort.log.push(`${new Date().toISOString()} The console restarted; the abort continues.`);
+          void compensate(run).catch(() => undefined);
+        }
+      }
     }
   }
   await hydrateNotifications();
@@ -469,12 +506,37 @@ async function releaseParameterSteps(workflow: string, fullPrompt: string): Prom
     const explicitTag = prompt.match(/\b(\d+\.\d+\.\d+\.\d+)\b/)?.[1] || "";
     const namedRelease = explicitTag ? "" : prompt.match(/\b(\d+\.\d+\.\d+)\b/)?.[1] || "";
     const tag = explicitTag || (namedRelease ? `release-${namedRelease}` : "");
-    const passed = tag
-      ? { service: catalog.name, TAG: tag, tag, ...(namedRelease ? { BRANCH: `release/${namedRelease}` } : {}) }
-      : { service: catalog.name };
+    // Which image goes out: the tag named in the sentence, else the Settings image policy.
+    const policy = imagePolicy();
+    const wantsLatest = /\blatest\b/i.test(prompt);
+    if (!tag && policy === "named") {
+      return [holdStep(`The image policy in Settings is "named": say which tag ${catalog.name} should release, for example 0.01.29.01. Nothing was queued.`)];
+    }
+    const deployTag = tag || (policy === "latest" || wantsLatest ? "latest" : "GOLD");
+    let pin: Record<string, string> = {};
+    let warning = "";
+    if (catalog.acrRepo) {
+      const [chosen, gold] = await Promise.all([
+        acrTagInfo(catalog.acrRepo, deployTag).catch(() => ({ digest: "", updated: "" })),
+        deployTag === "GOLD" ? Promise.resolve({ digest: "", updated: "" }) : acrTagInfo(catalog.acrRepo, "GOLD").catch(() => ({ digest: "", updated: "" })),
+      ]);
+      if (chosen.digest) pin = { repo: catalog.acrRepo, pinned_tag: deployTag, digest: chosen.digest };
+      if (deployTag === "latest" && gold.updated && chosen.updated && Date.parse(chosen.updated) < Date.parse(gold.updated)) {
+        warning = `${catalog.acrRepo}:latest (${chosen.updated.slice(0, 10)}) is older than GOLD (${gold.updated.slice(0, 10)}): releasing latest would roll ${catalog.name} back.`;
+      }
+    }
+    if (warning && !/\b(anyway|i confirm|confirmed|even if older|roll ?back is ok)\b/i.test(prompt)) {
+      return [holdStep(`${warning} Nothing was queued. If that is what you want, ask again and add "anyway".`)];
+    }
+    const passed = {
+      service: catalog.name,
+      ...(deployTag !== "GOLD" ? { TAG: deployTag, tag: deployTag } : {}),
+      ...(namedRelease ? { BRANCH: `release/${namedRelease}` } : {}),
+      ...pin,
+    };
     const one: Omit<Step, "id">[] = [];
     for (const job of catalog.prodJobs) {
-      if (tag) one.push({ tool: "jenkins.set_tag", tier: "T1", job, args: { ...passed, tag } });
+      if (deployTag !== "GOLD") one.push({ tool: "jenkins.set_tag", tier: "T1", job, args: { ...passed, tag: deployTag } });
       one.push({ tool: "jenkins.build", tier: "T1", job, args: passed });
     }
     one.push({ tool: "obs.verify_release", tier: "T1", args: { service: catalog.name } });
@@ -587,8 +649,9 @@ async function startLegacy(prompt: string, principal: Principal, origin: string,
     return replyRun(
       prompt,
       principal,
-      `Nothing was run. ${opts.note ? `The decision service did not answer (${opts.note}). ` : ""}A deploy, restart or other change needs the decision service to confirm the exact target first. Try again when it is back.`,
-      "failed",
+      `Nothing was run. ${opts.note ? `The decision service did not answer (${opts.note}). ` : ""}A deploy, restart or other change needs the decision service to confirm the exact target first.`,
+      "awaiting_input",
+      { ask: retryAsk(prompt, "Send it again when the decision service is back, or tell me anything to add (the service, the server, the exact change).") },
     );
   }
   if (planned.workflow === "reply") {
@@ -602,9 +665,10 @@ async function startLegacy(prompt: string, principal: Principal, origin: string,
       requested_by: principal.userId,
       requested_by_name: principal.name || principal.email,
       requester_role: principal.role,
-      state: "succeeded",
+      state: planned.reply ? "succeeded" : "awaiting_input",
       services: [],
-      report: planned.reply || "I can't do that from here.",
+      report: planned.reply || "I could not plan that from here just now.",
+      ask: planned.reply ? null : retryAsk(prompt, "Try again, or tell me the service, server or time you mean."),
       shadow: !globalStore.liveWrites,
       scope: planned.scope,
       modelNote: planned.modelNote,
@@ -809,6 +873,12 @@ const PLAN_ATTEMPTS = 3;
 const READ_ATTEMPTS = 3;
 const READ_PARALLEL = 4;
 
+/** Never a dead end: the same question offered again as a one-click retry, and a box for more detail. */
+function retryAsk(prompt: string, question: string) {
+  const again = userSentence(prompt).slice(0, 300);
+  return { question, suggestions: again ? [again] : [] };
+}
+
 /** A change no tool could plan: what was understood, and what can be done instead. */
 function operationFallback(prompt: string, decision: Decision) {
   const target = decision.constraints?.machine || decision.constraints?.service || "";
@@ -855,10 +925,21 @@ export async function runFromDecision(decision: Decision, prompt: string, princi
     const text = [choice.question, choice.reason].filter(Boolean).join(" ");
     return replyRun(prompt, principal, text, "awaiting_choice", { ...common, workflow: "choice", choice });
   }
-  if (decision.kind === "reply") return replyRun(prompt, principal, decision.reply || "I could not settle that question.", "succeeded", common);
+  if (decision.kind === "reply") {
+    // A reply that found nothing carries a question back to the person; the chat stays open on it.
+    const ask =
+      (decision.ask?.question ? { question: decision.ask.question, suggestions: decision.ask.suggestions || [] } : null) ||
+      (decision.reply ? null : { question: "What should I look at? Name the service, server or time, or describe what you saw.", suggestions: [] });
+    // A reply that asks something back waits for the person; Runs and Notices show it as waiting.
+    return replyRun(prompt, principal, decision.reply || "I need a little more to answer that.", ask ? "awaiting_input" : "succeeded", {
+      ...common,
+      ask,
+      next_order: decision.next_order || "",
+    });
+  }
   if (decision.kind === "refused") return replyRun(prompt, principal, decision.reply || "That is not allowed.", "failed", common);
   if (decision.kind === "remediate") return startFixRun(decision, prompt, principal, common);
-  if (decision.kind === "plan" && decision.status !== "planned") {
+  if (decision.kind === "plan" && decision.status !== "planned" && decision.status !== "needs_review") {
     // The same turn was sent twice. Its plan already ran (or is running); it is not started again.
     return replyRun(prompt, principal, `This question was already handled (${decision.status}). Nothing was started again.`, "succeeded", common);
   }
@@ -900,8 +981,9 @@ export async function runFromDecision(decision: Decision, prompt: string, princi
         // Asked for a change but no tool fits: say what the agent can do instead of a bare failure.
         const fallback = decision.workflow === "operation" ? operationFallback(prompt, decision) : "";
         const modelDown = /did not answer|could not be read|did not return|empty plan|not available/i.test(modelNote);
-        const text = (modelDown && fallback ? `${fallback} (The planning model did not answer: ${modelNote})` : reply || fallback) || "I could not plan that question. Please try again in a moment.";
-        return replyRun(prompt, principal, text, "succeeded", { ...common, modelNote });
+        const text = (modelDown && fallback ? `${fallback} (The planning model did not answer: ${modelNote})` : reply || fallback) || "The planning model did not finish this one.";
+        const ask = reply ? null : retryAsk(prompt, "Try again, or add the detail I should use (the server, service, path or exact command).");
+        return replyRun(prompt, principal, text, ask ? "awaiting_input" : "succeeded", { ...common, modelNote, ask });
       }
       checked = await submitSteps(principal, decision.id, drafted.map((step) => ({ id: step.id, tool: step.tool, tier: step.tier, job: step.job, args: step.args })));
       if (checked.ok || RELEASE_WORKFLOWS.has(decision.workflow)) break;
@@ -914,17 +996,108 @@ export async function runFromDecision(decision: Decision, prompt: string, princi
     }
     steps = (checked.steps || []).map(asStep);
     planHash = checked.plan_hash;
+    if (checked.status === "needs_review") {
+      decision = { ...decision, status: "needs_review", review: checked.review || [], confidence: checked.confidence ?? decision.confidence };
+    }
   }
   if (!steps.length) return replyRun(prompt, principal, reply || decision.reply || "Nothing to run for that question.", "succeeded", common);
+  if (decision.status === "needs_review") {
+    return reviewRunFor(decision, steps, planHash, workflow, prompt, principal, { ...common, scope, modelNote });
+  }
+  return startPlannedRun(decision, steps, planHash, workflow, prompt, principal, origin, { ...common, scope, modelNote });
+}
 
-  let run_id = nextId("R");
+/** Freeze the exact command of each step: what the admin approves is what runs. */
+function freeze(steps: Step[]) {
+  for (const step of steps) {
+    step.frozen = commandFor(step);
+    step.command = step.frozen;
+  }
+  return steps;
+}
+
+/** A plan below the review threshold. Nothing is registered or run until the person confirms it. */
+async function reviewRunFor(decision: Decision, steps: Step[], planHash: string, workflow: string, prompt: string, principal: Principal, common: Partial<Run>) {
+  const max = steps.reduce((m, step) => (step.tier > m ? step.tier : m), "T0" as Step["tier"]);
+  const threshold = decision.review_threshold || 90;
+  const run: Run = {
+    ...baseRun(prompt, principal, {}),
+    workflow,
+    agent: "operations",
+    mode: "operation",
+    state: "awaiting_review",
+    services: [steps.find((step) => step.args?.machine)?.args?.machine || steps.find((step) => step.args?.service)?.args?.service || ""].filter(Boolean),
+    plan: { steps: freeze(steps), max_tier: max, hash: planHash },
+    review: { items: decision.review || [], threshold, confidence: decision.confidence },
+    report: [
+      `I am ${decision.confidence}% sure of this plan, below the ${threshold}% needed to send it for approval. Please review the parts I am unsure of:`,
+      ...(decision.review || []).map((item) => `- ${item.step ? `Step ${item.step} (${item.tool})` : "The plan"}: ${item.reason} (${item.confidence}%)`),
+      "",
+      "If the plan is right, confirm it and it goes to an admin for approval. If not, tell me what to change and I will plan it again.",
+    ].join("\n"),
+    ...common,
+  };
+  globalStore.runs[run.run_id] = run;
+  emit(run.run_id, "run.created", { workflow });
+  emit(run.run_id, "plan.proposed", { plan: run.plan, max_tier: max, review: run.review });
+  emit(run.run_id, "review.requested", { items: run.review?.items, confidence: decision.confidence, threshold });
+  await persistRun(run.run_id);
+  return pack(run.run_id);
+}
+
+/** The person answered the review card: confirm sends the plan on to approval; change asks them what to change. */
+export async function reviewRun(runId: string, principal: Principal, action: "confirm" | "change", note: string, origin = "") {
+  const run = requireOwnedRun(runId, principal);
+  if (run.state !== "awaiting_review" || !run.plan || !run.decision_id) throw new Error("This plan is not waiting for a review.");
+  if (action === "confirm") {
+    const decision = await reviewDecision(principal, run.decision_id, "confirm", note);
+    emit(runId, "review.confirmed", { by: principal.name || principal.userId, note });
+    run.review = run.review ? { ...run.review, items: run.review.items } : null;
+    return startPlannedRun(decision, run.plan.steps, run.plan.hash, run.workflow, run.prompt, principal, origin, {
+      decision_id: run.decision_id,
+      chat_id: run.chat_id,
+      confidence: run.confidence,
+      scope: run.scope,
+      modelNote: run.modelNote,
+      review: run.review,
+    }, runId);
+  }
+  await reviewDecision(principal, run.decision_id, "change", note).catch(() => undefined);
+  run.state = "awaiting_input";
+  run.ask = { question: "What should change in the plan? Name the step and the right value (server, path, size, name).", suggestions: [] };
+  run.report = `${run.report || ""}\n\nNot sent for approval. Tell me what to change and I will plan it again.`;
+  emit(runId, "review.changed", { by: principal.name || principal.userId, note });
+  if (run.chat_id) {
+    await openAsk(principal, run.chat_id, { question: run.prompt.split("\nAttached file:")[0], ask: "What should change in the plan?", progress: "", decision_id: run.decision_id, run_id: runId });
+  }
+  await persistRun(runId);
+  return pack(runId);
+}
+
+/** Register a settled plan with the backend gate and run it (reads now; changes after an admin approves). */
+async function startPlannedRun(
+  decision: Decision,
+  steps: Step[],
+  planHash: string,
+  workflow: string,
+  prompt: string,
+  principal: Principal,
+  origin: string,
+  common: Partial<Run>,
+  reuseRunId = "",
+): Promise<ReturnType<typeof pack>> {
+  const lines = common.confidence || confidenceLines(decision);
+  const scope = common.scope;
+  const modelNote = common.modelNote || "Decided by the backend.";
+  freeze(steps);
+  let run_id = reuseRunId || nextId("R");
   let gate: { state: string } | null = null;
   for (let attempt = 0; attempt < 50 && !gate; attempt += 1) {
     try {
       gate = await registerRun(principal, run_id, decision.id);
     } catch (err) {
       // A run id left from before a restart is taken; the next id is tried.
-      if ((err as { status?: number }).status === 409 && /another decision/.test(String((err as Error).message)) && attempt < 49) {
+      if ((err as { status?: number }).status === 409 && /another decision/.test(String((err as Error).message)) && attempt < 49 && !reuseRunId) {
         run_id = nextId("R");
         continue;
       }
@@ -936,8 +1109,10 @@ export async function runFromDecision(decision: Decision, prompt: string, princi
   const plan = { steps, max_tier: max, hash: planHash };
   const needsAdmin = gate.state === "awaiting_approval";
   const service = decision.constraints?.service || String(decision.slots?.service || "") || steps.find((step) => step.args?.service)?.args?.service || "";
+  const previous = reuseRunId ? globalStore.runs[reuseRunId] : undefined;
   const run: Run = {
     ...baseRun(prompt, principal, {}),
+    ...(previous ? { requested_by: previous.requested_by, requested_by_name: previous.requested_by_name, requester_role: previous.requester_role } : {}),
     run_id,
     workflow,
     agent: decision.intent === "deploy" || decision.intent === "release" ? "release" : "operations",
@@ -954,8 +1129,10 @@ export async function runFromDecision(decision: Decision, prompt: string, princi
   emit(run_id, "run.created", { workflow });
   emit(run_id, "plan.proposed", { plan, max_tier: max, confidence: lines });
   if (needsAdmin) {
-    // Reads run first so the admin sees their result with the request.
-    for (const step of steps.filter((item) => item.tier === "T0")) {
+    // Reads that come before the first change run now, so the admin sees their result with the request. A check
+    // after a change (DNS after the record, HTTPS after certbot) waits for the approval and runs in its place.
+    const firstWrite = steps.findIndex((item) => item.tier !== "T0");
+    for (const step of steps.filter((item, index) => item.tier === "T0" && (firstWrite === -1 || index < firstWrite))) {
       const ok = await runOneStep(run, step);
       if (!ok) {
         run.state = "failed";
@@ -1030,13 +1207,42 @@ async function runOneStep(run: Run, step: Step, onProgress?: (update: { summary:
     // Reads may continue while the decision service is briefly away. Writes never run unauthorized.
     if (!auth.ok && !(unreachable && step.tier === "T0")) {
       step.status = "failed";
-      step.summary = `Not run: ${auth.reason}`;
+      // A step that differs from the decided plan is a mismatch: the run stops and asks, it never improvises.
+      step.summary = /but the decided plan says|plan hash does not match/.test(auth.reason) ? `MISMATCH: ${auth.reason} Nothing was run.` : `Not run: ${auth.reason}`;
       recordStepFailure(run, step, auth.reason, "");
       emit(run.run_id, "step.finished", { id: step.id, ok: false, summary: step.summary });
       return false;
     }
   }
-  step.command = commandFor(step);
+  if (step.tool === "jenkins.build" && step.args?.digest && step.args?.repo && step.args?.pinned_tag) {
+    // The tag is read again just before the build: a tag that moved after approval stops the release here.
+    const now = await acrDigest(step.args.repo, step.args.pinned_tag).catch(() => "");
+    if (now && now !== step.args.digest) {
+      step.status = "failed";
+      step.summary = `Not run: ${step.args.repo}:${step.args.pinned_tag} moved to ${now.slice(0, 19)}… after approval (approved ${step.args.digest.slice(0, 19)}…). Ask again to release the new image.`;
+      recordStepFailure(run, step, step.summary, "");
+      emit(run.run_id, "step.finished", { id: step.id, ok: false, summary: step.summary });
+      return false;
+    }
+  }
+  const now = commandFor(step);
+  if (step.frozen && step.tier !== "T0" && now !== step.frozen) {
+    // The step no longer builds the command that was approved: stop, never improvise.
+    step.status = "failed";
+    step.summary = `MISMATCH: step ${step.id} would now run something other than what was approved. Approved:\n${step.frozen.slice(0, 600)}\nNow:\n${now.slice(0, 600)}\nNothing was run.`;
+    recordStepFailure(run, step, step.summary, "");
+    emit(run.run_id, "step.finished", { id: step.id, ok: false, summary: step.summary });
+    return false;
+  }
+  if (run.abort) {
+    step.status = "skipped";
+    step.summary = "Not run: the operation was aborted.";
+    emit(run.run_id, "step.finished", { id: step.id, ok: false, summary: step.summary });
+    return false;
+  }
+  step.command = now;
+  step.status = "running";
+  inflight.set(run.run_id, step.id);
   emit(run.run_id, "step.started", { id: step.id, tool: step.tool, tier: step.tier, command: step.command });
   emit(run.run_id, "tool.called", { tool: step.tool, tier: step.tier, job: step.job, command: step.command });
   let result: { ok: boolean; summary: string } = { ok: false, summary: "" };
@@ -1045,7 +1251,12 @@ async function runOneStep(run: Run, step: Step, onProgress?: (update: { summary:
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
     try {
       // A shadow run (preview stage or live writes off) never reaches Jenkins, SSH, or Azure writes.
-      result = await executeStep(step, globalStore.liveWrites && !run.shadow, onProgress);
+      if (step.tool.startsWith("aws.") && run.decision_id && run.plan) {
+        // AWS runs in the backend, which takes the approved step from the decision itself.
+        result = await executeOnBackend(principal, run.run_id, step.id, run.plan.hash, globalStore.liveWrites && !run.shadow);
+      } else {
+        result = await executeStep(step, globalStore.liveWrites && !run.shadow, onProgress);
+      }
     } catch (err) {
       result = { ok: false, summary: err instanceof Error ? err.message : String(err) };
     }
@@ -1053,9 +1264,11 @@ async function runOneStep(run: Run, step: Step, onProgress?: (update: { summary:
     emit(run.run_id, "step.retry", { id: step.id, attempt: attempt + 1, reason: result.summary.split("\n")[0].slice(0, 200) });
     await new Promise((resolve) => setTimeout(resolve, 1000 * 2 ** (attempt - 1)));
   }
+  inflight.delete(run.run_id);
   step.status = result.ok ? "succeeded" : "failed";
   step.summary = result.summary;
   if (!result.ok) recordStepFailure(run, step, result.summary, result.summary);
+  if (result.ok && step.args?._expect) emit(run.run_id, "step.expected", { id: step.id, expected: step.args._expect, actual: result.summary.split("\n")[0].slice(0, 300) });
   const readable = result.summary.replace(/<!--report:[a-z_]+ [\s\S]*?-->/g, "").replace(/^PDF report: \S+[ \t]*$/gm, "").trim();
   const trace = step.tool === "vm.ssh" ? readable : readable.length > 280 ? `${readable.slice(0, 240).trim()}…` : readable;
   emit(run.run_id, "step.finished", { id: step.id, ok: result.ok, summary: trace });
@@ -1274,6 +1487,15 @@ async function runSteps(run: Run, steps: Step[]) {
   const pending = steps.filter((step) => step.status !== "succeeded");
   let index = 0;
   while (index < pending.length) {
+    if (run.abort) {
+      for (const later of pending.slice(index)) {
+        if (!later.status || later.status === "waiting") {
+          later.status = "skipped";
+          later.summary = "Not run: the operation was aborted.";
+        }
+      }
+      break;
+    }
     const step = pending[index];
     const isRead = step.tier === "T0" && step.tool !== "plan.hold" && step.tool !== "jenkins.set_tag" && step.tool !== "jenkins.build";
     if (isRead) {
@@ -1364,6 +1586,11 @@ async function finish(runId: string) {
   }
   run.state = "running";
   let failed = await runSteps(run, run.plan.steps);
+  if (run.abort) {
+    await compensate(run);
+    return;
+  }
+  if (await pauseForInput(run)) return;
   // Observe and read more: when the reads did not answer the question, Claude may add read-only steps.
   if (run.decision_id && !run.plan.steps.some((step) => step.tier !== "T0" && step.status === "failed")) {
     failed += await followUpRounds(run);
@@ -1436,6 +1663,246 @@ async function finish(runId: string) {
   }
 }
 
+/**
+ * A step stopped because something only the person can settle is missing (a path, a user, a package).
+ * The run waits for their answer; their next message is planned again with the progress so far, and the
+ * new plan is approved again before any change.
+ */
+async function pauseForInput(run: Run) {
+  const stopped = run.plan?.steps.find((step) => step.status === "failed" && ((step.summary || "").includes(NEEDS_INPUT) || (step.summary || "").startsWith("MISMATCH:")));
+  if (!run.plan || !stopped) return false;
+  const mismatch = (stopped.summary || "").startsWith("MISMATCH:");
+  const question = mismatch
+    ? `${(stopped.summary || "").replace(/^MISMATCH:\s*/, "").split("\n")[0]} What should I do: plan it again with what is there now, or abort (the steps already done are undone)?`
+    : needsInput(stopped.summary || "") || "What should I use here?";
+  const done = run.plan.steps.filter((step) => step.status === "succeeded");
+  const progress = done.map((step) => `- step ${step.id} ${step.tool} ${JSON.stringify(step.args || {}).slice(0, 300)}: done. ${(step.summary || "").split("\n")[0].slice(0, 200)}`).join("\n");
+  const owner: Principal = { userId: run.requested_by, role: run.requester_role, name: run.requested_by_name || "", email: "" };
+  run.state = "awaiting_input";
+  run.ask = { question, suggestions: [] };
+  run.report = [
+    done.length ? `Done so far: ${done.map((step) => `${step.tool} (step ${step.id})`).join(", ")}.` : "Nothing was changed yet.",
+    `I stopped at step ${stopped.id} (${stopped.tool}): ${question}`,
+    "Reply here and I will plan the remaining steps with your answer. Any change still waits for an admin's approval.",
+  ].join("\n\n");
+  stopped.status = "waiting";
+  for (const later of run.plan.steps) if (later.status === "skipped") later.summary = "Waiting for your answer.";
+  emit(run.run_id, "run.finished", { state: "awaiting_input" });
+  if (run.decision_id) await closeGate(owner, run.run_id, "awaiting_input");
+  if (run.chat_id) {
+    await openAsk(owner, run.chat_id, { question: run.prompt.split("\nAttached file:")[0], ask: question, progress, decision_id: run.decision_id, run_id: run.run_id });
+  }
+  notify("Waiting for your answer", question, run.run_id, relatedFromRun(run), { summary: question, kind: "awaiting_input", href: "/inbox" });
+  await persistRun(run.run_id);
+  try {
+    const { saveTurnAnswer, storeReportByRun } = await import("../workspace");
+    await storeReportByRun(run.run_id, run.report);
+    await saveTurnAnswer(run.run_id, question, run.report, run.state);
+  } catch {
+    // Chat row may not exist for legacy runs.
+  }
+  return true;
+}
+
+/** The step each run is running right now, so an abort knows what it waits for. */
+const inflight = new Map<string, number>();
+const compensating = new Set<string>();
+const ABORTABLE = new Set(["awaiting_approval", "awaiting_review", "awaiting_input", "awaiting_choice", "running", "paused", "failed", "aborting", "abort_failed"]);
+
+function parseUndo(step: Step): { tool: string; args: Record<string, string> } | null {
+  try {
+    const raw = step.args?._undo || "";
+    return raw ? (JSON.parse(raw) as { tool: string; args: Record<string, string> }) : null;
+  } catch {
+    return null;
+  }
+}
+
+function stepWords(step: Step) {
+  const target = step.args?.name || step.args?.domain || step.args?.machine || step.job || step.args?.service || "";
+  return `${step.tool}${target ? ` (${target})` : ""}`;
+}
+
+/**
+ * Abort a run, from any state before it ends. No further step runs. A step already running is left to finish
+ * (Azure, AWS, Jenkins or Let's Encrypt finish it on their side), then everything that changed is undone in
+ * reverse order with the undo approved with the plan. Idempotent: a second press retries a failed clean-up.
+ */
+export async function abort(runId: string, principal: Principal) {
+  const run = requireOwnedRun(runId, principal);
+  if (run.abort?.state === "aborted") return pack(runId);
+  if (!ABORTABLE.has(run.state)) throw new Error(`The run is already ${run.state}; there is nothing to abort.`);
+  if (run.state === "failed" && !(run.plan?.steps || []).some((step) => step.tier !== "T0" && step.status === "succeeded" && step.undo_status !== "undone")) {
+    throw new Error("The run already stopped and changed nothing; there is nothing to abort.");
+  }
+  const retry = run.abort?.state === "failed";
+  if (!run.abort || retry) {
+    if (run.decision_id && run.state !== "awaiting_review") {
+      const gate = await abortGate(principal, runId);
+      if (gate.state === "unreachable") throw new Error("The decision service did not answer, so the abort could not be recorded. Nothing was changed; try again.");
+    } else if (run.decision_id) {
+      await reviewDecision(principal, run.decision_id, "change", "aborted").catch(() => undefined);
+    }
+    const from = retry ? run.abort!.from : run.state;
+    run.abort = {
+      by: principal.userId,
+      by_name: principal.name || principal.email || principal.userId,
+      by_role: principal.role,
+      at: Date.now(),
+      from,
+      state: "stopping",
+      detail: "Stopping: no further step will run.",
+      log: [...(run.abort?.log || []), `${new Date().toISOString()} ${retry ? "Clean-up retried" : "Abort requested"} by ${principal.name || principal.userId} (run was ${run.state}).`],
+    };
+    const pending = (globalStore.approvals[runId] || []).find((a) => a.status === "pending");
+    if (pending) pending.status = "decided";
+    const { markRunTokensUsed } = await import("../mail");
+    await markRunTokensUsed(runId).catch(() => undefined);
+  }
+  emit(runId, "abort.requested", { by: principal.name || principal.userId, from: run.abort.from, retry });
+  recordHistory({ kind: "run", title: `Abort requested: ${run.workflow.replaceAll("_", " ")}`, detail: `${principal.name || principal.userId}: ${run.prompt}`, href: "/inbox" });
+  const running = inflight.get(runId);
+  if (running !== undefined && run.state === "running") {
+    // A step is running: wait for it, then undo. A Jenkins build is asked to stop once it has started.
+    const step = run.plan?.steps.find((item) => item.id === running);
+    if (step?.tool === "jenkins.build") requestJenkinsStop(step.job || "");
+    run.abort.state = "waiting";
+    run.abort.detail = step?.args?._async
+      ? `Aborting: waiting for ${step.args._async} before undoing it.`
+      : `Aborting: waiting for step ${running} (${step ? stepWords(step) : "running"}) to finish before undoing it.`;
+    run.state = "aborting";
+    emit(runId, "abort.waiting", { step: running, detail: run.abort.detail });
+    await persistRun(runId);
+    return pack(runId);
+  }
+  run.state = "aborting";
+  await persistRun(runId);
+  void compensate(run).catch((err) => {
+    run.abort!.state = "failed";
+    run.abort!.detail = err instanceof Error ? err.message : "The clean-up stopped.";
+    run.state = "abort_failed";
+    void persistRun(runId);
+  });
+  return pack(runId);
+}
+
+/** Undo every change of an aborted run in reverse order, then report what was cleaned up and what is left. */
+async function compensate(run: Run) {
+  if (!run.abort || compensating.has(run.run_id)) return;
+  compensating.add(run.run_id);
+  const runId = run.run_id;
+  try {
+    // The person who aborted. The backend gate checks every undo against the undo approved with the plan.
+    const owner: Principal = { userId: run.abort.by || run.requested_by, role: run.abort.by_role || run.requester_role, name: run.abort.by_name, email: "" };
+    run.state = "aborting";
+    run.abort.state = "undoing";
+    for (const step of run.plan?.steps || []) {
+      if (!step.status || step.status === "waiting") {
+        step.status = "skipped";
+        step.summary = "Not run: the operation was aborted.";
+      }
+    }
+    // Changed: steps that finished. Also a create that failed half-way, or a step that was running when the console
+    // stopped, where the undo only removes what is marked as this step's own (safe to run when nothing was made).
+    const SAFE_WHEN_UNSURE = new Set(["az.cleanup", "vm.cron", "nginx.site", "jenkins.delete_job"]);
+    const changed = (run.plan?.steps || [])
+      .filter((step) => {
+        if (step.tier === "T0") return false;
+        if (step.status === "succeeded") return true;
+        const undo = parseUndo(step);
+        if (step.status === "failed" && undo?.tool === "az.cleanup") return true;
+        return step.status === "running" && !!undo && SAFE_WHEN_UNSURE.has(undo.tool);
+      })
+      .reverse();
+    const live = globalStore.liveWrites && !run.shadow;
+    for (const step of changed) {
+      if (step.undo_status === "undone" || step.undo_status === "cannot_undo") continue;
+      const undo = parseUndo(step);
+      if (!undo || step.args?._rev === "irreversible" || step.tool === "jenkins.build") {
+        step.undo_status = "cannot_undo";
+        step.undo_summary = step.tool === "jenkins.build" ? "The build had finished before the abort; a finished deploy is not rolled back on its own." : "This change cannot be undone; it stays as it is.";
+        run.abort.log.push(`${new Date().toISOString()} Step ${step.id} ${stepWords(step)}: cannot be undone.`);
+        continue;
+      }
+      step.undo_status = "undoing";
+      run.abort.detail = step.args?._async ? `Aborting: waiting for ${step.args._async}, then undoing step ${step.id}.` : `Aborting: undoing step ${step.id} (${stepWords(step)}).`;
+      emit(runId, "abort.undo", { step: step.id, undo, detail: run.abort.detail });
+      await persistRun(runId);
+      let result: { ok: boolean; summary: string };
+      if (undo.tool.startsWith("aws.")) {
+        result = { ok: false, summary: "" };
+        // The backend waits for AWS to finish, undoes, and checks it is gone. A long wait is asked again.
+        for (let attempt = 1; attempt <= 6; attempt += 1) {
+          result = await undoOnBackend(owner, runId, step.id, live);
+          if (result.ok || !/did not undo it: .*(fetch failed|timeout|terminated|ECONNRESET|socket)/i.test(result.summary)) break;
+        }
+      } else {
+        const auth = await authorizeUndo(owner, runId, step.id, undo);
+        if (!auth.ok) {
+          result = { ok: false, summary: `Not undone: ${auth.reason}` };
+        } else {
+          try {
+            result = await executeStep({ tool: undo.tool, tier: undo.tool === "vm.ssh" ? "T2" : "T1", args: undo.args }, live && auth.live_writes !== false, (update) => {
+              run.abort!.detail = update.summary;
+              emit(runId, "abort.progress", { step: step.id, summary: update.summary });
+            });
+          } catch (err) {
+            result = { ok: false, summary: err instanceof Error ? err.message : String(err) };
+          }
+        }
+      }
+      step.undo_status = result.ok ? "undone" : "undo_failed";
+      step.undo_summary = result.summary.slice(0, 2000);
+      run.abort.log.push(`${new Date().toISOString()} Step ${step.id} ${stepWords(step)}: ${result.ok ? "undone" : "NOT undone"}. ${result.summary.split("\n").slice(-1)[0].slice(0, 300)}`);
+      emit(runId, "abort.undone", { step: step.id, ok: result.ok, summary: result.summary.slice(0, 400) });
+      await persistRun(runId);
+    }
+    const undone = changed.filter((step) => step.undo_status === "undone");
+    const left = changed.filter((step) => step.undo_status === "undo_failed");
+    const kept = changed.filter((step) => step.undo_status === "cannot_undo");
+    const never = (run.plan?.steps || []).filter((step) => step.status === "skipped" && step.tier !== "T0");
+    const ok = left.length === 0;
+    // The gate is closed first, so "aborted" is only shown once the backend has recorded it.
+    if (run.decision_id) await closeGate(owner, runId, ok ? "aborted" : "abort_failed").catch(() => undefined);
+    run.abort.state = ok ? "aborted" : "failed";
+    run.state = ok ? "aborted" : "abort_failed";
+    run.abort.detail = ok ? "Operation aborted successfully." : "The abort could not undo everything.";
+    run.report = [
+      ok
+        ? changed.length
+          ? `**Operation aborted successfully.** Every change that ran was undone${kept.length ? ", except the ones that cannot be undone (below)" : ""}.`
+          : "**Operation aborted successfully.** Nothing had been changed yet."
+        : "**The abort could not undo everything.** What is left is listed below. Press Abort again to retry the clean-up.",
+      undone.length ? `\nUndone:\n${undone.map((step) => `- Step ${step.id} ${stepWords(step)}: ${(step.undo_summary || "").split("\n").filter(Boolean).slice(-1)[0] || "undone"}`).join("\n")}` : "",
+      left.length ? `\nStill there (not undone):\n${left.map((step) => `- Step ${step.id} ${stepWords(step)}: ${(step.undo_summary || "").split("\n").filter(Boolean).slice(-1)[0] || "failed"}`).join("\n")}` : "",
+      kept.length ? `\nCannot be undone (left as it is):\n${kept.map((step) => `- Step ${step.id} ${stepWords(step)}: ${step.undo_summary}`).join("\n")}` : "",
+      never.length ? `\nNever ran: ${never.map((step) => `step ${step.id} ${stepWords(step)}`).join(", ")}.` : "",
+      `\nAborted by ${run.abort.by_name}.${run.shadow || !globalStore.liveWrites ? " Live writes were off, so nothing was changed on the servers." : ""}`,
+    ]
+      .filter(Boolean)
+      .join("\n");
+    run.abort.log.push(`${new Date().toISOString()} ${run.abort.detail}`);
+    emit(runId, "abort.finished", { ok, undone: undone.map((step) => step.id), left: left.map((step) => step.id), kept: kept.map((step) => step.id) });
+    emit(runId, "run.finished", { state: run.state });
+    notify(ok ? "Operation aborted" : "Abort needs attention", run.report.split("\n")[0].replace(/\*\*/g, ""), runId, relatedFromRun(run), {
+      summary: ok ? "Aborted successfully" : "Some changes are still there",
+      kind: ok ? "aborted" : "abort_failed",
+      href: "/inbox",
+    });
+    recordHistory({ kind: "run", title: ok ? "Operation aborted" : "Abort incomplete", detail: run.prompt, href: "/inbox" });
+    await persistRun(runId);
+    try {
+      const { saveTurnAnswer, storeReportByRun } = await import("../workspace");
+      await storeReportByRun(runId, run.report);
+      await saveTurnAnswer(runId, run.report.split("\n")[0].replace(/\*\*/g, ""), run.report, run.state);
+    } catch {
+      // Chat row may not exist for legacy runs.
+    }
+  } finally {
+    compensating.delete(runId);
+  }
+}
+
 /** Admins see every run; members only see runs they requested. */
 export function canAccessRun(run: Run | undefined, principal: Principal): run is Run {
   if (!run) return false;
@@ -1451,7 +1918,9 @@ function requireOwnedRun(runId: string, principal: Principal): Run {
 export async function approve(runId: string, principal: Principal, planHash: string, typedName?: string, gateDecided = false) {
   const run = requireOwnedRun(runId, principal);
   if (!run.plan) throw new Error("missing run");
-  // One-shot: finished, cancelled, or in-flight plans cannot be executed again.
+  // One-shot: finished, cancelled, aborted or in-flight plans cannot be executed again.
+  if (run.abort) throw new Error("This operation was aborted.");
+  if (run.state === "awaiting_review") throw new Error("This plan is below the confidence needed for approval; review it first.");
   if (run.state !== "awaiting_approval") throw new Error("already decided");
   if (run.remediation_id) {
     // Fix steps are approved on the backend; the fix loop then runs them.
@@ -1464,6 +1933,15 @@ export async function approve(runId: string, principal: Principal, planHash: str
     void followRemediation(runId, principal);
     return pack(runId);
   }
+  if (principal.userId === run.requested_by && touchesProduction(run) && secondAdminForProd()) {
+    // Four eyes on production, when there is a second admin to ask.
+    const { find: findRows } = await import("../db");
+    const admins = await findRows("operators", { role: "admin" }).catch(() => [] as Record<string, unknown>[]);
+    if (admins.length > 1) throw new Error("A production change needs a second admin: another admin must approve it.");
+  }
+  // A release pinned to an image digest is checked again here: the tag must still point where it did when planned.
+  const moved = await pinnedDigestMoved(run);
+  if (moved) throw new Error(moved);
   if (run.decision_id && !gateDecided) {
     // The backend run gate is the authority. A refusal there stops the approval here.
     if (principal.role !== "admin") throw new Error("admin approval required");
@@ -1485,6 +1963,26 @@ export async function approve(runId: string, principal: Principal, planHash: str
   await markRunTokensUsed(runId).catch(() => undefined);
   await finish(runId);
   return pack(runId);
+}
+
+function touchesProduction(run: Run) {
+  if (["full_production_release", "patch_release", "single_service_release", "individual_prod_deploy"].includes(run.workflow)) return true;
+  return (run.plan?.steps || []).some((step) => step.tier !== "T0" && (/prod/i.test(step.job || "") || /prod/i.test(step.args?.machine || "")));
+}
+
+/** "" when every pinned digest still matches the tag it came from; otherwise why the run must not go ahead. */
+async function pinnedDigestMoved(run: Run) {
+  for (const step of run.plan?.steps || []) {
+    const digest = step.args?.digest || "";
+    const repo = step.args?.repo || "";
+    const tag = step.args?.pinned_tag || "";
+    if (!digest || !repo || !tag) continue;
+    const now = await acrDigest(repo, tag).catch(() => "");
+    if (now && now !== digest) {
+      return `${repo}:${tag} now points to ${now.slice(0, 19)}…, not the ${digest.slice(0, 19)}… this plan was approved for. Ask again to plan with the new image.`;
+    }
+  }
+  return "";
 }
 
 /** Email and console share this path so a used token cannot start a second run. */
@@ -1770,7 +2268,7 @@ export function getLlmSettings() {
   return globalStore.llm;
 }
 
-export async function saveStandards(input: { patchBranch?: unknown; extras?: unknown }) {
+export async function saveStandards(input: { patchBranch?: unknown; extras?: unknown; imagePolicy?: unknown; secondAdminForProd?: unknown }) {
   const saved = applyStandards(input);
   if ("error" in saved) return saved;
   await persistSettings();

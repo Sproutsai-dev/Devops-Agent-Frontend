@@ -37,6 +37,19 @@ export const STEP_LABELS: Record<string, string> = {
   "azure.cost_review": "Review Azure cost and VM usage for savings",
   "report.render": "Render the cost report",
   "report.answer": "Answer from the figures in this chat",
+  "nginx.site": "Change the nginx server block",
+  "aws.route53_record": "Change the Route 53 record",
+  "aws.call": "Call AWS",
+  "az.call": "Run an Azure CLI command",
+  "az.cleanup": "Delete what the Azure step created",
+  "vm.cron": "Change the cron job",
+  "vm.write_file": "Write the file on the server",
+  "vm.certbot": "Issue the TLS certificate",
+  "dns.check": "Check the DNS name resolves",
+  "https.check": "Check the site over HTTPS",
+  "jenkins.read_config": "Read the Jenkins job's pipeline",
+  "jenkins.delete_job": "Delete the Jenkins job",
+  "jenkins.stop_build": "Stop the Jenkins build",
 };
 
 export function stepLabel(tool: string, args?: { find?: string }) {

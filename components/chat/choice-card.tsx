@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { toast } from "sonner";
 import { api } from "@/lib/core";
+import { MoreContextBox } from "@/components/chat/ask-card";
 
 export type ChoiceCardChoice = {
   choice_id: string;
@@ -29,6 +30,7 @@ const KIND: Record<string, string> = {
  */
 export function ChoiceCard({ chatId, choice, onAnswered }: { chatId: string; choice: ChoiceCardChoice; onAnswered: () => void }) {
   const [busy, setBusy] = useState("");
+  const [telling, setTelling] = useState(false);
 
   async function pick(optionId: string) {
     setBusy(optionId);
@@ -46,11 +48,21 @@ export function ChoiceCard({ chatId, choice, onAnswered }: { chatId: string; cho
   }
 
   async function cancel() {
+    // "None of these" closes the options and opens a box: what the person types is read as detail for the same question.
     setBusy("cancel");
     await api(`chats/${encodeURIComponent(chatId)}/choices/${encodeURIComponent(choice.choice_id)}`, { method: "DELETE" });
     setBusy("");
-    onAnswered();
+    setTelling(true);
   }
+
+  if (telling)
+    return (
+      <div className="mt-3 border-y border-[var(--ink)] py-4">
+        <p className="text-xs font-medium tracking-wide text-[var(--signal)] uppercase">Tell me more</p>
+        <p className="mt-1 text-sm font-semibold text-[var(--ink)]">None of those fit. What do you mean? Name the {KIND[choice.kind]?.toLowerCase() || "target"} or add any detail you have.</p>
+        <MoreContextBox chatId={chatId} onSent={onAnswered} autoFocus />
+      </div>
+    );
 
   if (!choice.options.length) return null;
   return (
@@ -78,7 +90,7 @@ export function ChoiceCard({ chatId, choice, onAnswered }: { chatId: string; cho
         ))}
       </div>
       <button type="button" disabled={Boolean(busy)} onClick={() => void cancel()} className="mt-3 text-xs text-[var(--quiet)] hover:underline">
-        None of these
+        None of these, tell me more
       </button>
     </div>
   );

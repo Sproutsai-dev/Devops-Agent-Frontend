@@ -54,13 +54,22 @@ export type Decision = {
   workflow: string;
   resolutions: Resolution[];
   slots: Record<string, unknown>;
+  /** Set when nothing matched or the question was too vague: one question back to the person, with clickable names. */
+  ask?: { question: string; suggestions?: string[] } | null;
+  /** "Explain X and then deploy Y": the order part, offered as its own plan. */
+  next_order?: string;
   remediation_id?: string;
   remediation?: Remediation;
   /** Who planned it: Claude from the live snapshot, the exact-ask fast path, or the rules when Claude did not answer. */
-  planner?: "claude" | "fast_path" | "rules" | "rules_fallback" | "";
+  planner?: "claude" | "fast_path" | "rules" | "rules_fallback" | "claude+rules" | "";
   planner_note?: string;
   plan_ms?: number;
+  /** Parts of a plan below the review threshold: the person reviews them before anyone can approve. */
+  review?: ReviewItem[];
+  review_threshold?: number;
 };
+
+export type ReviewItem = { step: number | null; tool: string; confidence: number; reason: string };
 
 export type Remediation = {
   id: string;
@@ -139,7 +148,15 @@ export function cancelChoice(principal: Principal, chatId: string, choiceId: str
 }
 
 export function submitSteps(principal: Principal, decisionId: string, steps: DecisionStep[]) {
-  return call<{ ok: boolean; rejected: { step: string; tool: string; reason: string }[]; plan_hash: string; steps?: DecisionStep[] }>(
+  return call<{
+    ok: boolean;
+    rejected: { step: string; tool: string; reason: string }[];
+    plan_hash: string;
+    steps?: DecisionStep[];
+    status?: string;
+    review?: ReviewItem[];
+    confidence?: number;
+  }>(
     principal,
     `internal/decisions/${encodeURIComponent(decisionId)}/steps`,
     post({ steps }),
@@ -170,6 +187,79 @@ export async function authorizeStep(principal: Principal, runId: string, stepId:
   } catch (err) {
     return { ok: false, unreachable: true, reason: err instanceof Error ? err.message : "The decision service did not answer." };
   }
+}
+
+/** Steps the backend runs itself (AWS). It takes the approved step from the decision, not from this console. */
+export async function executeOnBackend(principal: Principal, runId: string, stepId: number, planHash: string, live: boolean) {
+  try {
+    return await call<{ ok: boolean; summary: string; data?: unknown }>(
+      principal,
+      `internal/runs/${encodeURIComponent(runId)}/steps/${stepId}/execute`,
+      post({ plan_hash: planHash, live }),
+    );
+  } catch (err) {
+    return { ok: false, summary: `The backend did not run it: ${err instanceof Error ? err.message : "no answer"}` };
+  }
+}
+
+/** The person reviewed a plan below the threshold: confirm sends it on to approval; change drops it for a new plan. */
+export function reviewDecision(principal: Principal, decisionId: string, action: "confirm" | "change", note = "") {
+  return call<Decision>(principal, `internal/decisions/${encodeURIComponent(decisionId)}/review`, post({ action, note }));
+}
+
+/** Stop a run in the backend gate: no further step is authorized, only the undo steps approved with the plan. */
+export async function abortGate(principal: Principal, runId: string) {
+  try {
+    return await call<{ state: string; abort_from?: string }>(principal, `internal/runs/${encodeURIComponent(runId)}/abort`, post({}));
+  } catch (err) {
+    if (err instanceof BackendUnavailable) return { state: "unreachable", detail: err.message };
+    throw err;
+  }
+}
+
+/** One undo step, checked against the undo approved with the plan. */
+export async function authorizeUndo(principal: Principal, runId: string, stepId: number, undo: Record<string, unknown>) {
+  try {
+    return await call<{ ok: boolean; reason: string; live_writes?: boolean }>(principal, `internal/runs/${encodeURIComponent(runId)}/steps/${stepId}/undo/authorize`, post({ undo }));
+  } catch (err) {
+    return { ok: false, reason: err instanceof Error ? err.message : "The decision service did not answer." };
+  }
+}
+
+/** Undo an AWS step in the backend: it waits for AWS to finish the step, undoes it and checks it is gone. */
+export async function undoOnBackend(principal: Principal, runId: string, stepId: number, live: boolean) {
+  try {
+    return await call<{ ok: boolean; summary: string }>(principal, `internal/runs/${encodeURIComponent(runId)}/steps/${stepId}/undo`, post({ live }));
+  } catch (err) {
+    return { ok: false, summary: `The backend did not undo it: ${err instanceof Error ? err.message : "no answer"}` };
+  }
+}
+
+/** A run stopped for a missing value: the person's next message answers it and the rest is planned with the progress so far. */
+export function openAsk(principal: Principal, chatId: string, body: { question: string; ask: string; progress: string; decision_id?: string; run_id?: string }) {
+  return call<{ ok: boolean }>(principal, `internal/chats/${encodeURIComponent(chatId)}/open-ask`, post(body)).catch(() => ({ ok: false }));
+}
+
+export type AwsMatrixRow = { call: string; access: string; count: number; where: Record<string, number>; denied_regions: string[]; errors: Record<string, string> };
+export type AwsStatus = {
+  connected: boolean;
+  error?: string;
+  account?: string;
+  identity?: string;
+  root?: boolean;
+  region?: string;
+  source?: string;
+  regions?: string[];
+  region_error?: string;
+  matrix?: AwsMatrixRow[];
+  cost?: { status: string; total?: number; unit?: string; days?: number; code?: string; top?: { service: string; amount: number }[] };
+  scan_seconds?: number;
+};
+
+export function awsStatus(principal: Principal, scan = false) {
+  return call<AwsStatus>(principal, `internal/aws/status${scan ? "?scan=true" : ""}`).catch(
+    (err) => ({ connected: false, error: err instanceof Error ? err.message : "The backend did not answer." }),
+  );
 }
 
 export function gateAction(principal: Principal, runId: string, action: "approve" | "reject") {

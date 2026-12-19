@@ -23,6 +23,8 @@ import { ensureTailscale, fleetTailscaleHost, isAllowedSshCommand, isWriteSshCom
 import { canonicalServerName, displayServerName } from "../server-name";
 import { catalogServices, jobsForQuestion, matchCatalog, pickJobForQuestion, pickStagingJob, STAGING_PIPELINES } from "../service-catalog";
 import { patchReleaseBranch } from "../standards";
+import { NEEDS_INPUT, certbotScript, cronScript, jobFromTemplate, needsInput, nginxScript, writeFileScript } from "./ops-tools";
+import { azCall, azCleanup, type AzResult } from "./az-ops";
 
 type Step = { tool: string; tier: string; job?: string; args?: Record<string, string> };
 type ConnectorStatus = "ok" | "offline" | "disconnected";
@@ -1172,6 +1174,21 @@ async function azOutput(args: string[], timeout: number) {
   return "";
 }
 
+/** Run the signed-in Azure CLI and keep its error text (for az.call steps). timeout 0 waits until Azure finishes. */
+async function azRun(args: string[], timeout: number): Promise<AzResult> {
+  for (const bin of AZ_BINS) {
+    try {
+      const { stdout, stderr } = await execFileAsync(bin, args, { ...(timeout > 0 ? { timeout } : {}), maxBuffer: 32 * 1024 * 1024 });
+      return { ok: true, stdout, stderr };
+    } catch (err) {
+      const e = err as NodeJS.ErrnoException & { stdout?: string; stderr?: string };
+      if (e.code === "ENOENT") continue;
+      return { ok: false, stdout: e.stdout || "", stderr: e.stderr || e.message };
+    }
+  }
+  return { ok: false, stdout: "", stderr: "The Azure CLI (az) is not installed on this machine." };
+}
+
 /** Virtual machines the signed-in Azure account can see. The service principal often cannot list them. */
 async function vmsFromAzureAccount() {
   const stdout = await azOutput(
@@ -1432,6 +1449,12 @@ async function repairOnVm(job: string, script: string, repair: VmRepair) {
  * Stay with one queued build until Jenkins records a result.
  * The report is not written from the queue acceptance alone.
  */
+/** Jobs whose running build an abort asked to stop. The build is stopped once Jenkins has started it. */
+const stopRequests = new Set<string>();
+export function requestJenkinsStop(job: string) {
+  stopRequests.add(job);
+}
+
 async function followBuild(
   session: JenkinsSession,
   path: string,
@@ -1439,9 +1462,11 @@ async function followBuild(
   label: string,
   previousNumber: number,
   onProgress?: (update: BuildUpdate) => void,
+  stopKey = "",
 ) {
   const started = Date.now();
   let number = 0;
+  let stopSent = false;
   const queue = location;
   let lastSummary = "";
   let lastEmit = 0;
@@ -1467,6 +1492,18 @@ async function followBuild(
       const body = last?.ok ? ((await last.json()) as { number?: number; building?: boolean }) : null;
       if (body?.number && body.number > previousNumber) number = body.number;
     }
+    if (number && stopKey && stopRequests.has(stopKey) && !stopSent) {
+      // Abort: Jenkins has the build; ask it to stop, then keep following until Jenkins reports it stopped.
+      stopSent = true;
+      const headers: Record<string, string> = { authorization: basicAuth(session.user, session.secret) };
+      const crumbRes = await jenkinsRead(session, "crumbIssuer/api/json");
+      if (crumbRes?.ok) {
+        const crumb = (await crumbRes.json()) as { crumb: string; crumbRequestField: string };
+        headers[crumb.crumbRequestField] = crumb.crumb;
+      }
+      await fetch(`${session.url}/${path}/${number}/stop`, { method: "POST", headers, redirect: "manual" }).catch(() => null);
+      onProgress?.({ summary: `${label} Aborting: asked Jenkins to stop build #${number}.`, percent: 90 });
+    }
     if (number) {
       const current = await jenkinsRead(session, `${path}/${number}/api/json?tree=result,building,estimatedDuration`);
       const build = current?.ok
@@ -1478,8 +1515,12 @@ async function followBuild(
         const percent = estimate > 0 ? Math.min(90, Math.max(12, Math.round((elapsed / estimate) * 100))) : Math.min(85, 15 + Math.round(elapsed / 8000));
         report(`${label} Build #${number} is running.`, percent);
       } else if (build && build.building === false && build.result) {
+        if (stopKey) stopRequests.delete(stopKey);
         if (build.result === "SUCCESS") {
           return { ok: true, summary: `Build ${number} completed successfully.`, signature: "SUCCESS", number, consoleText: "" };
+        }
+        if (build.result === "ABORTED" && stopSent) {
+          return { ok: false, summary: `Build ${number} was stopped by the abort (Jenkins: ABORTED).`, signature: "ABORTED", number, consoleText: "" };
         }
         const consoleText = await consoleTail(session, path, number);
         const reason = consoleText.split("\n").map((line) => line.trim()).filter(Boolean).reverse().find((line) => /error|failed|exception|failure|not found|already in use|allocated|no space|daemon/i.test(line)) || "The build stopped without a console line.";
@@ -1549,7 +1590,7 @@ export async function jenkinsBuild(
       onProgress?.({ summary: `${summary} Starting it again.`, percent: 5 });
       continue;
     }
-    const watched = await followBuild(session, path, res.headers.get("location") || "", label, floor, onProgress);
+    const watched = await followBuild(session, path, res.headers.get("location") || "", label, floor, onProgress, job);
     if (watched.number) floor = watched.number;
     if (watched.ok) {
       notes.push(watched.summary);
@@ -1659,6 +1700,25 @@ export async function acrTagNames(repo: string) {
   } catch {
     throw new Error(`Image tags for ${name} were not read from ${registry}.`);
   }
+}
+
+/** The digest a tag points to now, and when it was last updated. Read-only (az acr repository show). */
+export async function acrTagInfo(repo: string, tag: string): Promise<{ digest: string; updated: string }> {
+  const registry = (await envOrVault("AZURE_ACR_NAME")).replace(/[^A-Za-z0-9.-]/g, "");
+  const name = repo.replace(/[^A-Za-z0-9._/-]/g, "");
+  const wanted = tag.replace(/[^A-Za-z0-9._-]/g, "");
+  if (!registry || !name || !wanted) return { digest: "", updated: "" };
+  const stdout = await azOutput(["acr", "repository", "show", "-n", registry, "--image", `${name}:${wanted}`, "-o", "json"], 30000);
+  try {
+    const body = JSON.parse(stdout) as { digest?: string; lastUpdateTime?: string };
+    return { digest: body.digest || "", updated: body.lastUpdateTime || "" };
+  } catch {
+    return { digest: "", updated: "" };
+  }
+}
+
+export async function acrDigest(repo: string, tag: string) {
+  return (await acrTagInfo(repo, tag)).digest;
 }
 
 const azureBriefCache = { at: 0, text: "" };
@@ -1979,10 +2039,37 @@ export async function executeStep(
       return { ok: saved.ok, summary: saved.summary || (saved.ok ? `Set TAG on ${step.job}.` : `TAG was not saved on ${step.job}.`) };
     }
     if (step.tool === "jenkins.create_job") {
-      if (!liveWrites && write) return { ok: true, summary: `Shadow: skipped ${step.tool} on ${step.job}` };
-      await jenkinsGetJob(step.job || "");
-      return { ok: true, summary: `${step.tool} ${step.job}` };
+      return createJenkinsJob(step.args || {}, liveWrites && write);
     }
+    if (step.tool === "jenkins.delete_job") {
+      return deleteJenkinsJob(step.args?.name || "", liveWrites && write);
+    }
+    if (step.tool === "jenkins.stop_build") {
+      // Undo of a build during an abort: the follow loop stops it once Jenkins has started it.
+      requestJenkinsStop(step.args?.job || "");
+      return { ok: true, summary: `Asked Jenkins to stop the build of ${step.args?.job || "the job"}.` };
+    }
+    if (step.tool === "az.call") {
+      return azCall(step.args?.command || "", write, liveWrites, azRun);
+    }
+    if (step.tool === "az.cleanup") {
+      return azCleanup(step.args || {}, liveWrites, azRun, onProgress);
+    }
+    if (step.tool === "jenkins.read_config") {
+      const script = await jenkinsPipelineScript(step.args?.job || step.job || "");
+      return script ? { ok: true, summary: `Pipeline of ${step.args?.job || step.job}:\n${script}` } : { ok: false, summary: `The pipeline of ${step.args?.job || step.job} could not be read.` };
+    }
+    if (["vm.write_file", "vm.cron", "nginx.site", "vm.certbot"].includes(step.tool)) {
+      const args = step.args || {};
+      const built =
+        step.tool === "vm.write_file" ? writeFileScript(args) : step.tool === "vm.cron" ? cronScript(args) : step.tool === "nginx.site" ? nginxScript(args) : certbotScript(args);
+      if (!built.ok) return { ok: false, summary: built.reason };
+      if (!liveWrites) return { ok: true, summary: `Would run on ${args.machine}:\n${built.script}\nLive writes are off, so the server was not changed. Undo: ${built.undo}` };
+      const ran = await runServerScript(args.machine || "", built.script, args.service || "", onProgress);
+      return { ok: ran.ok, summary: `${ran.summary}\nUndo: ${built.undo}` };
+    }
+    if (step.tool === "dns.check") return dnsCheck(step.args || {}, onProgress);
+    if (step.tool === "https.check") return httpsCheck(step.args?.url || "");
     if (step.tool === "logs.search") {
       const named = (step.args?.container || step.args?.service || "").trim();
       if (!named) return { ok: false, summary: "No service in that question matched the registry, so nothing was read." };
@@ -2149,11 +2236,11 @@ export async function executeStep(
       // The terminal shows the command while the sign-in and the read are still running.
       onProgress?.({ summary: "Connecting.", percent: 30 });
       // A write uses the saved key only. The Azure account is not a path around the role check.
-      if (isWriteSshCommand(command) && !liveWrites) {
+      if ((isWriteSshCommand(command) || write) && !liveWrites) {
         return { ok: true, summary: `Would run ${command} on ${machineId}. Live writes are off, so the server was not changed.` };
       }
-      // The role check already happened. An admin is running it, or an admin already approved it.
-      const permitWrite = step.tier === "T1" && !isAllowedSshCommand(command);
+      // The backend tiered this command and authorized the step (a write only after an admin approved it).
+      const permitWrite = ["T0", "T1", "T2"].includes(step.tier) && !isAllowedSshCommand(command);
       const opened = located.host
         ? await signIn(machineId, step.args?.service || "", located.host, command, located.user, permitWrite, (line) => {
             onProgress?.({ summary: line, percent: 60 });
@@ -2357,6 +2444,34 @@ export function commandFor(step: { tool: string; job?: string; args?: Record<str
       return `ssh docker run a second ${service} from the container already on that VM. Host ports are not copied.`;
     case "vm.replay":
       return `ssh on ${step.args?.machine || "the VM"}: the Jenkins run command for ${service}.`;
+    case "az.call":
+      return step.args?.command || "az";
+    case "az.cleanup":
+      return `wait for Azure to finish ${step.args?.of || "the create"} ${step.args?.name || ""}, then delete it${step.args?.tag ? ` and everything tagged ${step.args.tag}` : ""}, and check it is gone`;
+    case "aws.call":
+      return `aws ${step.args?.service || ""} ${step.args?.operation || ""} ${step.args?.params || "{}"}${step.args?.region ? ` (region ${step.args.region})` : ""}`;
+    case "aws.route53_record":
+      return step.args?.action === "restore"
+        ? `route53: put ${step.args?.name} ${step.args?.type} back as it was before (delete it if it was new), after the change is INSYNC`
+        : `route53 ${(step.args?.action || "upsert").toUpperCase()} ${step.args?.name} ${step.args?.type || "A"} ${step.args?.value} ttl ${step.args?.ttl || 300}${step.args?.zone ? ` in ${step.args.zone}` : ""}`;
+    case "nginx.site":
+    case "vm.cron":
+    case "vm.write_file":
+    case "vm.certbot": {
+      const args = step.args || {};
+      const built = step.tool === "nginx.site" ? nginxScript(args) : step.tool === "vm.cron" ? cronScript(args) : step.tool === "vm.write_file" ? writeFileScript(args) : certbotScript(args);
+      return built.ok ? `ssh ${args.machine || "the server"} bash <<'SCRIPT'\n${built.script}\nSCRIPT` : `${step.tool}: ${built.reason}`;
+    }
+    case "jenkins.create_job":
+      return `jenkins: create ${step.args?.name} from ${step.args?.template}${step.args?.repo_url ? ` with repository ${step.args.repo_url}` : ""}. Nothing is built.`;
+    case "jenkins.delete_job":
+      return `jenkins: delete the job ${step.args?.name}`;
+    case "jenkins.stop_build":
+      return `jenkins: stop the running build of ${step.args?.job}`;
+    case "dns.check":
+      return `dig ${step.args?.name} @1.1.1.1 @8.8.8.8${step.args?.expect ? `, waiting up to ${step.args?.wait_seconds || 180}s for ${step.args.expect}` : ""}`;
+    case "https.check":
+      return `GET ${step.args?.url} and read its certificate`;
     default:
       return step.job ? `${step.tool} ${step.job}` : step.tool;
   }
@@ -3038,4 +3153,126 @@ async function liveHealthUncached(
     }));
   for (const name of services.map((service) => service.name)) discovered.add(name);
   return { source: services.length ? "prometheus" : "registry", services, checked_at, detail: "All instances." };
+}
+
+
+// Operation tools ---------------------------------------------------------------------------------------------
+
+/** Run a built script on a server as one bash process. The caller already checked the tier and the approval. */
+async function runServerScript(machineId: string, script: string, service: string, onProgress?: (update: { summary: string; percent: number }) => void) {
+  const located = await addressForMachine(machineId, "");
+  if (!located.host) return { ok: false, summary: located.source || `No address was found for ${machineId}, so nothing was changed.` };
+  onProgress?.({ summary: "Connecting.", percent: 30 });
+  // The exit code is printed, because the session reports only the output.
+  const command = `echo ${Buffer.from(script, "utf8").toString("base64")} | base64 -d | bash 2>&1; echo "OPS_EXIT=$?"`;
+  const opened = await signIn(machineId, service, located.host, command, located.user, true, (line) => onProgress?.({ summary: line, percent: 60 }));
+  const text = opened.summary.replace(command, "(script)");
+  const asked = needsInput(text);
+  if (asked) return { ok: false, summary: `${NEEDS_INPUT} ${asked}\n${text}` };
+  const code = Number(text.match(/OPS_EXIT=(\d+)/)?.[1] ?? (opened.ok ? 0 : 1));
+  const shown = text.replace(/\n?OPS_EXIT=\d+\s*$/, "").trim();
+  return { ok: opened.ok && code === 0, summary: code === 0 ? shown : `${shown}\nThe script stopped with exit code ${code}.` };
+}
+
+/** Resolve a name through public resolvers, waiting for the expected answer when one is given. */
+async function dnsCheck(args: Record<string, string>, onProgress?: (update: { summary: string; percent: number }) => void) {
+  const name = (args.name || "").trim().replace(/\.$/, "");
+  if (!/^[a-z0-9.*-]+\.[a-z]{2,}$/i.test(name)) return { ok: false, summary: `${name || "(empty)"} is not a DNS name.` };
+  const expect = (args.expect || "").trim();
+  const wait = Math.min(300, Math.max(0, Number(args.wait_seconds || (expect ? 120 : 0)) || 0));
+  const { Resolver } = await import("node:dns/promises");
+  const resolver = new Resolver();
+  resolver.setServers(["1.1.1.1", "8.8.8.8"]);
+  const started = Date.now();
+  let seen: string[] = [];
+  for (;;) {
+    const a = await resolver.resolve4(name).catch(() => [] as string[]);
+    const cname = a.length ? [] : await resolver.resolveCname(name).catch(() => [] as string[]);
+    seen = [...a, ...cname];
+    if (!expect ? seen.length : seen.some((v) => v.replace(/\.$/, "") === expect.replace(/\.$/, ""))) break;
+    if ((Date.now() - started) / 1000 >= wait) break;
+    onProgress?.({ summary: `Waiting for ${name} to resolve${expect ? ` to ${expect}` : ""} (${Math.round((Date.now() - started) / 1000)}s).`, percent: 50 });
+    await new Promise((r) => setTimeout(r, 10000));
+  }
+  const ok = expect ? seen.some((v) => v.replace(/\.$/, "") === expect.replace(/\.$/, "")) : seen.length > 0;
+  return { ok, summary: `${name} resolves to ${seen.join(", ") || "nothing"}${expect ? (ok ? ` (expected ${expect}).` : `, not ${expect} yet, after ${wait}s.`) : "."}` };
+}
+
+/** Status code and certificate of an https URL. */
+async function httpsCheck(url: string) {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return { ok: false, summary: `${url || "(empty)"} is not a URL.` };
+  }
+  if (parsed.protocol !== "https:") return { ok: false, summary: "Give an https:// URL." };
+  const tls = await import("node:tls");
+  const cert = await new Promise<{ issuer: string; validTo: string; error: string }>((resolveCert) => {
+    const socket = tls.connect({ host: parsed.hostname, port: Number(parsed.port || 443), servername: parsed.hostname, timeout: 10000 }, () => {
+      const peer = socket.getPeerCertificate();
+      resolveCert({ issuer: String(peer?.issuer?.O || peer?.issuer?.CN || ""), validTo: String(peer?.valid_to || ""), error: socket.authorized ? "" : String(socket.authorizationError || "") });
+      socket.end();
+    });
+    socket.on("error", (err) => resolveCert({ issuer: "", validTo: "", error: err.message }));
+    socket.on("timeout", () => { socket.destroy(); resolveCert({ issuer: "", validTo: "", error: "timed out" }); });
+  });
+  const res = await fetch(url, { redirect: "manual", signal: AbortSignal.timeout(10000) }).catch((err: Error) => err);
+  const status = res instanceof Response ? res.status : 0;
+  const ok = !cert.error && status > 0 && status < 500;
+  return { ok, summary: `${url}: HTTP ${status || "no answer"}; certificate ${cert.error ? `problem: ${cert.error}` : `from ${cert.issuer || "unknown"}, valid to ${cert.validTo}`}.` };
+}
+
+/** A new Jenkins job copied from a template job. Nothing is built; a name that exists is never overwritten. */
+/** Delete a Jenkins job (an approved order, or the undo of a job this console created). */
+async function deleteJenkinsJob(name: string, live: boolean) {
+  const session = await jenkinsSession();
+  if ("refusal" in session) return { ok: false, summary: session.refusal };
+  const located = await jenkinsLocate(session, name);
+  if ("error" in located) return { ok: true, summary: `There is no Jenkins job ${name}; nothing to delete.` };
+  if (!live) return { ok: true, summary: `Would delete the Jenkins job ${name}. Live writes are off, so Jenkins was not changed.` };
+  const headers: Record<string, string> = { authorization: basicAuth(session.user, session.secret) };
+  const crumbRes = await jenkinsRead(session, "crumbIssuer/api/json");
+  if (crumbRes?.ok) {
+    const crumb = (await crumbRes.json()) as { crumb: string; crumbRequestField: string };
+    headers[crumb.crumbRequestField] = crumb.crumb;
+  }
+  const res = await fetch(`${session.url}/${located.path}/doDelete`, { method: "POST", headers, redirect: "manual" }).catch(() => null);
+  const after = await jenkinsLocate(session, name);
+  const gone = "error" in after;
+  return { ok: gone, summary: gone ? `Deleted the Jenkins job ${name}. Verified gone.` : `Jenkins did not delete ${name} (${res ? res.status : "no answer"}).` };
+}
+
+async function createJenkinsJob(args: Record<string, string>, live: boolean) {
+  const name = (args.name || "").replace(/^\/+|\/+$/g, "");
+  const template = (args.template || "").replace(/^\/+|\/+$/g, "");
+  if (!name || !template || !/^[A-Za-z0-9 ._/-]+$/.test(name)) return { ok: false, summary: "The new job needs a name (folder/Name) and a template job." };
+  const session = await jenkinsSession();
+  if ("refusal" in session) return { ok: false, summary: session.refusal };
+  const exists = await jenkinsLocate(session, name);
+  if (!("error" in exists)) return { ok: false, summary: `${NEEDS_INPUT} A Jenkins job named ${name} already exists. What should the new job be called?` };
+  const located = await jenkinsLocate(session, template);
+  if ("error" in located) return { ok: false, summary: `The template job ${template} could not be read: ${located.error}` };
+  const loaded = await readPipelineScript(session, located.path);
+  const built = jobFromTemplate(loaded.xml, args);
+  if (!built.ok) return { ok: false, summary: built.reason };
+  const leaf = name.split("/").pop() || name;
+  const folder = name.includes("/") ? name.slice(0, name.lastIndexOf("/")) : "";
+  const preview = redactSecrets(built.xml).slice(0, 4000);
+  if (!live) return { ok: true, summary: `Would create ${name} from ${template}. Live writes are off, so Jenkins was not changed.\n${preview}` };
+  let base = "";
+  if (folder) {
+    const found = await jenkinsLocate(session, folder);
+    if ("error" in found) return { ok: false, summary: `${NEEDS_INPUT} The folder ${folder} was not found in Jenkins. Which folder should ${leaf} go in?` };
+    base = `${found.path}/`;
+  }
+  const headers: Record<string, string> = { authorization: basicAuth(session.user, session.secret), "content-type": "application/xml" };
+  const crumbRes = await jenkinsRead(session, "crumbIssuer/api/json");
+  if (crumbRes?.ok) {
+    const crumb = (await crumbRes.json()) as { crumb: string; crumbRequestField: string };
+    headers[crumb.crumbRequestField] = crumb.crumb;
+  }
+  const res = await fetch(`${session.url}/${base}createItem?name=${encodeURIComponent(leaf)}`, { method: "POST", headers, body: built.xml, redirect: "manual" }).catch(() => null);
+  if (!res || ![200, 201, 302, 303].includes(res.status)) return { ok: false, summary: `Jenkins did not create ${name} (${res ? res.status : "no answer"}).` };
+  return { ok: true, summary: `Created ${name} from ${template}. Nothing was built. Undo: delete the job ${name} in Jenkins.\n${preview}` };
 }

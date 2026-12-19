@@ -2,7 +2,9 @@
 
 import { PlanCard } from "@/components/cards/plan-card";
 import { ChoiceCard } from "@/components/chat/choice-card";
-import { isMachineDump, parseApiFinding, stripReportMarkup } from "@/lib/report-text";
+import { AskCard, sendMoreContext } from "@/components/chat/ask-card";
+import { isMachineDump, parseApiFinding, stripRichMarker } from "@/lib/report-text";
+import { Markdown } from "@/components/chat/markdown";
 import { consumerUseChip } from "@/lib/labels";
 import { api } from "@/lib/core";
 
@@ -21,6 +23,10 @@ type Run = {
   };
   choice?: { choice_id: string; kind: string; question: string; reason: string; options: { id: string; name: string; score: number; why: string }[] };
   confidence?: string[];
+  /** Nothing matched or the ask was too vague: the question put back to the person. */
+  ask?: { question: string; suggestions?: string[] } | null;
+  /** "Explain X and then deploy Y": the order, offered as its own plan. */
+  next_order?: string;
   failure?: { step_id: number; tool: string; system: string; target: string; error_class: string; message: string };
 };
 
@@ -30,7 +36,9 @@ export function AssistantCard({
   run,
   chatId,
   onApproved,
+  latest = true,
 }: {
+  latest?: boolean;
   content: string;
   payload: Record<string, unknown> | null;
   run: Run | null;
@@ -102,13 +110,16 @@ export function AssistantCard({
         {planTitle}
       </p>
       )}
-      <p className={`${conversational ? "" : "mb-3"} text-[15px] leading-7 whitespace-pre-wrap text-[var(--ink)]`}>
-        {isMachineDump(content)
-          ? "I checked this request. The investigation report below explains each step in plain language."
-          : finding
+      {isMachineDump(content) || finding ? (
+        <p className={`${conversational ? "" : "mb-3"} text-[15px] leading-7 whitespace-pre-wrap text-[var(--ink)]`}>
+          {finding
             ? `The most repeated API is ${finding.top.method} ${finding.top.path}. The report below lists it with the others.`
-            : stripReportMarkup(content)}
-      </p>
+            : "I checked this request. The investigation report below explains each step in plain language."}
+        </p>
+      ) : (
+        // Every written answer goes through one markdown renderer: tables, steps, callouts and code read as a document.
+        <Markdown text={stripRichMarker(content)} className={conversational ? "" : "mb-3"} />
+      )}
       {!conversational && (
       <div className="mb-2 flex items-start justify-between gap-2">
         <div>
@@ -119,14 +130,26 @@ export function AssistantCard({
           className={`inline-flex items-center gap-1.5 text-[10.5px] font-semibold tracking-[0.12em] uppercase ${
             state === "succeeded"
               ? "text-[var(--ok)]"
-              : state === "failed" || state === "cancelled"
+              : state === "failed" || state === "cancelled" || state === "abort_failed"
                 ? "text-[var(--bad)]"
-                : state === "awaiting_approval" || state === "running"
+                : state === "awaiting_approval" || state === "running" || state === "awaiting_input" || state === "awaiting_review" || state === "aborting" || state === "aborted"
                   ? "text-[var(--warn)]"
                   : "bg-[color-mix(in_srgb,var(--ink)_4%,transparent)] text-[var(--quiet)]"
           }`}
         >
-          {onlyHold ? "Nothing queued" : state === "awaiting_approval" ? "Awaiting confirmation" : state === "succeeded" ? "Done" : state === "failed" ? "Incomplete" : state === "cancelled" ? "Cancelled" : state}
+          {onlyHold
+            ? "Nothing queued"
+            : ({
+                awaiting_approval: "Awaiting confirmation",
+                awaiting_input: "Waiting for you",
+                awaiting_review: "Review needed",
+                succeeded: "Done",
+                failed: "Incomplete",
+                cancelled: "Cancelled",
+                aborting: "Aborting",
+                aborted: "Aborted",
+                abort_failed: "Abort incomplete",
+              } as Record<string, string>)[state] || state}
         </span>
       </div>
       )}
@@ -140,6 +163,15 @@ export function AssistantCard({
         </div>
       )}
       {run?.state === "awaiting_choice" && run.choice && chatId && <ChoiceCard chatId={chatId} choice={run.choice} onAnswered={onApproved} />}
+      {run?.ask?.question && chatId ? <AskCard chatId={chatId} ask={run.ask} open={latest} onAnswered={onApproved} /> : null}
+      {run?.next_order && chatId && latest ? (
+        <div className="mt-3 border-l-2 border-[var(--signal)] py-1 pl-3 text-sm">
+          <p className="text-xs text-[var(--quiet)]">You also asked for a change. It is planned separately and waits for an admin&apos;s approval.</p>
+          <button type="button" className="ink-link mt-1 text-[13px] font-medium text-[var(--ink)]" onClick={() => void sendMoreContext(chatId, run.next_order || "").then(onApproved)}>
+            Plan this change: {run.next_order}
+          </button>
+        </div>
+      ) : null}
       {!conversational && run?.plan && <PlanCard run={run} onApproved={onApproved} />}
       {run?.failure && run.state === "failed" && (
         <div className="mt-3 border-l-2 border-[var(--bad)] py-1 pl-3 text-xs text-[var(--bad)]">

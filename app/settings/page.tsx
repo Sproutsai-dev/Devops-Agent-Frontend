@@ -1,5 +1,7 @@
 "use client";
 
+import type { AwsStatus } from "@/lib/decide";
+
 import { Suspense, useEffect, useState, type ReactNode } from "react";
 import { useSearchParams, useRouter } from "next/navigation";
 import { Button } from "@/components/ui/button";
@@ -761,6 +763,7 @@ function IntegrationPanel() {
         onSaved={() => void load()}
         onTest={() => void probe("azure")}
       />
+      <AwsSource />
       {[
         { id: "edge", label: "Sub-agent", note: "One sub-agent runs on each VM and calls this console. Amaara is not part of this source count. There is no inbound connection." },
       ].map((extra) => {
@@ -914,17 +917,107 @@ function ConnectSource({
   );
 }
 
+function AwsSource() {
+  const [state, setState] = useState<AwsStatus | null>(null);
+  const [busy, setBusy] = useState(false);
+  async function test() {
+    setBusy(true);
+    // Test connection: one harmless read per service, global services once and regional ones in every enabled region.
+    const res = await api("settings/aws?scan=1").catch(() => null);
+    const data = res && res.ok ? await res.json().catch(() => null) : null;
+    setState(data || { connected: false, error: "The console could not ask the backend." });
+    setBusy(false);
+  }
+  useEffect(() => {
+    let live = true;
+    api("settings/aws")
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (live) setState(data || { connected: false, error: "The console could not ask the backend." });
+      })
+      .catch(() => undefined);
+    return () => {
+      live = false;
+    };
+  }, []);
+  return (
+    <Card className="flex items-start gap-3 p-5">
+      <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-[3px] bg-[color-mix(in_srgb,var(--ink)_4%,transparent)] text-[var(--signal)]">
+        <Container className="h-5 w-5" />
+      </span>
+      <div className="min-w-0 flex-1">
+        <div className="flex flex-wrap items-center gap-2">
+          <h2 className={`text-sm font-semibold ${INK}`}>AWS</h2>
+          {state ? (
+            <Pill tone={state.connected ? "ok" : "muted"} dot>
+              {state.connected ? "connected" : "not connected"}
+            </Pill>
+          ) : null}
+        </div>
+        <p className={`mt-1 text-xs leading-5 ${MUTED}`}>
+          {state?.connected
+            ? `Signed in as ${state.identity || "the configured identity"} in account ${state.account || ""}, ${state.region || "all enabled regions"} (${state.source || ""}). Reads run at once; every change waits for an admin's approval.`
+            : `${state?.error || "Checking…"}. Put AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY in the backend .env, set AWS_OPS_PROFILE to an AWS CLI profile, or store the keys in Key Vault as aws-access-key-id and aws-secret-access-key, then restart the backend. Keys are never typed here.`}
+        </p>
+        {state?.root ? <p className="mt-2 text-xs font-semibold text-[var(--bad)]">These are root account keys. Use an IAM user with the read-only policy instead.</p> : null}
+        {state?.matrix?.length ? <AwsMatrix state={state} /> : busy ? <p className={`mt-2 text-xs ${MUTED}`}>Trying one read per service in every enabled region…</p> : null}
+      </div>
+      <Button size="sm" variant="outline" className="shrink-0 rounded-lg" disabled={busy} onClick={() => void test()}>
+        <Radio className="mr-1 h-3.5 w-3.5" /> Test connection
+      </Button>
+    </Card>
+  );
+}
+
+function AwsMatrix({ state }: { state: AwsStatus }) {
+  const tone = (access: string) => (access === "allowed" ? "text-[var(--ok)]" : access === "denied" || access === "partly denied" ? "text-[var(--bad)]" : MUTED);
+  const allowed = (state.matrix || []).filter((row) => row.access === "allowed").length;
+  return (
+    <div className="mt-3">
+      <p className={`text-xs ${MUTED}`}>
+        {allowed} of {state.matrix?.length} reads allowed, {state.regions?.length || 0} regions scanned in {state.scan_seconds ?? "?"}s.
+        {state.region_error ? ` ${state.region_error}.` : ""}
+        {state.cost?.status === "ok" ? ` Last ${state.cost.days} days: ${state.cost.total} ${state.cost.unit}.` : state.cost ? " Cost Explorer: not allowed." : ""}
+      </p>
+      <table className="mt-2 w-full text-left text-xs">
+        <thead>
+          <tr className={MUTED}>
+            <th className="py-1 pr-3 font-medium">Read</th>
+            <th className="py-1 pr-3 font-medium">Access</th>
+            <th className="py-1 font-medium">Found</th>
+          </tr>
+        </thead>
+        <tbody>
+          {(state.matrix || []).map((row) => (
+            <tr key={row.call} className="border-t border-[var(--rule)]">
+              <td className={`py-1 pr-3 font-mono ${INK}`}>{row.call}</td>
+              <td className={`py-1 pr-3 ${tone(row.access)}`}>{row.access}</td>
+              <td className={`py-1 ${MUTED}`}>
+                {row.count ? `${row.count} (${Object.entries(row.where).map(([region, n]) => `${region} ${n}`).join(", ")})` : row.access === "allowed" ? "none" : "—"}
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
 function StandardsPanel() {
   const [patchBranch, setPatchBranch] = useState("");
   const [extras, setExtras] = useState<{ name: string; value: string }[]>([]);
+  const [policy, setPolicy] = useState("gold_at_approval");
+  const [secondAdmin, setSecondAdmin] = useState(false);
   const [ready, setReady] = useState(false);
   useEffect(() => {
     // Load the saved branch. An empty field means no patch branch has been set.
     api("settings/standards")
       .then((res) => (res.ok ? res.json() : null))
-      .then((data: { standards?: { patchBranch?: string; extras?: { name: string; value: string }[] } } | null) => {
+      .then((data: { standards?: { patchBranch?: string; extras?: { name: string; value: string }[]; imagePolicy?: string; secondAdminForProd?: boolean } } | null) => {
         setPatchBranch(data?.standards?.patchBranch || "");
         setExtras(data?.standards?.extras || []);
+        setPolicy(data?.standards?.imagePolicy || "gold_at_approval");
+        setSecondAdmin(Boolean(data?.standards?.secondAdminForProd));
         setReady(true);
       })
       .catch(() => setReady(true));
@@ -933,7 +1026,7 @@ function StandardsPanel() {
     const res = await api("settings/standards", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ patchBranch, extras }),
+      body: JSON.stringify({ patchBranch, extras, imagePolicy: policy, secondAdminForProd: secondAdmin }),
     });
     const data = (await res.json().catch(() => ({}))) as { detail?: string; standards?: { patchBranch: string; extras: { name: string; value: string }[] } };
     if (!res.ok) {
@@ -959,6 +1052,23 @@ function StandardsPanel() {
       <label className={`block max-w-md text-xs font-medium ${MUTED}`}>
         Patch release branch
         <Input className="mt-1.5 h-10 rounded-[3px] font-mono" value={patchBranch} placeholder="release/1.2.3" onChange={(e) => setPatchBranch(e.target.value)} />
+      </label>
+      <label className={`mt-5 block max-w-md text-xs font-medium ${MUTED}`}>
+        Image a single-service release deploys
+        <select
+          className="mt-1.5 h-10 w-full rounded-[3px] border border-[var(--rule)] bg-transparent px-2 text-sm"
+          value={policy}
+          onChange={(e) => setPolicy(e.target.value)}
+        >
+          <option value="gold_at_approval">GOLD, pinned to its digest when the plan is made (default)</option>
+          <option value="latest">latest, pinned to its digest (warns when latest is older than GOLD)</option>
+          <option value="named">Only a tag named in the request</option>
+        </select>
+        <span className="mt-1 block text-[11px]">The digest is checked again at approval and just before each build; a tag that moved stops the release.</span>
+      </label>
+      <label className={`mt-4 flex max-w-md items-center gap-2 text-xs font-medium ${MUTED}`}>
+        <input type="checkbox" checked={secondAdmin} onChange={(e) => setSecondAdmin(e.target.checked)} />
+        A production change needs a second admin (when more than one admin exists)
       </label>
       {extras.length ? <p className={`mt-5 mb-2 text-[11px] font-semibold uppercase tracking-wider ${MUTED}`}>Other values</p> : null}
       <div className="mt-4 space-y-2">
