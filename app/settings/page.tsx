@@ -1,6 +1,7 @@
 "use client";
 
 import type { AwsStatus } from "@/lib/decide";
+import { CLOUD_PROVIDERS, cloudProvider } from "@/lib/clouds";
 
 import { Suspense, useEffect, useState, type ReactNode } from "react";
 import { useSearchParams, useRouter } from "next/navigation";
@@ -763,7 +764,11 @@ function IntegrationPanel() {
         onSaved={() => void load()}
         onTest={() => void probe("azure")}
       />
+      <h3 className={`pt-2 text-xs font-semibold uppercase tracking-wide ${MUTED}`}>Cloud providers</h3>
       <AwsSource />
+      {CLOUD_PROVIDERS.filter((p) => !p.available).map((p) => (
+        <PlannedCloud key={p.id} name={p.name} setup={p.setup} />
+      ))}
       {[
         { id: "edge", label: "Sub-agent", note: "One sub-agent runs on each VM and calls this console. Amaara is not part of this source count. There is no inbound connection." },
       ].map((extra) => {
@@ -957,7 +962,7 @@ function AwsSource() {
         <p className={`mt-1 text-xs leading-5 ${MUTED}`}>
           {state?.connected
             ? `Signed in as ${state.identity || "the configured identity"} in account ${state.account || ""}, ${state.region || "all enabled regions"} (${state.source || ""}). Reads run at once; every change waits for an admin's approval.`
-            : `${state?.error || "Checking…"}. Put AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY in the backend .env, set AWS_OPS_PROFILE to an AWS CLI profile, or store the keys in Key Vault as aws-access-key-id and aws-secret-access-key, then restart the backend. Keys are never typed here.`}
+            : `${state?.error || "Checking…"}. ${cloudProvider("aws")?.setup || ""} Keys are never typed here.`}
         </p>
         {state?.root ? <p className="mt-2 text-xs font-semibold text-[var(--bad)]">These are root account keys. Use an IAM user with the read-only policy instead.</p> : null}
         {state?.matrix?.length ? <AwsMatrix state={state} /> : busy ? <p className={`mt-2 text-xs ${MUTED}`}>Trying one read per service in every enabled region…</p> : null}
@@ -965,6 +970,25 @@ function AwsSource() {
       <Button size="sm" variant="outline" className="shrink-0 rounded-lg" disabled={busy} onClick={() => void test()}>
         <Radio className="mr-1 h-3.5 w-3.5" /> Test connection
       </Button>
+    </Card>
+  );
+}
+
+function PlannedCloud({ name, setup }: { name: string; setup: string }) {
+  return (
+    <Card className="flex items-start gap-3 p-5">
+      <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-[3px] bg-[color-mix(in_srgb,var(--ink)_4%,transparent)] text-[var(--quiet)]">
+        <Container className="h-5 w-5" />
+      </span>
+      <div className="min-w-0 flex-1">
+        <div className="flex flex-wrap items-center gap-2">
+          <h2 className={`text-sm font-semibold ${INK}`}>{name}</h2>
+          <Pill tone="muted" dot>
+            not connected
+          </Pill>
+        </div>
+        <p className={`mt-1 text-xs leading-5 ${MUTED}`}>{setup}</p>
+      </div>
     </Card>
   );
 }

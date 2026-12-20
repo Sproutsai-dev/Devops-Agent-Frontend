@@ -1,5 +1,7 @@
 "use client";
 
+import type { AwsInventory } from "@/lib/decide";
+
 import { createElement, useEffect, useMemo, useState } from "react";
 import { Cpu, Database, Search, Server } from "lucide-react";
 import { api } from "@/lib/core";
@@ -98,6 +100,8 @@ function roleLabel(role: string, tags: string[]) {
 export default function FleetPage() {
   const [azure, setAzure] = useState<Inventory | null>(null);
   const [azureLoaded, setAzureLoaded] = useState(false);
+  const [aws, setAws] = useState<AwsInventory | null>(null);
+  const [awsLoaded, setAwsLoaded] = useState(false);
   const [machines, setMachines] = useState<Machine[]>([]);
   const [fleet, setFleet] = useState<FleetMachine[]>([]);
   const [fleetNote, setFleetNote] = useState("");
@@ -114,6 +118,11 @@ export default function FleetPage() {
   const [peerFilter, setPeerFilter] = useState<"online" | "all">("online");
 
   useEffect(() => {
+    void api("aws/resources")
+      .then((r) => r.json())
+      .then(setAws)
+      .catch(() => setAws(null))
+      .finally(() => setAwsLoaded(true));
     void api("azure/resources")
       .then((r) => r.json())
       .then(setAzure)
@@ -192,7 +201,7 @@ export default function FleetPage() {
           wide
           kicker="Infrastructure"
           title="The fleet"
-          subtitle="Every machine the console can reach: Azure VMs, the servers on the tailnet, and the keys SSH uses. Nothing is changed on a machine until an admin approves it."
+          subtitle="Every machine the console can reach: Azure VMs, AWS resources in every region, the servers on the tailnet, and the keys SSH uses. Nothing is changed on a machine until an admin approves it."
         >
           <StatRow>
             <StatTile
@@ -391,6 +400,31 @@ export default function FleetPage() {
             loading={!azureLoaded}
           />
         </div>
+      </section>
+
+      {/* AWS: global services once, regional ones in every enabled region. Each item carries its region. */}
+      <section className="mb-14">
+        <SectionHeading
+          title="AWS"
+          hint={
+            !awsLoaded
+              ? "Checking AWS…"
+              : aws?.connected
+                ? `Every enabled region (${aws.regions?.length || 0})${aws.scanned_at ? `, read ${aws.scanned_at.slice(0, 16).replace("T", " ")} UTC` : ""}.${aws.denied?.length ? ` Not allowed to read: ${aws.denied.join(", ")}.` : ""}`
+                : aws?.error || "AWS is not connected. Settings, Integrations, AWS shows how to connect it."
+          }
+        />
+        {aws?.connected || !awsLoaded ? (
+          <div className="grid gap-x-10 gap-y-6 sm:grid-cols-2 xl:grid-cols-4">
+            <ResourceIndex label="EC2 instances" items={(aws?.instances || []).map((i) => ({ name: `${i.name || i.id} (${i.state || "?"})`, group: i.region, location: i.region }))} loading={!awsLoaded} />
+            <ResourceIndex label="S3 buckets" items={(aws?.buckets || []).map((name) => ({ name, group: aws?.bucket_regions?.[name] || "s3", location: aws?.bucket_regions?.[name] || "" }))} loading={!awsLoaded} />
+            <ResourceIndex label="Route 53 zones" items={(aws?.zone_list || []).map((z) => ({ name: String(z.name || ""), group: String(z.id || ""), location: "global" }))} loading={!awsLoaded} />
+            <ResourceIndex label="SES identities" items={(aws?.ses_list || []).map((i) => ({ name: String(i.name || ""), group: i.region, location: i.region }))} loading={!awsLoaded} />
+            {Object.entries(aws?.other || {}).map(([call, list]) => (
+              <ResourceIndex key={call} label={AWS_LABEL[call] || call} items={list.map((i) => ({ name: String(i.name || i.id || ""), group: i.region, location: i.region }))} loading={!awsLoaded} />
+            ))}
+          </div>
+        ) : null}
       </section>
 
       {/* Tailscale */}
@@ -596,6 +630,19 @@ function ResourceIndex({
     </div>
   );
 }
+
+const AWS_LABEL: Record<string, string> = {
+  "rds.describe_db_instances": "RDS databases",
+  "lambda.list_functions": "Lambda functions",
+  "elbv2.describe_load_balancers": "Load balancers",
+  "eks.list_clusters": "EKS clusters",
+  "ecs.list_clusters": "ECS clusters",
+  "cloudfront.list_distributions": "CloudFront",
+  "dynamodb.list_tables": "DynamoDB tables",
+  "sqs.list_queues": "SQS queues",
+  "sns.list_topics": "SNS topics",
+  "elasticache.describe_cache_clusters": "ElastiCache",
+};
 
 type Lamp = "ok" | "warn" | "off";
 function lampOf(machine: FleetMachine, running: boolean): Lamp {

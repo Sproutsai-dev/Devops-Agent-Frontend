@@ -2,6 +2,7 @@
  * In-process runtime used when the Python API is not configured.
  * Jenkins deploys use the deployment plan. Every other question is planned by Claude.
  */
+import { CLOUD_PROVIDERS } from "../clouds";
 import { createHash } from "node:crypto";
 import { find, insert, patch } from "../db";
 import { acrDigest, acrTagInfo, acrTagNames, commandFor, executeStep, jenkinsJobNames, liveHealth, namedService, probeConnector, requestJenkinsStop } from "../connectors/live";
@@ -198,6 +199,7 @@ function defaultConnectors(): Connector[] {
     { id: "edge", name: "Sub-agent", type: "edge", status: "offline", note: "One sub-agent on each VM calls this console. This console does not open a connection to the VM." },
     { id: "azure", name: "Azure", type: "azure", status: "disconnected", note: "ARM + Cost Management via the Key Vault service principal." },
     { id: "github", name: "GitHub", type: "github", status: "disconnected", note: "GITHUB_TOKEN from Key Vault." },
+    ...CLOUD_PROVIDERS.filter((p) => p.id !== "azure").map((p) => ({ id: p.id, name: p.name, type: p.id, status: "disconnected" as const, note: p.note })),
   ];
 }
 
@@ -2237,11 +2239,15 @@ export function setPromptEnabled(id: string, enabled: boolean, principal: Princi
 }
 
 export function listConnectors() {
+  // Sources added after a store was saved (AWS, Google Cloud) join the saved list once.
+  for (const item of defaultConnectors()) {
+    if (!globalStore.connectors.some((c) => c.id === item.id)) globalStore.connectors.push(item);
+  }
   return globalStore.connectors;
 }
 
 export async function testConnector(id: string) {
-  const connector = globalStore.connectors.find((c) => c.id === id);
+  const connector = listConnectors().find((c) => c.id === id);
   if (!connector) return null;
   const result = await probeConnector(id);
   connector.lastTest = new Date().toISOString();

@@ -258,8 +258,28 @@ export type AwsStatus = {
 
 export function awsStatus(principal: Principal, scan = false) {
   return call<AwsStatus>(principal, `internal/aws/status${scan ? "?scan=true" : ""}`).catch(
-    (err) => ({ connected: false, error: err instanceof Error ? err.message : "The backend did not answer." }),
+    (err): AwsStatus => ({ connected: false, error: err instanceof Error ? err.message : "The backend did not answer." }),
   );
+}
+
+export type AwsItem = { name?: string; id?: string; state?: string; type?: string; region: string; [key: string]: unknown };
+export type AwsInventory = {
+  connected: boolean;
+  error?: string;
+  scanned_at?: string;
+  regions?: string[];
+  instances?: AwsItem[];
+  buckets?: string[];
+  bucket_regions?: Record<string, string>;
+  zone_list?: AwsItem[];
+  ses_list?: AwsItem[];
+  other?: Record<string, AwsItem[]>;
+  denied?: string[];
+  matrix?: AwsMatrixRow[];
+};
+
+export function awsInventory(principal: Principal) {
+  return call<AwsInventory>(principal, "internal/aws/inventory").catch((err) => ({ connected: false, error: err instanceof Error ? err.message : "The backend did not answer." }) as AwsInventory);
 }
 
 export function gateAction(principal: Principal, runId: string, action: "approve" | "reject") {

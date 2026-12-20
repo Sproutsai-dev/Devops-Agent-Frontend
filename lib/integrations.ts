@@ -141,6 +141,8 @@ export async function integrationStatus() {
 /** Sources that belong in the header. VM host and Amaara are not part of this count. */
 export function countedSource(source: { id?: string; name?: string }) {
   if (source.id === "vm") return false;
+  // A provider that is only planned (Google Cloud) is shown in Integrations but not counted as a source.
+  if (source.id === "gcp") return false;
   return !/amaara|amara/i.test(source.name || "");
 }
 

@@ -740,6 +740,11 @@ async function handle(request: Request, ctx: { params: Promise<{ path: string[] 
     return Response.json(await healthServices(instance));
   }
 
+  if (joined === "aws/resources" && request.method === "GET") {
+    const { awsInventory } = await import("../../../../lib/decide");
+    return Response.json(await awsInventory(principal));
+  }
+
   if (joined === "azure/resources" && request.method === "GET") {
     const { listAzureInventory } = await import("../../../../lib/azure/inventory");
     return Response.json(await listAzureInventory());

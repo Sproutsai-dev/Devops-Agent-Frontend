@@ -229,6 +229,15 @@ async function jenkinsSession(): Promise<JenkinsSession | { refusal: string }> {
 
 export async function probeConnector(id: string): Promise<{ ok: boolean; status: ConnectorStatus; detail: string; fingerprint?: string }> {
   try {
+    if (id === "aws") {
+      const { awsStatus } = await import("../decide");
+      const st = await awsStatus({ userId: "console", role: "admin", name: "Console", email: "" } as Parameters<typeof awsStatus>[0]);
+      if (!st.connected) return { ok: false, status: /not set up|no AWS credentials/i.test(st.error || "") ? "disconnected" : "offline", detail: st.error || "AWS is not connected." };
+      return { ok: true, status: "ok", detail: `AWS · ${st.identity || "signed in"} · account ${st.account || ""} · all enabled regions${st.root ? " · ROOT KEYS: use an IAM user" : ""}` };
+    }
+    if (id === "gcp") {
+      return { ok: false, status: "disconnected", detail: "Google Cloud is not connected yet. Planned: a service account JSON in Key Vault (gcp-service-account-json)." };
+    }
     if (id === "jenkins") {
       const session = await jenkinsSession();
       if ("refusal" in session) return { ok: false, status: session.refusal.includes("not set") || session.refusal.includes("no API token") ? "disconnected" : "offline", detail: session.refusal };
