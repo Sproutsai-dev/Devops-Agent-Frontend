@@ -169,14 +169,41 @@ async function handle(request: Request, ctx: { params: Promise<{ path: string[] 
     const { timingSafeEqual } = await import("node:crypto");
     const same = expected.length > 0 && given.length === expected.length && timingSafeEqual(Buffer.from(given), Buffer.from(expected));
     if (!same) return jsonError("not found", 404);
-    const body = (await request.json().catch(() => ({}))) as { step?: { tool?: string; job?: string; tier?: string; args?: Record<string, string> } };
+    const body = (await request.json().catch(() => ({}))) as {
+      step?: { tool?: string; job?: string; tier?: string; args?: Record<string, string> };
+      context?: { grant?: string; loop_id?: string };
+    };
     const step = body.step || {};
     if (!step.tool) return jsonError("step.tool is required", 400);
     await ensureReady();
-    const { executeForBackend } = await import("../../../../lib/engine/runtime");
-    return Response.json(
-      await executeForBackend({ id: 1, tool: step.tool, job: step.job, tier: (step.tier as "T0" | "T1" | "T2" | "T3") || "T0", args: step.args || {} }),
-    );
+    const tier = (step.tier as "T0" | "T1" | "T2" | "T3") || "T0";
+    const { executeForBackend, isReadStep } = await import("../../../../lib/engine/runtime");
+    if (tier !== "T0" || !isReadStep(step.tool, step.args || {})) {
+      // A change from the agent loop runs only with an admin's single-use grant for exactly this step.
+      const { consumeGrant } = await import("../../../../lib/decide");
+      const system = { userId: "console", role: "member" as const, name: "console", email: "" };
+      const granted = await consumeGrant(system, body.context?.grant || "", { tool: step.tool, tier: tier === "T0" ? "T1" : tier, job: step.job || "", args: step.args || {} }).catch((err) => ({
+        ok: false,
+        reason: err instanceof Error ? err.message : "the backend did not answer",
+      }));
+      if (!granted.ok) {
+        return Response.json({ ok: false, summary: `Not run: ${granted.reason}.`, error: { class: "refused", system: "console", message: granted.reason } });
+      }
+    }
+    return Response.json(await executeForBackend({ id: 1, tool: step.tool, job: step.job, tier, args: step.args || {} }));
+  }
+
+  // The backend's agent loop: an investigation opened on its own, or a loop that finished. Only the backend's token.
+  if (joined === "internal/agent-event" && request.method === "POST") {
+    const expected = process.env.OPS_INTERNAL_TOKEN || "";
+    const given = request.headers.get("x-ops-token") || "";
+    const { timingSafeEqual } = await import("node:crypto");
+    const same = expected.length > 0 && given.length === expected.length && timingSafeEqual(Buffer.from(given), Buffer.from(expected));
+    if (!same) return jsonError("not found", 404);
+    const event = (await request.json().catch(() => ({}))) as Record<string, string>;
+    await ensureReady();
+    const { agentEvent } = await import("../../../../lib/engine/runtime");
+    return Response.json(await agentEvent(event));
   }
 
   // The backend planner's view of what exists: Fleet (Azure, tailnet, config) and the servers Prometheus scrapes.
@@ -673,7 +700,7 @@ async function handle(request: Request, ctx: { params: Promise<{ path: string[] 
   if (approveMatch && request.method === "POST") {
     const body = await request.json();
     try {
-      return Response.json(await approve(approveMatch[1], principal, body.plan_hash, body.typed_name));
+      return Response.json(await approve(approveMatch[1], principal, body.plan_hash, body.typed_name, false, body.auto_rollback === true));
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (msg === "missing run") return jsonError(msg, 404);

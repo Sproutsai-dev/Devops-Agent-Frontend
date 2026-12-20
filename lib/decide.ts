@@ -71,14 +71,40 @@ export type Decision = {
 
 export type ReviewItem = { step: number | null; tool: string; confidence: number; reason: string };
 
+export type LoopCheck = { name: string; tool: string; required: boolean; ok: boolean | null; detail?: string; errors?: number | null; step?: number; round?: number };
+
 export type Remediation = {
   id: string;
   chat_id: string;
-  status: "running" | "awaiting_approval" | "fixed" | "stopped" | "stopping";
+  /** fix: asked in the chat; investigate: opened on its own by an alert or a failed build; watch: after a deploy. */
+  mode?: "fix" | "investigate" | "watch";
+  title?: string;
+  service?: string;
+  status:
+    | "running"
+    | "awaiting_approval"
+    | "needs_review"
+    | "watching"
+    | "fixed"
+    | "investigated"
+    | "healthy"
+    | "unverified"
+    | "rolled_back"
+    | "rollback_failed"
+    | "regressed"
+    | "aborted"
+    | "stopped"
+    | "stopping";
   round: number;
   commands: number;
   stop_reason: string;
-  pending_steps?: DecisionStep[];
+  pending_steps?: (DecisionStep & { confidence?: number; unsure?: string; why?: string })[];
+  review?: { items?: ReviewItem[]; threshold?: number };
+  checks?: LoopCheck[];
+  watch?: { service?: string; baseline?: number | null; samples?: { errors: number | null; healthy: boolean | null }[]; verdict?: { regressed: boolean; verified: boolean; reason: string }; rollback_reason?: string };
+  rollback?: DecisionStep[];
+  rollback_preapproved_by?: string;
+  lessons?: { key?: string; runs?: number; fixed?: number; worked?: unknown[]; avoid?: unknown[] };
   rounds: {
     round: number;
     cause: string;
@@ -87,7 +113,7 @@ export type Remediation = {
     error: string;
     steps: DecisionStep[];
     rejected: { step: string; tool: string; reason: string }[];
-    results: (DecisionStep & { ok: boolean; summary?: string; error?: { class?: string; message?: string } })[];
+    results: (DecisionStep & { ok: boolean; summary?: string; error?: { class?: string; message?: string }; checks?: LoopCheck[]; verified?: string })[];
   }[];
 };
 
@@ -322,6 +348,47 @@ export function getRemediation(principal: Principal, id: string) {
 
 export function answerRemediation(principal: Principal, id: string, approved: boolean) {
   return call<Remediation>(principal, `internal/remediations/${encodeURIComponent(id)}/approval`, post({ approved }));
+}
+
+/** A loop change below the review threshold: the person who asked (or an admin) confirms it or sends it back. */
+export function reviewLoop(principal: Principal, id: string, action: "confirm" | "change", note = "") {
+  return call<Remediation>(principal, `internal/agent/loops/${encodeURIComponent(id)}/review`, post({ action, note }));
+}
+
+export function abortLoop(principal: Principal, id: string) {
+  return call<Remediation>(principal, `internal/agent/loops/${encodeURIComponent(id)}/abort`, post({}));
+}
+
+/** The console asks the backend before it runs any change from the agent loop: the grant must match the step, once. */
+export function consumeGrant(principal: Principal, grant: string, step: { tool: string; tier: string; job?: string; args?: Record<string, string> }) {
+  return call<{ ok: boolean; reason: string }>(principal, "internal/agent/grants/consume", post({ grant, step }));
+}
+
+export type WatchRequest = {
+  run_id: string;
+  service: string;
+  digest?: string;
+  chat_id?: string;
+  decision_id?: string;
+  /** Error lines just before the deploy, read by the console; the watch compares against it. */
+  baseline?: number;
+  rollback?: { tool: string; job?: string; args?: Record<string, string>; why?: string }[];
+  rollback_preapproved?: boolean;
+};
+
+/** After a deploy: the backend watches errors and health, and rolls back (pre-approved, or after approval) if they rise. */
+export function watchDeploy(principal: Principal, body: WatchRequest) {
+  return call<Remediation>(principal, "internal/agent/watch", post(body));
+}
+
+/** A finished console run, so the next plan can reuse what worked and avoid what failed. Best effort. */
+export function learnFromRun(principal: Principal, run: Record<string, unknown>) {
+  return call<{ ok: boolean }>(principal, "internal/agent/learn", post({ run })).catch(() => ({ ok: false }));
+}
+
+/** A failed run opens an investigation on its own (deduplicated on the backend). Best effort. */
+export function reportFailedRun(principal: Principal, body: { run_id: string; service: string; failure: FailureRecord }) {
+  return call<{ investigations: { action: string; remediation_id?: string; title?: string }[] }>(principal, "internal/agent/triggers/run-failed", post(body)).catch(() => ({ investigations: [] }));
 }
 
 /** One line per scored target, for the plan card and the report. */

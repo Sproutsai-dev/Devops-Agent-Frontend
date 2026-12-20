@@ -2123,6 +2123,23 @@ export async function executeStep(
       const status = tiles.some((service) => service.status !== "healthy") ? "degraded" : "healthy";
       return { ok: true, summary: `Health endpoint: ${name} matches ${tiles.map((service) => service.name).join(", ")} and is ${status}.` };
     }
+    if (step.tool === "obs.error_rate") {
+      // The agent loop's error reading: error lines in the last N minutes, as a number it can compare.
+      const name = safeName(step.args?.service || "");
+      if (!name) return { ok: false, summary: "No service was named, so no error count was read." };
+      return errorRate(name, Number(step.args?.minutes || 10));
+    }
+    if (step.tool === "obs.running_digest") {
+      const name = safeName(step.args?.service || "");
+      if (!name) return { ok: false, summary: "No service was named, so the running image was not read." };
+      return runningDigest(name, step.args?.machine || "", step.args?.digest || "");
+    }
+    if (step.tool === "jenkins.recent_failures") {
+      return jenkinsRecentFailures(Number(step.args?.minutes || 15));
+    }
+    if (step.tool === "prom.alerts") {
+      return prometheusAlerts();
+    }
     if (step.tool === "obs.verify_release") {
       // This runs only after the Jenkins build has recorded SUCCESS. It reads that service's containers.
       const name = safeName(step.args?.service || "");
@@ -2477,6 +2494,14 @@ export function commandFor(step: { tool: string; job?: string; args?: Record<str
       return `jenkins: delete the job ${step.args?.name}`;
     case "jenkins.stop_build":
       return `jenkins: stop the running build of ${step.args?.job}`;
+    case "obs.error_rate":
+      return `grafana logs for ${service}: count error lines in the last ${step.args?.minutes || 10} minutes`;
+    case "obs.running_digest":
+      return `ssh docker inspect ${service}: the image digest it runs${step.args?.digest ? `, compared with ${step.args.digest.slice(0, 19)}…` : ""}`;
+    case "jenkins.recent_failures":
+      return `jenkins: builds that finished FAILURE or UNSTABLE in the last ${step.args?.minutes || 15} minutes. No build is started.`;
+    case "prom.alerts":
+      return "prometheus GET /api/v1/alerts (firing alerts)";
     case "dns.check":
       return `dig ${step.args?.name} @1.1.1.1 @8.8.8.8${step.args?.expect ? `, waiting up to ${step.args?.wait_seconds || 180}s for ${step.args.expect}` : ""}`;
     case "https.check":
@@ -3284,4 +3309,97 @@ async function createJenkinsJob(args: Record<string, string>, live: boolean) {
   const res = await fetch(`${session.url}/${base}createItem?name=${encodeURIComponent(leaf)}`, { method: "POST", headers, body: built.xml, redirect: "manual" }).catch(() => null);
   if (!res || ![200, 201, 302, 303].includes(res.status)) return { ok: false, summary: `Jenkins did not create ${name} (${res ? res.status : "no answer"}).` };
   return { ok: true, summary: `Created ${name} from ${template}. Nothing was built. Undo: delete the job ${name} in Jenkins.\n${preview}` };
+}
+
+
+// Agent loop reads -------------------------------------------------------------------------------------------
+
+const ERROR_LINE_RE = /\b(error|exception|fatal|panic|traceback)\b|\s5\d\d\s/i;
+
+/** Error lines for a service in the last N minutes, from Grafana logs. "error_lines=N" is what the backend reads. */
+export async function errorRate(service: string, minutes = 10) {
+  const span = Math.max(1, Math.min(180, Number.isFinite(minutes) ? minutes : 10));
+  const end = Date.now();
+  try {
+    const found = await searchGrafanaLogs(service, "", { start: end - span * 60_000, end });
+    const errors = found.lines.filter((line) => ERROR_LINE_RE.test(typeof line === "string" ? line : JSON.stringify(line))).length;
+    const capped = found.truncated ? " (more lines were in the window; the count is a floor)" : "";
+    return { ok: true, summary: `error_lines=${errors} window=${span}m total_lines=${found.lines.length} containers=${found.containers.join(",")}${capped}` };
+  } catch (err) {
+    return { ok: false, summary: `The error count for ${service} was not read: ${err instanceof Error ? err.message : "Grafana did not answer"}.` };
+  }
+}
+
+/** The image digest the service's container runs, read with docker inspect on its server. */
+export async function runningDigest(service: string, machine = "", expected = "") {
+  const opened = await openMachine(machine, service);
+  if (!opened.ok) return { ok: false, summary: opened.summary };
+  const listed = await sshExec(opened.host, opened.user, opened.pem, `docker ps --filter name=${service} --format '{{.Names}}'`).catch(() => "");
+  const names = listed.split("\n").map((line) => line.trim()).filter((name) => /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(name));
+  if (!names.length) return { ok: false, summary: `No running container matches ${service} on ${opened.machine.id}.` };
+  const lines: string[] = [];
+  for (const name of names.slice(0, 4)) {
+    const out = await sshExec(opened.host, opened.user, opened.pem, `docker inspect --format '{{index .RepoDigests 0}} {{.Config.Image}}' ${name}`).catch(() => "");
+    const digest = out.match(/sha256:[0-9a-f]{64}/)?.[0] || "";
+    const image = out.trim().split(/\s+/)[1] || "";
+    lines.push(`${name}: running_digest=${digest || "unknown"} image=${image}${expected && digest ? (digest === expected ? " (matches)" : " (MISMATCH)") : ""}`);
+  }
+  return { ok: true, summary: `On ${opened.machine.id}:\n${lines.join("\n")}` };
+}
+
+/** Builds that finished FAILURE or UNSTABLE recently, one JSON object per line, for the backend's poller. */
+export async function jenkinsRecentFailures(minutes = 15) {
+  const session = await jenkinsSession();
+  if ("refusal" in session) return { ok: false, summary: session.refusal };
+  const since = Date.now() - Math.max(1, minutes) * 60_000;
+  const res = await jenkinsRead(session, "api/json?tree=jobs[fullName,url,lastCompletedBuild[number,result,timestamp,url],jobs[fullName,url,lastCompletedBuild[number,result,timestamp,url]]]");
+  if (!res?.ok) return { ok: false, summary: `Jenkins answered ${res?.status || "nothing"}.` };
+  type JobRow = { fullName?: string; lastCompletedBuild?: { number?: number; result?: string; timestamp?: number; url?: string }; jobs?: JobRow[] };
+  const body = (await res.json()) as { jobs?: JobRow[] };
+  const rows: string[] = [];
+  const walk = (jobs: JobRow[] = []) => {
+    for (const job of jobs) {
+      const last = job.lastCompletedBuild;
+      if (last && (last.result === "FAILURE" || last.result === "UNSTABLE") && (last.timestamp || 0) >= since) {
+        rows.push(JSON.stringify({ job: job.fullName, build: last.number, result: last.result, url: last.url }));
+      }
+      if (job.jobs) walk(job.jobs);
+    }
+  };
+  walk(body.jobs);
+  return { ok: true, summary: `Failed builds in the last ${minutes} minutes: ${rows.length}\n${rows.join("\n")}` };
+}
+
+/** Firing Prometheus alerts, one JSON object per line, for the backend's poller. */
+export async function prometheusAlerts() {
+  const url = (await envOrVault("PROMETHEUS_URL")).replace(/\/$/, "");
+  if (!url) return { ok: false, summary: "Prometheus is not connected." };
+  const res = await fetch(`${url}/api/v1/alerts`, { signal: AbortSignal.timeout(8000) }).catch(() => null);
+  if (!res?.ok) return { ok: false, summary: `Prometheus answered ${res?.status || "nothing"}.` };
+  const body = (await res.json()) as { data?: { alerts?: { state?: string; labels?: Record<string, string>; annotations?: Record<string, string>; activeAt?: string }[] } };
+  const firing = (body.data?.alerts || []).filter((alert) => alert.state === "firing");
+  return { ok: true, summary: `Firing alerts: ${firing.length}\n${firing.map((alert) => JSON.stringify({ labels: alert.labels, annotations: alert.annotations, activeAt: alert.activeAt })).join("\n")}` };
+}
+
+/**
+ * The release a deploy can roll back to: the image the service runs now, and a fixed tag in the registry that points
+ * to it (never GOLD or latest, which move). Empty when either cannot be read, so no rollback is offered.
+ */
+export async function previousRelease(service: string, repo: string): Promise<{ tag: string; digest: string; reason: string }> {
+  const running = await runningDigest(service).catch(() => ({ ok: false, summary: "" }));
+  const digest = running.ok ? running.summary.match(/sha256:[0-9a-f]{64}/)?.[0] || "" : "";
+  if (!digest) return { tag: "", digest: "", reason: `the image ${service} runs now could not be read` };
+  const registry = (await envOrVault("AZURE_ACR_NAME")).replace(/[^A-Za-z0-9.-]/g, "");
+  const name = repo.replace(/[^A-Za-z0-9._/-]/g, "");
+  if (!registry || !name) return { tag: "", digest, reason: "the registry or repository is not set" };
+  const stdout = await azOutput(["acr", "repository", "show-manifests", "-n", registry, "--repository", name, "--query", `[?digest=='${digest}'].tags | [0]`, "-o", "json"], 30000).catch(() => "");
+  let tags: string[] = [];
+  try {
+    tags = (JSON.parse(stdout || "[]") as unknown[]).filter((item): item is string => typeof item === "string");
+  } catch {
+    tags = [];
+  }
+  const fixed = tags.filter((tag) => !/^(gold|latest|stable|prod)$/i.test(tag)).sort().reverse();
+  if (!fixed.length) return { tag: "", digest, reason: `no fixed tag points to the running image ${digest.slice(0, 19)}…` };
+  return { tag: fixed[0], digest, reason: "" };
 }

@@ -104,6 +104,8 @@ export function PlanCard({
     review?: { items: ReviewItem[]; threshold: number; confidence: number } | null;
     abort?: { state: string; detail: string; by_name: string } | null;
     plan?: { hash: string; max_tier: string; typed_target?: string; steps: PlanStep[] };
+    rollback?: { steps: PlanStep[]; summary: string; unavailable?: string } | null;
+    rollback_ok?: boolean;
   };
   onApproved?: () => void;
   paused?: boolean;
@@ -112,6 +114,8 @@ export function PlanCard({
   const [change, setChange] = useState("");
   const [busy, setBusy] = useState("");
   const [confirmAbort, setConfirmAbort] = useState(false);
+  // Off by default: a rollback runs on its own only when the approving admin ticks this for the steps shown.
+  const [autoRollback, setAutoRollback] = useState(false);
   const { me } = useMe();
   const plan = run.plan;
   // Approve is an admin action. The person who asked can still reject their own request.
@@ -146,7 +150,11 @@ export function PlanCard({
   }
 
   async function decide(kind: "approve" | "cancel") {
-    await post(kind === "approve" ? "approve" : "cancel", { plan_hash: plan!.hash, typed_name: typed || undefined }, kind === "approve" ? "Approved." : "Cancelled.");
+    await post(
+      kind === "approve" ? "approve" : "cancel",
+      { plan_hash: plan!.hash, typed_name: typed || undefined, auto_rollback: kind === "approve" && autoRollback },
+      kind === "approve" ? "Approved." : "Cancelled.",
+    );
   }
 
   return (
@@ -277,6 +285,33 @@ export function PlanCard({
               The plan is right: send it for approval
             </Button>
           </div>
+        </div>
+      )}
+
+      {run.rollback && (run.rollback.summary || run.rollback.unavailable) && (
+        <div className="mt-3 border-l-2 border-[var(--quiet)] px-3 py-2 text-xs">
+          <p className="font-medium">After the deploy, the agent watches errors and health for 10 minutes and checks the running image digest.</p>
+          {run.rollback.summary ? (
+            <>
+              <p className="mt-1">{run.rollback.summary}</p>
+              <ul className="mt-1 list-disc pl-5 font-mono text-[11px] text-[var(--quiet)]">
+                {run.rollback.steps.map((step) => (
+                  <li key={step.id}>
+                    {stepLabel(step.tool)} {step.job} TAG={step.args?.TAG}
+                  </li>
+                ))}
+              </ul>
+              {waiting && canApprove && (
+                <label className="mt-2 flex items-center gap-2">
+                  <input type="checkbox" checked={autoRollback} onChange={(e) => setAutoRollback(e.target.checked)} />
+                  Roll back on my approval, without asking again, if errors rise after the deploy
+                </label>
+              )}
+              {!waiting && <p className="mt-1 text-[var(--quiet)]">{run.rollback_ok ? "Rollback pre-approved: it runs on its own if errors rise." : "A rollback, if needed, waits for an admin's approval."}</p>}
+            </>
+          ) : (
+            <p className="mt-1 text-[var(--quiet)]">{run.rollback.unavailable}</p>
+          )}
         </div>
       )}
 

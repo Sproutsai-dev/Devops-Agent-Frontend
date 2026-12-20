@@ -5,7 +5,8 @@
 import { CLOUD_PROVIDERS } from "../clouds";
 import { createHash } from "node:crypto";
 import { find, insert, patch } from "../db";
-import { acrDigest, acrTagInfo, acrTagNames, commandFor, executeStep, jenkinsJobNames, liveHealth, namedService, probeConnector, requestJenkinsStop } from "../connectors/live";
+import { acrDigest, acrTagInfo, acrTagNames, commandFor, errorRate, executeStep, jenkinsJobNames, liveHealth, namedService, previousRelease, probeConnector, requestJenkinsStop } from "../connectors/live";
+import { isWriteSshCommand } from "../machines";
 import { catalogServices, matchCatalog, pickStagingJob } from "../service-catalog";
 import { defaultLlmSettings, type LlmSettings } from "../llm/hosted";
 import { containerQueries } from "../container-request";
@@ -35,6 +36,11 @@ import {
   authorizeUndo,
   reviewDecision,
   undoOnBackend,
+  abortLoop,
+  learnFromRun,
+  reportFailedRun,
+  reviewLoop,
+  watchDeploy,
   type ReviewItem,
   type Decision,
   type DecisionStep,
@@ -102,6 +108,14 @@ export type Run = {
   failure?: import("../decide").FailureRecord;
   remediation_id?: string;
   remediation?: import("../decide").Remediation;
+  /** A deploy's prepared rollback: the release that ran before, shown at approval. Runs on its own only if the approving admin opted in. */
+  rollback?: { steps: Step[]; summary: string; tag: string; digest: string; unavailable?: string } | null;
+  rollback_ok?: boolean;
+  /** Who approved the plan, so the deploy watch acts with their approval (and nobody else's). */
+  approved_by?: { userId: string; role: Role; name: string };
+  /** The deploy watch the backend started after this run, and the error count read just before the deploy. */
+  watch_id?: string;
+  watch_baseline?: number;
   /** A plan below the review threshold: the uncertain parts the person reviews before anyone can approve. */
   review?: { items: ReviewItem[]; threshold: number; confidence: number } | null;
   /** An abort: who asked, where it is, and what it cleaned up. Kept so it continues after a restart. */
@@ -1050,6 +1064,16 @@ async function reviewRunFor(decision: Decision, steps: Step[], planHash: string,
 /** The person answered the review card: confirm sends the plan on to approval; change asks them what to change. */
 export async function reviewRun(runId: string, principal: Principal, action: "confirm" | "change", note: string, origin = "") {
   const run = requireOwnedRun(runId, principal);
+  if (run.remediation_id && run.state === "awaiting_review") {
+    // A change the agent loop proposed: the review goes to the loop, which then waits for an admin's approval.
+    const remediation = await reviewLoop(principal, run.remediation_id, action, note);
+    run.remediation = remediation;
+    run.state = action === "confirm" ? "running" : "failed";
+    emit(runId, action === "confirm" ? "review.confirmed" : "review.changed", { by: principal.name || principal.userId, note });
+    void followRemediation(runId, principal);
+    await persistRun(runId);
+    return pack(runId);
+  }
   if (run.state !== "awaiting_review" || !run.plan || !run.decision_id) throw new Error("This plan is not waiting for a review.");
   if (action === "confirm") {
     const decision = await reviewDecision(principal, run.decision_id, "confirm", note);
@@ -1161,6 +1185,8 @@ async function startPlannedRun(
 
 async function requestAdminApproval(run: Run, principal: Principal, origin: string) {
   const plan = run.plan!;
+  // A deploy shows, at approval, the release it can roll back to if errors rise after it.
+  await prepareRollback(run).catch(() => undefined);
   globalStore.approvals[run.run_id] = [{ status: "pending", plan_hash: plan.hash, gate: "admin" }];
   emit(run.run_id, "approval.requested", { gate: "admin", plan });
   const jobs = plan.steps.map((step) => step.job).filter(Boolean) as string[];
@@ -1353,25 +1379,65 @@ async function startFixRun(decision: Decision, prompt: string, principal: Princi
 
 function fixReport(remediation: NonNullable<Run["remediation"]>) {
   const lines = remediation.rounds.map((round) => {
-    const ran = round.results.map((item) => `  ${item.ok ? "ok" : "failed"}: ${item.tool}${item.job ? ` ${item.job}` : ""}${item.args?.command ? ` (${item.args.command})` : ""}${item.error?.message ? ` - ${item.error.message}` : ""}`);
+    const ran = round.results.map((item) => {
+      const checks = (item.checks || []).map((check) => `    check ${check.ok === true ? "passed" : check.ok === false ? "FAILED" : "could not tell"}: ${check.name}${check.detail ? ` (${check.detail})` : ""}`);
+      return [`  ${item.ok ? "ok" : "failed"}: ${item.tool}${item.job ? ` ${item.job}` : ""}${item.args?.command ? ` (${item.args.command})` : ""}${item.error?.message ? ` - ${item.error.message}` : ""}`, ...checks].join("\n");
+    });
     const refused = round.rejected.map((item) => `  refused: ${item.tool} - ${item.reason}`);
     return [`Round ${round.round}: ${round.cause || "investigating"} (confidence ${round.confidence}). Result: ${round.outcome.replace("_", " ")}.`, ...ran, ...refused].join("\n");
   });
-  const head =
-    remediation.status === "fixed"
-      ? `Fixed after ${remediation.round} round${remediation.round === 1 ? "" : "s"} and ${remediation.commands} command${remediation.commands === 1 ? "" : "s"}.`
-      : remediation.status === "awaiting_approval"
-        ? "The next fix steps change something, so an admin must approve them. Nothing has run yet."
-        : remediation.status === "stopped"
-          ? `Stopped: ${remediation.stop_reason}`
-          : `Investigating, round ${remediation.round}.`;
-  return [head, ...lines].join("\n\n");
+  const watch = remediation.watch;
+  const samples = watch?.samples?.length ? `Errors after the deploy: ${watch.samples.map((x) => (x.errors === null || x.errors === undefined ? "?" : x.errors)).join(", ")} (baseline ${watch.baseline ?? "unknown"}).` : "";
+  const pending = (remediation.pending_steps || []).filter((step) => step.tier !== "T0");
+  const asked = pending.map((step) => `  - ${step.tool}${step.job ? ` ${step.job}` : ""} ${JSON.stringify(Object.fromEntries(Object.entries(step.args || {}).filter(([key]) => !key.startsWith("_"))))}${step.confidence !== undefined ? ` (confidence ${step.confidence})` : ""}${step.unsure ? `: ${step.unsure}` : ""}`);
+  const lessons = remediation.lessons?.runs ? `Past runs of this incident type: ${remediation.lessons.runs} (${remediation.lessons.fixed || 0} ended fixed or healthy); used in this plan.` : "";
+  const rounds = `${remediation.round} round${remediation.round === 1 ? "" : "s"}`;
+  const heads: Record<string, string> = {
+    fixed: `Fixed after ${rounds} and ${remediation.commands} command${remediation.commands === 1 ? "" : "s"}; the checks after each change passed.${remediation.stop_reason ? ` ${remediation.stop_reason}` : ""}`,
+    investigated: `Investigation finished: ${remediation.stop_reason}`,
+    healthy: `The deploy is healthy: ${remediation.stop_reason}`,
+    unverified: `The deploy could not be verified: ${remediation.stop_reason}`,
+    rolled_back: `Rolled back: ${remediation.stop_reason}`,
+    rollback_failed: `The rollback did not finish cleanly: ${remediation.stop_reason}`,
+    regressed: `Errors rose after the deploy: ${remediation.stop_reason}`,
+    aborted: `Stopped: ${remediation.stop_reason}`,
+    awaiting_approval: `The next step changes something, so an admin must approve it. Nothing has run yet.\n${asked.join("\n")}`,
+    needs_review: `The next change is below ${remediation.review?.threshold || 90}% confidence, so it needs a review before an admin can approve it. Nothing has run yet.\n${asked.join("\n")}`,
+    watching: `Watching the deploy of ${watch?.service || "the service"} for errors.`,
+    stopped: `Stopped: ${remediation.stop_reason}`,
+  };
+  const head = heads[remediation.status] || `${remediation.mode === "investigate" ? "Investigating" : "Working"}, round ${remediation.round}.`;
+  return [remediation.title ? `${remediation.title}` : "", head, samples, lessons, ...lines].filter(Boolean).join("\n\n");
 }
 
+const LOOP_DONE: Record<string, string> = {
+  fixed: "succeeded",
+  investigated: "succeeded",
+  healthy: "succeeded",
+  unverified: "succeeded",
+  rolled_back: "succeeded",
+  rollback_failed: "failed",
+  regressed: "failed",
+  stopped: "failed",
+  aborted: "aborted",
+};
+
+const following = new Set<string>();
+
 async function followRemediation(runId: string, principal: Principal) {
+  if (following.has(runId)) return;
+  following.add(runId);
+  try {
+    await followLoop(runId, principal);
+  } finally {
+    following.delete(runId);
+  }
+}
+
+async function followLoop(runId: string, principal: Principal) {
   const started = Date.now();
-  let notified = false;
-  while (Date.now() - started < 35 * 60_000) {
+  let notified: "" | "review" | "approval" = "";
+  while (Date.now() - started < 45 * 60_000) {
     const run = globalStore.runs[runId];
     if (!run?.remediation_id) return;
     let remediation;
@@ -1398,20 +1464,33 @@ async function followRemediation(runId: string, principal: Principal) {
       hash: "",
     };
     run.report = fixReport(remediation);
-    if (remediation.status === "awaiting_approval") {
+    if (remediation.status === "needs_review") {
+      // Below the review threshold: the person who asked (or an admin) reviews before any admin can approve.
+      run.state = "awaiting_review";
+      run.review = { items: remediation.review?.items || [], threshold: remediation.review?.threshold || 90, confidence: Math.min(...(remediation.review?.items || []).map((item) => item.confidence), 100) };
+      if (notified !== "review") {
+        notified = "review";
+        notify("A change needs your review", run.report, runId, relatedFromRun(run), { audience: run.requested_by === "agent" ? "admin" : "everyone", kind: "awaiting_input", href: "/inbox" });
+        emit(runId, "review.requested", { items: run.review.items });
+      }
+    } else if (remediation.status === "awaiting_approval") {
       run.state = "awaiting_approval";
       run.gate = "admin";
-      if (!notified) {
-        notified = true;
+      if (notified !== "approval") {
+        notified = "approval";
         globalStore.approvals[runId] = [{ status: "pending", plan_hash: "", gate: "admin" }];
-        notify("Fix steps need approval", run.report, runId, relatedFromRun(run), { audience: "admin" });
+        notify(remediation.mode === "watch" ? "Errors rose after a deploy: approve the rollback" : "Fix steps need approval", run.report, runId, relatedFromRun(run), { audience: "admin" });
         emit(runId, "approval.requested", { gate: "admin", steps: remediation.pending_steps });
       }
-    } else if (remediation.status === "running" || remediation.status === "stopping") {
+    } else if (remediation.status === "running" || remediation.status === "stopping" || remediation.status === "watching") {
       run.state = "running";
     } else {
-      run.state = remediation.status === "fixed" ? "succeeded" : "failed";
+      run.state = LOOP_DONE[remediation.status] || "failed";
       emit(runId, "run.finished", { state: run.state });
+      if (remediation.mode === "investigate" || remediation.mode === "watch") {
+        const title = remediation.mode === "watch" ? `Deploy watch: ${remediation.status.replace("_", " ")}` : `Investigation: ${remediation.status}`;
+        notify(title, run.report || "", runId, relatedFromRun(run), { audience: "admin", href: "/inbox" });
+      }
       await persistRun(runId);
       try {
         const { saveTurnAnswer, storeReportByRun } = await import("../workspace");
@@ -1424,6 +1503,147 @@ async function followRemediation(runId: string, principal: Principal) {
     }
     await persistRun(runId);
     await new Promise((resolve) => setTimeout(resolve, 3000));
+  }
+}
+
+const LOOP_WRITES = new Set([
+  "jenkins.build",
+  "jenkins.set_tag",
+  "jenkins.create_job",
+  "jenkins.delete_job",
+  "jenkins.stop_build",
+  "vm.containers",
+  "vm.clone",
+  "vm.replay",
+  "vm.write_file",
+  "vm.cron",
+  "vm.certbot",
+  "nginx.site",
+  "aws.route53_record",
+  "az.cleanup",
+  "obs.verify_release",
+]);
+
+const SSH_READS = new Set(["ls", "df", "free", "uptime", "ps", "uname", "hostname", "whoami", "id", "date", "cat", "tail", "head", "grep", "journalctl", "du", "ss", "netstat", "lsof", "nproc", "vmstat", "iostat", "stat", "wc", "find", "dig", "nslookup", "lsblk", "nvidia-smi", "top"]);
+const SSH_TWO_WORD_READS = /^(docker (ps|logs|stats|inspect|images|top|port|version|info)|systemctl (status|is-active|is-enabled|list-units|show)|nginx -t|nginx -T|crontab -l|certbot certificates)\b/;
+const SSH_FILTERS = new Set(["grep", "head", "tail", "wc", "sort", "uniq", "awk", "cut"]);
+
+/** A read-only server command by the console's own allow-list (one command, optionally piped into read filters). */
+function isReadSshCommand(command: string) {
+  const text = command.replace(/\s+2>&1(?=\s*(\||$))/g, "").trim().replace(/^sudo\s+/, "");
+  if (!text || /[;&`<>\n]|\$\(|\|\|/.test(text)) return false;
+  const [first, ...rest] = text.split("|").map((part) => part.trim());
+  if (rest.some((part) => !SSH_FILTERS.has(part.split(/\s+/)[0]))) return false;
+  if (/\bnvidia-smi\b.*(-r\b|--gpu-reset|-pl\b|--power-limit)/.test(first)) return false;
+  return SSH_TWO_WORD_READS.test(first) || SSH_READS.has(first.split(/\s+/)[0]);
+}
+
+/** Whether a step the backend sent is a read by the console's own rules too (a vm.ssh command is classified here again). */
+export function isReadStep(tool: string, args: Record<string, string>) {
+  if (LOOP_WRITES.has(tool)) return false;
+  if (tool === "vm.ssh") return isReadSshCommand(args.command || "") && !isWriteSshCommand(args.command || "");
+  if (tool === "aws.call") return /^(list|describe|get|head|lookup|search)/i.test((args.operation || "").replace(/-/g, "_"));
+  if (tool === "az.call") return / (list|show|query)( |$)/.test(` ${(args.command || "").trim()} `) && !/ (create|delete|update|set|start|stop|restart|deallocate|purge|remove|add) /.test(` ${args.command || ""} `);
+  return true;
+}
+
+/** Events from the backend's agent loop: an investigation it opened on its own, or a loop that finished. */
+export async function agentEvent(event: Record<string, string>) {
+  const system: Principal = { userId: "agent", role: "admin", name: "DevOps agent", email: "" };
+  const id = event.remediation_id || "";
+  if (!id) return { ok: false };
+  let run = Object.values(globalStore.runs).find((item) => item.remediation_id === id);
+  if (!run) {
+    const workflow = event.kind === "investigation" ? "investigation" : event.mode === "watch" ? "deploy_watch" : "investigation";
+    run = baseRun(event.title || "Investigation", { userId: "agent", role: "member", name: "DevOps agent", email: "" }, {
+      workflow,
+      agent: "operations",
+      mode: "operation",
+      state: "running",
+      remediation_id: id,
+      services: [event.service || ""].filter(Boolean),
+      plan: { steps: [], max_tier: "T0", hash: "" },
+    });
+    globalStore.runs[run.run_id] = run;
+    emit(run.run_id, "run.created", { workflow, source: event.source || "agent" });
+    if (event.kind === "investigation") {
+      notify("Investigation opened on its own", `${event.title}${event.summary ? `\n\n${event.summary}` : ""}`, run.run_id, relatedFromRun(run), { audience: "admin", kind: "investigation", href: "/inbox" });
+      recordHistory({ kind: "run", title: event.title || "Investigation opened", detail: event.summary || "", href: "/inbox" });
+    }
+    await persistRun(run.run_id);
+  }
+  void followRemediation(run.run_id, system);
+  return { ok: true, run_id: run.run_id };
+}
+
+/** The tag a deploy can go back to, shown at approval. Best effort: no rollback is offered when it cannot be read. */
+async function prepareRollback(run: Run) {
+  const builds = (run.plan?.steps || []).filter((step) => step.tool === "jenkins.build" && step.job && step.args?.repo && step.args?.service);
+  if (!builds.length || !["single_service_release", "individual_prod_deploy", "patch_release"].includes(run.workflow)) return;
+  const first = builds[0];
+  const service = first.args!.service;
+  const repo = first.args!.repo;
+  const previous = await Promise.race([
+    previousRelease(service, repo),
+    new Promise<{ tag: string; digest: string; reason: string }>((resolve) => setTimeout(() => resolve({ tag: "", digest: "", reason: "reading the running image took too long" }), 45_000)),
+  ]).catch(() => ({ tag: "", digest: "", reason: "the running image could not be read" }));
+  if (!previous.tag) {
+    run.rollback = { steps: [], summary: "", tag: "", digest: previous.digest, unavailable: `No automatic rollback: ${previous.reason}.` };
+    return;
+  }
+  if (first.args?.digest && previous.digest === first.args.digest) {
+    run.rollback = { steps: [], summary: "", tag: previous.tag, digest: previous.digest, unavailable: "No automatic rollback: the service already runs this image." };
+    return;
+  }
+  const steps: Step[] = [];
+  let id = 900;
+  for (const build of builds) {
+    steps.push({ id: ++id, tool: "jenkins.set_tag", tier: "T1", job: build.job, args: { TAG: previous.tag, tag: previous.tag, service } });
+    steps.push({ id: ++id, tool: "jenkins.build", tier: "T1", job: build.job, args: { TAG: previous.tag, tag: previous.tag, service, repo, pinned_tag: previous.tag, digest: previous.digest } });
+  }
+  run.rollback = {
+    steps,
+    tag: previous.tag,
+    digest: previous.digest,
+    summary: `If errors rise after the deploy, roll ${service} back to ${previous.tag} (${previous.digest.slice(0, 19)}…, the image it runs now): ${builds.map((b) => b.job).join(", ")}.`,
+  };
+}
+
+/** After a run: lessons for the next plan, an investigation for a failure, and a watch for a deploy. Never throws. */
+async function afterRun(run: Run) {
+  const owner: Principal = { userId: run.requested_by, role: run.requester_role, name: run.requested_by_name || "", email: "" };
+  const steps = (run.plan?.steps || []).map((step) => ({ tool: step.tool, job: step.job || "", tier: step.tier, args: Object.fromEntries(Object.entries(step.args || {}).filter(([key]) => !key.startsWith("_"))), status: step.status, summary: (step.summary || "").slice(0, 300) }));
+  await learnFromRun(owner, { run_id: run.run_id, service: run.services[0] || "", workflow: run.workflow, state: run.state, steps, failure_system: run.failure?.system || "", failure_class: run.failure?.error_class || "" });
+  if (run.state === "failed" && run.failure && !run.abort) {
+    // A failed run opens an investigation on its own; the backend dedupes repeats of the same failure.
+    await reportFailedRun(owner, { run_id: run.run_id, service: run.services[0] || "", failure: run.failure });
+  }
+  const deploys = (run.plan?.steps || []).filter((step) => step.tool === "jenkins.build" && step.tier !== "T0" && step.status === "succeeded");
+  if (run.state === "succeeded" && deploys.length && !run.shadow && globalStore.liveWrites) {
+    const service = deploys[0].args?.service || run.services[0] || "";
+    if (!service || service === "production") return;
+    const approver = run.approved_by || owner;
+    const preapproved = Boolean(run.rollback_ok && run.rollback?.steps.length && approver.role === "admin");
+    try {
+      const watch = await watchDeploy(
+        { userId: approver.userId, role: approver.role, name: approver.name || "", email: "" },
+        {
+          run_id: run.run_id,
+          service,
+          digest: deploys[0].args?.digest || "",
+          chat_id: run.chat_id || "",
+          decision_id: run.decision_id || "",
+          ...(run.watch_baseline !== undefined ? { baseline: run.watch_baseline } : {}),
+          rollback: (run.rollback?.steps || []).map((step) => ({ tool: step.tool, job: step.job, args: step.args })),
+          rollback_preapproved: preapproved,
+        },
+      );
+      run.watch_id = watch.id;
+      emit(run.run_id, "watch.started", { id: watch.id, service, rollback: preapproved ? "pre-approved" : run.rollback?.steps.length ? "needs approval" : "none" });
+      await agentEvent({ kind: "watch", mode: "watch", remediation_id: watch.id, title: `Watching the deploy of ${service}`, service });
+    } catch (err) {
+      emit(run.run_id, "watch.failed", { reason: err instanceof Error ? err.message : String(err) });
+    }
   }
 }
 
@@ -1587,6 +1807,13 @@ async function finish(runId: string) {
     return;
   }
   run.state = "running";
+  const deploy = run.plan.steps.find((step) => step.tool === "jenkins.build" && step.tier !== "T0" && step.args?.service && step.args.service !== "production");
+  if (deploy && globalStore.liveWrites && !run.shadow) {
+    // The error count before the deploy is the baseline the watch compares the new release against.
+    const reading = await errorRate(deploy.args!.service, 10).catch(() => null);
+    const counted = reading?.ok ? reading.summary.match(/error_lines=(\d+)/) : null;
+    if (counted) run.watch_baseline = Number(counted[1]);
+  }
   let failed = await runSteps(run, run.plan.steps);
   if (run.abort) {
     await compensate(run);
@@ -1602,6 +1829,8 @@ async function finish(runId: string) {
   const lastReadOk = run.plan.steps.filter((step) => step.status && step.status !== "skipped").slice(-1)[0]?.status === "succeeded";
   if (failed && !writesFailed && lastReadOk && run.plan.steps.some((step) => step.followup)) failed = 0;
   run.state = failed ? "failed" : "succeeded";
+  // Learn from the run, investigate a failure on its own, and watch a deploy for errors (rollback only as approved).
+  void afterRun(run).catch(() => undefined);
   if (run.decision_id) {
     const owner: Principal = { userId: run.requested_by, role: run.requester_role, name: "", email: "" };
     await closeGate(owner, runId, run.state);
@@ -1733,6 +1962,19 @@ function stepWords(step: Step) {
 export async function abort(runId: string, principal: Principal) {
   const run = requireOwnedRun(runId, principal);
   if (run.abort?.state === "aborted") return pack(runId);
+  if (run.remediation_id && !["succeeded", "failed", "cancelled", "aborted"].includes(run.state)) {
+    // An agent loop: no further step runs and its unused approvals are withdrawn. A step already running finishes.
+    const remediation = await abortLoop(principal, run.remediation_id);
+    run.remediation = remediation;
+    run.state = "aborted";
+    run.abort = { by: principal.userId, by_name: principal.name || principal.userId, by_role: principal.role, at: Date.now(), from: run.state, state: "aborted", detail: remediation.stop_reason, log: [`${new Date().toISOString()} Loop stopped by ${principal.name || principal.userId}.`] };
+    run.report = fixReport(remediation);
+    const pendingLoop = (globalStore.approvals[runId] || []).find((a) => a.status === "pending");
+    if (pendingLoop) pendingLoop.status = "decided";
+    emit(runId, "run.finished", { state: "aborted" });
+    await persistRun(runId);
+    return pack(runId);
+  }
   if (!ABORTABLE.has(run.state)) throw new Error(`The run is already ${run.state}; there is nothing to abort.`);
   if (run.state === "failed" && !(run.plan?.steps || []).some((step) => step.tier !== "T0" && step.status === "succeeded" && step.undo_status !== "undone")) {
     throw new Error("The run already stopped and changed nothing; there is nothing to abort.");
@@ -1917,7 +2159,7 @@ function requireOwnedRun(runId: string, principal: Principal): Run {
   return run;
 }
 
-export async function approve(runId: string, principal: Principal, planHash: string, typedName?: string, gateDecided = false) {
+export async function approve(runId: string, principal: Principal, planHash: string, typedName?: string, gateDecided = false, autoRollback = false) {
   const run = requireOwnedRun(runId, principal);
   if (!run.plan) throw new Error("missing run");
   // One-shot: finished, cancelled, aborted or in-flight plans cannot be executed again.
@@ -1928,6 +2170,7 @@ export async function approve(runId: string, principal: Principal, planHash: str
     // Fix steps are approved on the backend; the fix loop then runs them.
     if (principal.role !== "admin") throw new Error("admin approval required");
     await answerRemediation(principal, run.remediation_id, true);
+    run.approved_by = { userId: principal.userId, role: principal.role, name: principal.name || "" };
     run.state = "running";
     const pendingFix = (globalStore.approvals[runId] || []).find((a) => a.status === "pending");
     if (pendingFix) pendingFix.status = "decided";
@@ -1956,7 +2199,10 @@ export async function approve(runId: string, principal: Principal, planHash: str
   if (!pending) throw new Error("already decided");
   pending.status = "decided";
   run.state = "running";
-  emit(runId, "approval.decided", { decision: "approved", by: principal.name || principal.userId, role_at_time: principal.role });
+  run.approved_by = { userId: principal.userId, role: principal.role, name: principal.name || "" };
+  // The prepared rollback runs on its own only when this admin opted in here, for exactly the steps shown.
+  run.rollback_ok = Boolean(autoRollback && principal.role === "admin" && run.rollback?.steps.length);
+  emit(runId, "approval.decided", { decision: "approved", by: principal.name || principal.userId, role_at_time: principal.role, auto_rollback: run.rollback_ok });
   notify("Confirmed", `${run.workflow.replaceAll("_", " ")} for ${run.services[0]} was confirmed.`, runId, relatedFromRun(run));
   const { storeUpsert } = await import("../core.js");
   await storeUpsert("approvals", runId, { id: runId, status: "confirmed", related: relatedFromRun(run) }).catch(() => undefined);
