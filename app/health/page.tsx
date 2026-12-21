@@ -26,6 +26,8 @@ type Svc = {
   logs?: boolean;
   trace?: number[];
   trace_kind?: "errors" | "cpu" | "none";
+  error_trace?: number[];
+  cpu_trace?: number[];
 };
 type HealthBoard = { services?: Svc[]; source?: "prometheus" | "registry"; checked_at?: string; detail?: string };
 
@@ -241,11 +243,11 @@ export default function HealthPage() {
       ) : (
         <div>
           {/* A strip per service: the lamp, the name and its note, the reading set in figures, and a twelve-tick trace. */}
-          <div className="smallcaps grid grid-cols-[1.5rem_minmax(0,1fr)_7rem_minmax(0,12rem)_9rem] items-end gap-4 border-b border-[var(--ink)] pb-2 max-md:hidden">
+          <div className="smallcaps grid grid-cols-[1.5rem_minmax(0,1fr)_minmax(0,14rem)_minmax(0,14rem)_9rem] items-end gap-4 border-b border-[var(--ink)] pb-2 max-md:hidden">
             <span />
             <span>Service</span>
-            <span className="text-right">Reading</span>
-            <span>Last hour</span>
+            <span>Errors · last hour</span>
+            <span>CPU · last hour</span>
             <span />
           </div>
           <ol className="reveal">
@@ -263,13 +265,16 @@ export default function HealthPage() {
                     ? "Prometheus reports this target down"
                     : "");
               const evidence = service.tag && service.tag !== "unmonitored" && service.tag !== "registry" ? service.tag : "";
-              const reading = readingFor(service);
+              const errorsReading = errorsFor(service);
+              const cpuReading = cpuFor(service);
+              const errorPoints = service.error_trace ?? (service.trace_kind === "errors" ? service.trace || [] : []);
+              const cpuPoints = service.cpu_trace ?? (service.trace_kind === "cpu" ? service.trace || [] : []);
               return (
                 <li
                   key={service.name}
                   id={`service-${service.name}`}
                   style={{ ["--i" as string]: Math.min(index, 20) }}
-                  className={`${MOTION} grid grid-cols-[1.5rem_minmax(0,1fr)_7rem_minmax(0,12rem)_9rem] items-center gap-4 border-b border-[var(--rule)] py-3.5 max-md:grid-cols-[1.5rem_minmax(0,1fr)_6rem] hover:bg-[color-mix(in_srgb,var(--ink)_3%,transparent)] ${
+                  className={`${MOTION} grid grid-cols-[1.5rem_minmax(0,1fr)_minmax(0,14rem)_minmax(0,14rem)_9rem] items-center gap-4 border-b border-[var(--rule)] py-3.5 max-md:grid-cols-[1.5rem_minmax(0,1fr)_5rem_5rem] hover:bg-[color-mix(in_srgb,var(--ink)_3%,transparent)] ${
                     focus === service.name ? "bg-[color-mix(in_srgb,var(--signal)_7%,transparent)]" : ""
                   }`}
                 >
@@ -289,16 +294,9 @@ export default function HealthPage() {
                       {service.logs ? <span className="ml-2 text-[11px] tracking-wide">· logs in Loki</span> : null}
                     </p>
                   </div>
-                  <div className="text-right">
-                    <p className={`figure text-[1.65rem] leading-none ${service.status === "unmonitored" ? MUTED : service.status === "down" ? "text-[var(--bad)]" : INK}`}>
-                      {reading.value}
-                    </p>
-                    <p className="smallcaps mt-1 !text-[9.5px]" title={reading.title}>
-                      {reading.unit}
-                    </p>
-                  </div>
-                  <Trace status={service.status} points={service.trace || []} kind={service.trace_kind || "none"} />
-                  <div className="text-right max-md:col-span-3 max-md:text-left">
+                  <Metric status={service.status} reading={errorsReading} points={errorPoints} kind="errors" />
+                  <Metric status={service.status} reading={cpuReading} points={cpuPoints} kind="cpu" />
+                  <div className="text-right max-md:col-span-4 max-md:text-left">
                     <button
                       type="button"
                       disabled={busy === service.name}
@@ -315,7 +313,7 @@ export default function HealthPage() {
           <p className={`mt-4 max-w-3xl text-[12.5px] leading-relaxed ${MUTED}`}>
             Up or down comes from Prometheus: cAdvisor&apos;s last sighting of each container. Degraded means error lines in Loki at least three times the
             service&apos;s own last-24-hour rate (and at least 30 in the hour), a restart in the last 30 minutes, an out-of-memory kill, or memory or CPU at 90% of
-            its limit. The trace is error lines per five minutes over the last hour, or CPU where a container has no logs.
+            its limit. Each row shows both readings: error lines a minute from Loki with their trace per five minutes, and CPU (percent of one core) from cAdvisor with its trace, both over the last hour. A dash means that source has nothing for the container.
           </p>
         </div>
       )}
@@ -323,25 +321,50 @@ export default function HealthPage() {
   );
 }
 
-/** The figure for a row: errors a minute when Loki has the container, else CPU, else its state. */
-function readingFor(service: Svc): { value: string; unit: string; title: string } {
-  const errors = Number(service.errors_per_min ?? -1);
-  const cpu = Number(service.cpu_pct ?? -1);
+type Reading = { value: string; unit: string; title: string; muted?: boolean };
+
+function memTextFor(service: Svc) {
   const mem = Number(service.mem_bytes ?? -1);
-  const memText = mem >= 0 ? (mem >= 1024 ** 3 ? `${(mem / 1024 ** 3).toFixed(1)} GB` : `${Math.round(mem / 1024 ** 2)} MB`) : "";
-  const extra = [cpu >= 0 ? `CPU ${cpu.toFixed(cpu < 10 ? 1 : 0)}%` : "", memText ? `memory ${memText}` : ""].filter(Boolean).join(" · ");
-  if (service.status === "down") return { value: "Down", unit: "not seen", title: extra };
-  if (service.status === "unmonitored" && cpu < 0) return { value: "—", unit: "no target", title: "" };
-  if (errors >= 0) {
-    const base = Number(service.baseline_per_min ?? -1);
-    return {
-      value: errors >= 10 ? errors.toFixed(0) : errors >= 1 ? errors.toFixed(1) : errors > 0 ? errors.toFixed(2) : "0",
-      unit: "errors/min",
-      title: `${base >= 0 ? `Usual: ${base.toFixed(2)}/min over the previous 23 h. ` : ""}${extra}`,
-    };
-  }
-  if (cpu >= 0) return { value: `${cpu.toFixed(cpu < 10 ? 1 : 0)}%`, unit: "cpu", title: extra };
-  return { value: "Up", unit: "target", title: "" };
+  return mem >= 0 ? (mem >= 1024 ** 3 ? `${(mem / 1024 ** 3).toFixed(1)} GB` : `${Math.round(mem / 1024 ** 2)} MB`) : "";
+}
+
+/** Errors a minute when Loki has the container. A dash when it has no logs, so CPU is never shown in its place. */
+function errorsFor(service: Svc): Reading {
+  const errors = Number(service.errors_per_min ?? -1);
+  if (service.status === "down") return { value: "Down", unit: "not seen", title: "" };
+  if (errors < 0) return { value: "—", unit: "errors/min", title: "No logs in Loki for this container", muted: true };
+  const base = Number(service.baseline_per_min ?? -1);
+  return {
+    value: errors >= 10 ? errors.toFixed(0) : errors >= 1 ? errors.toFixed(1) : errors > 0 ? errors.toFixed(2) : "0",
+    unit: "errors/min",
+    title: base >= 0 ? `Usual: ${base.toFixed(2)}/min over the previous 23 h.` : "",
+  };
+}
+
+/** CPU as a percent of one core, from cAdvisor. Memory goes in the tooltip. */
+function cpuFor(service: Svc): Reading {
+  const cpu = Number(service.cpu_pct ?? -1);
+  const memText = memTextFor(service);
+  const memPct = Number(service.mem_pct ?? -1);
+  const title = memText ? `Memory ${memText}${memPct >= 0 ? ` (${memPct.toFixed(0)}% of its limit)` : ""}` : "";
+  if (cpu < 0) return { value: "—", unit: "cpu", title: title || "No CPU series in Prometheus for this container", muted: true };
+  return { value: `${cpu.toFixed(cpu < 10 ? 1 : 0)}%`, unit: "cpu", title };
+}
+
+/** One reading: the figure and its unit, with its own last-hour trace beside it. */
+function Metric({ status, reading, points, kind }: { status: string; reading: Reading; points: number[]; kind: "errors" | "cpu" }) {
+  const tone = reading.muted || status === "unmonitored" ? MUTED : status === "down" && kind === "errors" ? "text-[var(--bad)]" : INK;
+  return (
+    <div className="flex min-w-0 items-center gap-3">
+      <div className="w-[4.75rem] shrink-0 text-right" title={reading.title}>
+        <p className={`figure text-[1.45rem] leading-none ${tone}`}>{reading.value}</p>
+        <p className="smallcaps mt-1 !text-[9.5px]">{reading.unit}</p>
+      </div>
+      <div className="min-w-0 flex-1">
+        <Trace status={status} points={points} kind={points.length ? kind : "none"} />
+      </div>
+    </div>
+  );
 }
 
 /** The real last hour: twelve five-minute points, scaled to the row's own peak. */

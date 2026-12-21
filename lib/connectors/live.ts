@@ -2356,6 +2356,10 @@ export type HealthTile = {
   /** Twelve five-minute points over the last hour. */
   trace?: number[];
   trace_kind?: "errors" | "cpu" | "none";
+  /** Error lines per five minutes over the last hour, from Loki. Empty when the container has no logs. */
+  error_trace?: number[];
+  /** CPU cores per five minutes over the last hour, from cAdvisor. Empty when Prometheus has no series. */
+  cpu_trace?: number[];
 };
 
 /** Jenkins registry names from ops-agents config/services.yaml. Shown until Prometheus answers. */
@@ -3084,6 +3088,9 @@ function boardTile(
     logs: hasLogs,
     trace: hasLogs && logs?.answered ? errorTrace || new Array<number>(13).fill(0) : prom.cpuTrace.get(name) || [],
     trace_kind: hasLogs && logs?.answered ? "errors" : prom.cpuTrace.get(name)?.length ? "cpu" : "none",
+    // The board shows errors and CPU side by side, so both traces go out.
+    error_trace: hasLogs && logs?.answered ? errorTrace || new Array<number>(13).fill(0) : [],
+    cpu_trace: prom.cpuTrace.get(name) || [],
   };
 }
 
