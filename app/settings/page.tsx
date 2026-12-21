@@ -1,6 +1,6 @@
 "use client";
 
-import type { AwsStatus } from "@/lib/decide";
+import type { AwsStatus, LearningStats } from "@/lib/decide";
 import { CLOUD_PROVIDERS, cloudProvider } from "@/lib/clouds";
 
 import { Suspense, useEffect, useState, type ReactNode } from "react";
@@ -57,6 +57,7 @@ const TABS: { id: string; label: string; hint: string; icon: LucideIcon; admin?:
   { id: "control", label: "AI model", hint: "Which model answers", icon: BrainCircuit, admin: true },
   { id: "notification", label: "Notifications", hint: "Mail and in-app", icon: Bell },
   { id: "email", label: "Email", hint: "Outgoing mail queue", icon: Mail, admin: true },
+  { id: "learning", label: "Learning", hint: "Answer accuracy over time", icon: BarChart3, admin: true },
 ];
 
 /** One settings section: icon, title and helper text on the left, the main action on the right. */
@@ -124,7 +125,7 @@ function SettingsBody() {
           <nav aria-label="Settings sections" className="lg:sticky lg:top-6">
             {[
               { label: "Account", ids: ["account", "password", "notification"] },
-              { label: "Workspace", ids: ["users", "integration", "standards", "control", "email"] },
+              { label: "Workspace", ids: ["users", "integration", "standards", "control", "email", "learning"] },
             ].map((group) => {
               const items = tabs.filter((t) => group.ids.includes(t.id));
               if (!items.length) return null;
@@ -163,6 +164,7 @@ function SettingsBody() {
             {tab === "standards" && <StandardsPanel />}
             {tab === "control" && <ControlPanel kill={Boolean(me?.kill_switch)} live={Boolean(me?.live_writes)} refresh={refresh} />}
             {tab === "email" && <EmailPanel />}
+            {tab === "learning" && <LearningPanel />}
           </main>
         </div>
       </div>
@@ -1027,10 +1029,89 @@ function AwsMatrix({ state }: { state: AwsStatus }) {
   );
 }
 
+type CorrectedTurn = { id: string; question: string; intent?: string; targets?: Record<string, string>; tools?: string[]; notes?: string[]; last_signal_at?: string; score?: number };
+
+/** How often answers were right, day by day, and the answers people corrected. Everything here comes from ratings,
+ * corrections in the chat, choice cards, reviews and how runs ended. The agent reads the same data for its next plan. */
+function LearningPanel() {
+  const [stats, setStats] = useState<LearningStats | null>(null);
+  const [turns, setTurns] = useState<CorrectedTurn[]>([]);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    Promise.all([api("learning/stats?days=14"), api("learning/attention?limit=20")])
+      .then(async ([a, b]) => {
+        const sa = await a.json().catch(() => ({}));
+        const sb = await b.json().catch(() => ({}));
+        if (!a.ok) throw new Error(sa.detail || "The learning data could not be read.");
+        setStats(sa as LearningStats);
+        setTurns(b.ok ? ((sb.turns || []) as CorrectedTurn[]) : []);
+      })
+      .catch((err: unknown) => setError(err instanceof Error ? err.message : String(err)));
+  }, []);
+  const pct = (v: number | null | undefined) => (v === null || v === undefined ? "not enough ratings yet" : `${v}%`);
+  return (
+    <Panel
+      icon={BarChart3}
+      title="Learning from past chats"
+      description="Each answer is judged by what happened next: a Yes or No on the answer, a correction in the chat, a choice, a review, or how the run ended. Similar questions are planned with what went well and avoid what people corrected. Ratings never approve or run anything."
+    >
+      {error ? <p className={`text-sm ${MUTED}`}>{error}</p> : null}
+      {!stats && !error ? <p className={`text-sm ${MUTED}`}>Loading…</p> : null}
+      {stats ? (
+        <div className="space-y-6">
+          <div className="grid gap-4 sm:grid-cols-3">
+            <div><p className="smallcaps">Last 7 days</p><p className={`display text-2xl ${INK}`}>{pct(stats.accuracy_last_7_days)}</p></div>
+            <div><p className="smallcaps">The 7 days before</p><p className={`display text-2xl ${INK}`}>{pct(stats.accuracy_previous_7_days)}</p></div>
+            <div><p className="smallcaps">Questions in 14 days</p><p className={`display text-2xl ${INK}`}>{stats.questions}</p><p className={`text-xs ${MUTED}`}>{stats.good} judged right, {stats.bad} judged wrong</p></div>
+          </div>
+          {stats.daily.length ? (
+            <table className="w-full text-left text-[13px]">
+              <thead className={MUTED}>
+                <tr><th className="py-1 font-medium">Day</th><th className="font-medium">Questions</th><th className="font-medium">Right</th><th className="font-medium">Wrong</th><th className="font-medium">Asked back</th><th className="font-medium">Accuracy</th></tr>
+              </thead>
+              <tbody>
+                {stats.daily.map((d) => (
+                  <tr key={d.day} className="border-t border-[var(--rule)]">
+                    <td className="py-1">{d.day}</td><td>{d.questions}</td><td>{d.good}</td><td>{d.bad}</td><td>{d.asked_back}</td><td>{d.accuracy === null ? "–" : `${d.accuracy}%`}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          ) : (
+            <p className={`text-sm ${MUTED}`}>No questions in the last 14 days.</p>
+          )}
+          <div>
+            <p className="smallcaps mb-2 border-b border-[var(--rule)] pb-1">Answers people corrected</p>
+            {turns.length ? (
+              <ul className="space-y-3 text-[13px]">
+                {turns.map((t) => (
+                  <li key={t.id}>
+                    <p className={INK}>{t.question}</p>
+                    <p className={`text-xs ${MUTED}`}>
+                      {t.intent || "answer"}
+                      {t.targets && Object.keys(t.targets).length ? ` · ${Object.entries(t.targets).map(([k, v]) => `${k} ${v}`).join(", ")}` : ""}
+                      {t.tools?.length ? ` · ${t.tools.join(", ")}` : ""}
+                    </p>
+                    {(t.notes || []).map((n) => (
+                      <p key={n} className="text-xs text-[var(--bad)]">{n}</p>
+                    ))}
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className={`text-sm ${MUTED}`}>Nothing was corrected yet.</p>
+            )}
+          </div>
+        </div>
+      ) : null}
+    </Panel>
+  );
+}
+
 function StandardsPanel() {
   const [patchBranch, setPatchBranch] = useState("");
   const [extras, setExtras] = useState<{ name: string; value: string }[]>([]);
-  const [policy, setPolicy] = useState("gold_at_approval");
+  const [policy, setPolicy] = useState("latest");
   const [secondAdmin, setSecondAdmin] = useState(false);
   const [ready, setReady] = useState(false);
   useEffect(() => {
@@ -1040,7 +1121,7 @@ function StandardsPanel() {
       .then((data: { standards?: { patchBranch?: string; extras?: { name: string; value: string }[]; imagePolicy?: string; secondAdminForProd?: boolean } } | null) => {
         setPatchBranch(data?.standards?.patchBranch || "");
         setExtras(data?.standards?.extras || []);
-        setPolicy(data?.standards?.imagePolicy || "gold_at_approval");
+        setPolicy(data?.standards?.imagePolicy === "gold_at_approval" ? "latest" : data?.standards?.imagePolicy || "latest");
         setSecondAdmin(Boolean(data?.standards?.secondAdminForProd));
         setReady(true);
       })
@@ -1066,7 +1147,7 @@ function StandardsPanel() {
     <Panel
       icon={Ruler}
       title="Standard values"
-      description="Patch releases use the branch saved here. Nothing is deployed from this page."
+      description="Releases read these values when they are planned. Nothing is deployed from this page."
       actions={
         <Button className={GRADIENT_BUTTON} type="button" onClick={() => void save()}>
           Save
@@ -1075,26 +1156,33 @@ function StandardsPanel() {
     >
       <label className={`block max-w-md text-xs font-medium ${MUTED}`}>
         Patch release branch
-        <Input className="mt-1.5 h-10 rounded-[3px] font-mono" value={patchBranch} placeholder="release/1.2.3" onChange={(e) => setPatchBranch(e.target.value)} />
+        <Input className="mt-1.5 h-10 w-full rounded-[3px] border border-[var(--rule)] bg-transparent px-2 font-mono text-sm shadow-none focus-visible:border-[var(--ink,currentColor)]" value={patchBranch} placeholder="release/1.2.3" onChange={(e) => setPatchBranch(e.target.value)} />
       </label>
       <label className={`mt-5 block max-w-md text-xs font-medium ${MUTED}`}>
-        Image a single-service release deploys
+        Image a single-service full release promotes to GOLD
         <select
           className="mt-1.5 h-10 w-full rounded-[3px] border border-[var(--rule)] bg-transparent px-2 text-sm"
           value={policy}
           onChange={(e) => setPolicy(e.target.value)}
         >
-          <option value="gold_at_approval">GOLD, pinned to its digest when the plan is made (default)</option>
-          <option value="latest">latest, pinned to its digest (warns when latest is older than GOLD)</option>
+          <option value="latest">The image tagged latest (default)</option>
+          <option value="newest">Newest tagged image pushed for the service</option>
           <option value="named">Only a tag named in the request</option>
         </select>
-        <span className="mt-1 block text-[11px]">The digest is checked again at approval and just before each build; a tag that moved stops the release.</span>
+        <span className="mt-1 block text-[11px]">
+          The release tags that image&apos;s digest GOLD (the previous GOLD is ignored), pushes it, sets TAG=GOLD in the service&apos;s prod pipelines and
+          deploys them. A tag named in the request (for example 0.01.29.01) always wins.
+        </span>
       </label>
       <label className={`mt-4 flex max-w-md items-center gap-2 text-xs font-medium ${MUTED}`}>
         <input type="checkbox" checked={secondAdmin} onChange={(e) => setSecondAdmin(e.target.checked)} />
         A production change needs a second admin (when more than one admin exists)
       </label>
       {extras.length ? <p className={`mt-5 mb-2 text-[11px] font-semibold uppercase tracking-wider ${MUTED}`}>Other values</p> : null}
+      <p className={`mt-4 max-w-md text-[11px] ${MUTED}`}>
+        Added values are read on every plan. A value whose name matches a Jenkins parameter (for example ENV or NAMESPACE) is passed to every build of a
+        job that has that parameter, and the planner sees every value.
+      </p>
       <div className="mt-4 space-y-2">
         {extras.map((row, index) => (
           <div key={index} className="flex gap-2">

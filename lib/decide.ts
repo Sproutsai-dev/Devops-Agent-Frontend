@@ -386,6 +386,34 @@ export function learnFromRun(principal: Principal, run: Record<string, unknown>)
   return call<{ ok: boolean }>(principal, "internal/agent/learn", post({ run })).catch(() => ({ ok: false }));
 }
 
+/** A person's thumbs up or down on an answer, with an optional note. The next similar question is planned with it. */
+export function rateDecision(principal: Principal, decisionId: string, rating: "up" | "down", note = "") {
+  return call<{ ok: boolean; score: number; verdict: string }>(principal, `internal/decisions/${encodeURIComponent(decisionId)}/feedback`, post({ rating, note: note.slice(0, 2000) }));
+}
+
+export type LearningDay = { day: string; questions: number; good: number; bad: number; unjudged: number; asked_back: number; choices: number; fallbacks: number; accuracy: number | null };
+export type LearningStats = {
+  days: number;
+  questions: number;
+  good: number;
+  bad: number;
+  accuracy: number | null;
+  accuracy_last_7_days: number | null;
+  accuracy_previous_7_days: number | null;
+  signals: Record<string, number>;
+  daily: LearningDay[];
+};
+
+/** Day-by-day accuracy of answers, judged by ratings, corrections and how runs ended. */
+export function learningStats(principal: Principal, days = 14) {
+  return call<LearningStats>(principal, `internal/learning/stats?days=${Math.max(1, Math.min(90, Math.floor(days) || 14))}`);
+}
+
+/** Answers people judged wrong, newest first (admins). */
+export function learningAttention(principal: Principal, limit = 30) {
+  return call<{ turns: Record<string, unknown>[] }>(principal, `internal/learning/attention?limit=${Math.max(1, Math.min(200, Math.floor(limit) || 30))}`);
+}
+
 /** A failed run opens an investigation on its own (deduplicated on the backend). Best effort. */
 export function reportFailedRun(principal: Principal, body: { run_id: string; service: string; failure: FailureRecord }) {
   return call<{ investigations: { action: string; remediation_id?: string; title?: string }[] }>(principal, "internal/agent/triggers/run-failed", post(body)).catch(() => ({ investigations: [] }));

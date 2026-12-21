@@ -5,7 +5,7 @@
 import { CLOUD_PROVIDERS } from "../clouds";
 import { createHash } from "node:crypto";
 import { find, insert, patch } from "../db";
-import { acrDigest, acrTagInfo, acrTagNames, commandFor, errorRate, executeStep, jenkinsJobNames, liveHealth, namedService, previousRelease, probeConnector, requestJenkinsStop } from "../connectors/live";
+import { acrDigest, acrImages, acrTagInfo, acrTagNames, commandFor, imageLabel, errorRate, executeStep, jenkinsJobNames, liveHealth, namedService, previousRelease, probeConnector, requestJenkinsStop } from "../connectors/live";
 import { isWriteSshCommand } from "../machines";
 import { catalogServices, matchCatalog, pickStagingJob } from "../service-catalog";
 import { defaultLlmSettings, type LlmSettings } from "../llm/hosted";
@@ -46,7 +46,7 @@ import {
   type DecisionStep,
   type FailureRecord,
 } from "../decide";
-import { applyStandards, getStandards, imagePolicy, patchReleaseBranch, secondAdminForProd, type Standards } from "../standards";
+import { applyStandards, getStandards, imagePolicy, patchReleaseBranch, secondAdminForProd, standardParamArgs, type Standards } from "../standards";
 export type Role = "admin" | "member";
 export type Principal = {
   userId: string;
@@ -95,6 +95,8 @@ export type Run = {
   modelNote?: string;
   /** The backend decision this run came from. Every step is authorized against it. */
   decision_id?: string;
+  /** Thumbs up or down from each person who rated this answer (learning from past chats). */
+  feedback?: Record<string, { rating: "up" | "down"; note: string; at: string }>;
   chat_id?: string;
   /** A question back to the person when nothing matched or the ask was too vague. */
   ask?: { question: string; suggestions: string[] } | null;
@@ -483,8 +485,97 @@ function numberReleaseSteps(steps: Omit<Step, "id">[]): Step[] {
   return steps.map((step, index) => ({ ...step, id: index + 1 }));
 }
 
+/** Standard values from Settings go on every Jenkins build as "param.NAME"; the build passes the ones the job declares. */
+function withStandardParams(steps: Step[]): Step[] {
+  const params = standardParamArgs();
+  if (!Object.keys(params).length) return steps;
+  return steps.map((step) => (step.tool === "jenkins.build" ? { ...step, args: { ...params, ...(step.args || {}) } } : step));
+}
+
+export async function releaseParameterSteps(workflow: string, fullPrompt: string): Promise<Step[]> {
+  return withStandardParams(await releaseSteps(workflow, fullPrompt));
+}
+
+const NO_IMAGE = { digest: "", tags: [] as string[], created: "", updated: "" };
+
+/**
+ * Single-service full release:
+ * 1. find the image to release in the registry: the one tagged latest by default (see Settings > Standards).
+ *    Whatever GOLD pointed to before is ignored; it is only recorded so the release can be undone,
+ * 2. tag that digest GOLD and push it,
+ * 3. set TAG=GOLD in each prod pipeline of the service,
+ * 4. deploy each prod pipeline with GOLD, after checking GOLD still points to that digest.
+ */
+async function singleServiceReleaseSteps(prompt: string): Promise<Step[]> {
+  const catalog = matchCatalog(prompt);
+  if (!catalog?.prodJobs.length) return [holdStep("No production pipeline is registered for that service, so nothing was queued.")];
+  if (!catalog.acrRepo) return [holdStep(`${catalog.name} has no image repository in the service registry, so no image was chosen and nothing was queued.`)];
+  const repo = catalog.acrRepo;
+  const explicitTag = prompt.match(/\b(\d+\.\d+\.\d+\.\d+)\b/)?.[1] || "";
+  const namedRelease = explicitTag ? "" : prompt.match(/\b(\d+\.\d+\.\d+)\b/)?.[1] || "";
+  const namedTag = explicitTag || (namedRelease ? `release-${namedRelease}` : "");
+  const policy = imagePolicy();
+  const askedLatestTag = /(:latest\b|\blatest tag\b|\btagged latest\b)/i.test(prompt);
+  if (!namedTag && policy === "named") {
+    return [holdStep(`The image setting in Settings is "a tag named in the request": say which tag ${catalog.name} should release, for example 0.01.29.01. Nothing was queued.`)];
+  }
+  let images: Awaited<ReturnType<typeof acrImages>> = [];
+  try {
+    images = await acrImages(repo, 10);
+  } catch (err) {
+    if (!namedTag) return [holdStep(`The images of ${repo} were not read (${err instanceof Error ? err.message : "the registry did not answer"}), so nothing was queued.`)];
+  }
+  const gold = await acrTagInfo(repo, "GOLD").catch(() => ({ digest: "", updated: "" }));
+  let chosen = NO_IMAGE;
+  let how = "";
+  if (namedTag || askedLatestTag || policy === "latest") {
+    const tag = namedTag || "latest";
+    const info = await acrTagInfo(repo, tag).catch(() => ({ digest: "", updated: "" }));
+    if (!info.digest) return [holdStep(`${repo}:${tag} was not found in the registry, so nothing was queued.`)];
+    chosen = images.find((image) => image.digest === info.digest) || { digest: info.digest, tags: [tag], created: info.updated, updated: info.updated };
+    how = namedTag ? `the tag named in the request (${tag})` : "the image tagged latest";
+  } else {
+    chosen = images[0] || NO_IMAGE;
+    how = "the newest image pushed for the service";
+  }
+  if (!chosen.digest) return [holdStep(`No tagged image of ${repo} is in the registry, so nothing was queued.`)];
+  const sourceTag = namedTag || (askedLatestTag || policy === "latest" ? "latest" : imageLabel(chosen));
+  // The previous GOLD does not decide anything: the chosen image becomes GOLD. It is kept only for undo.
+  const others = images
+    .filter((image) => image.digest !== chosen.digest)
+    .slice(0, 3)
+    .map((image) => `${imageLabel(image)} (${image.created.slice(0, 10)})`)
+    .join(", ");
+  const steps: Omit<Step, "id">[] = [];
+  steps.push({
+    tool: "acr.promote_gold",
+    tier: "T1",
+    args: {
+      service: catalog.name,
+      repo,
+      digest: chosen.digest,
+      source_tag: sourceTag,
+      // Checked again at approval: the source tag must still point to this digest.
+      ...(sourceTag ? { pinned_tag: sourceTag } : {}),
+      tags: chosen.tags.join(", "),
+      pushed: chosen.created,
+      chosen_by: how,
+      previous_gold: gold.digest,
+      ...(others ? { other_images: others } : {}),
+    },
+  });
+  const passed = { service: catalog.name, TAG: "GOLD", tag: "GOLD", ...(namedRelease ? { BRANCH: `release/${namedRelease}` } : {}) };
+  for (const job of catalog.prodJobs) {
+    steps.push({ tool: "jenkins.set_tag", tier: "T1", job, args: { ...passed } });
+    // Just before the build, GOLD must point to the digest promoted in step 1.
+    steps.push({ tool: "jenkins.build", tier: "T1", job, args: { ...passed, repo, expect_digest: chosen.digest } });
+  }
+  steps.push({ tool: "obs.verify_release", tier: "T1", args: { service: catalog.name } });
+  return numberReleaseSteps(steps);
+}
+
 /** Patch releases pass the patch TAG. Full production keeps GOLD on prod jobs after the ACR scripts run. Nothing here starts Jenkins; approval still has to allow it. */
-async function releaseParameterSteps(workflow: string, fullPrompt: string): Promise<Step[]> {
+async function releaseSteps(workflow: string, fullPrompt: string): Promise<Step[]> {
   // Tags, versions, and service names come from the person's sentence only. An attached file is context, never a parameter.
   const prompt = userSentence(fullPrompt);
   if (workflow === "patch_release") {
@@ -514,8 +605,9 @@ async function releaseParameterSteps(workflow: string, fullPrompt: string): Prom
     steps.push({ tool: "obs.verify_release", tier: "T1", args: { service: catalog.name } });
     return numberReleaseSteps(steps);
   }
-  // One named service. A full production release is the branch below this, and it covers every production job.
-  if (workflow === "single_service_release" || workflow === "individual_prod_deploy") {
+  if (workflow === "single_service_release") return singleServiceReleaseSteps(prompt);
+  // One named service deployed to prod without a GOLD promotion. A full production release is the branch below this.
+  if (workflow === "individual_prod_deploy") {
     const catalog = matchCatalog(prompt);
     if (!catalog?.prodJobs.length) return [holdStep("No production pipeline is registered for that service, so nothing was queued.")];
     // A four-part image tag is used as written. A three-part release still uses release-X.Y.Z.
@@ -528,6 +620,7 @@ async function releaseParameterSteps(workflow: string, fullPrompt: string): Prom
     if (!tag && policy === "named") {
       return [holdStep(`The image policy in Settings is "named": say which tag ${catalog.name} should release, for example 0.01.29.01. Nothing was queued.`)];
     }
+    // A plain prod deploy redeploys GOLD unless a tag or latest was asked for. Promoting a new GOLD is the full release.
     const deployTag = tag || (policy === "latest" || wantsLatest ? "latest" : "GOLD");
     let pin: Record<string, string> = {};
     let warning = "";
@@ -599,7 +692,7 @@ const ADMIN_ONLY = new Set([
 async function jenkinsDeployPlan(fullPrompt: string, workflow: string) {
   const prompt = userSentence(fullPrompt);
   const service = namedService(prompt);
-  const steps = workflow === "staging" ? await stagingSteps(prompt, service) : await releaseParameterSteps(workflow, prompt);
+  const steps = workflow === "staging" ? withStandardParams(await stagingSteps(prompt, service)) : await releaseParameterSteps(workflow, prompt);
   return {
     workflow,
     agent: "release",
@@ -743,7 +836,7 @@ async function startLegacy(prompt: string, principal: Principal, origin: string,
   const adminRunsNow =
     principal.role === "admin" &&
     elevated.length > 0 &&
-    elevated.every((item) => item.tool === "vm.ssh" || item.tool === "jenkins.build" || item.tool === "jenkins.set_tag" || item.tool === "obs.verify_release");
+    elevated.every((item) => item.tool === "vm.ssh" || item.tool === "acr.promote_gold" || item.tool === "jenkins.build" || item.tool === "jenkins.set_tag" || item.tool === "obs.verify_release");
   const needsAdmin = !adminRunsNow && max !== "T0" && !RUNS_WITHOUT_ADMIN.has(intent.workflow) && intent.workflow !== "container_control" && !onTestApp;
   const needsConfirm = false;
   const run: Run = {
@@ -1253,6 +1346,18 @@ async function runOneStep(run: Run, step: Step, onProgress?: (update: { summary:
       return false;
     }
   }
+  if (step.tool === "jenkins.build" && step.args?.expect_digest && step.args?.repo && globalStore.liveWrites) {
+    // Full release: the build deploys GOLD, so GOLD must point to the digest promoted earlier in this run.
+    // In shadow mode GOLD was not moved and the build is only described, so there is nothing to check.
+    const gold = await acrDigest(step.args.repo, step.args.TAG || "GOLD").catch(() => "");
+    if (gold !== step.args.expect_digest) {
+      step.status = "failed";
+      step.summary = `Not run: ${step.args.repo}:${step.args.TAG || "GOLD"} points to ${gold.slice(0, 19) || "nothing"}…, not the ${step.args.expect_digest.slice(0, 19)}… this release promoted. Nothing was deployed.`;
+      recordStepFailure(run, step, step.summary, "");
+      emit(run.run_id, "step.finished", { id: step.id, ok: false, summary: step.summary });
+      return false;
+    }
+  }
   const now = commandFor(step);
   if (step.frozen && step.tier !== "T0" && now !== step.frozen) {
     // The step no longer builds the command that was approved: stop, never improvise.
@@ -1507,6 +1612,7 @@ async function followLoop(runId: string, principal: Principal) {
 }
 
 const LOOP_WRITES = new Set([
+  "acr.promote_gold",
   "jenkins.build",
   "jenkins.set_tag",
   "jenkins.create_job",
@@ -2280,6 +2386,14 @@ export async function reject(runId: string, principal: Principal, gateDecided = 
   await markRunTokensUsed(runId).catch(() => undefined);
   await persistRun(runId);
   return pack(runId);
+}
+
+/** Remember a person's rating on the run, so the card shows it after a reload. The backend keeps the learning. */
+export async function setRunFeedback(runId: string, userId: string, rating: "up" | "down", note: string) {
+  const run = globalStore.runs[runId];
+  if (!run) return;
+  run.feedback = { ...(run.feedback || {}), [userId]: { rating, note: note.slice(0, 2000), at: new Date().toISOString() } };
+  await persistRun(runId).catch(() => undefined);
 }
 
 export function pack(runId: string) {

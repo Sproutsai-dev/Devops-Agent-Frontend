@@ -2,8 +2,23 @@
 
 export type StandardValue = { name: string; value: string };
 
-/** Which image a single-service release deploys. gold_at_approval: the digest GOLD points to when the plan is approved. */
-export type ImagePolicy = "gold_at_approval" | "latest" | "named";
+/**
+ * Which image a single-service full release promotes to GOLD.
+ * latest: the image the `latest` tag points to (default). The previous GOLD is ignored.
+ * newest: the most recently pushed tagged image of the service in the registry.
+ * named: only a tag named in the request.
+ * Whichever is chosen, its digest is retagged GOLD, pushed, written to the prod pipeline and deployed.
+ */
+export type ImagePolicy = "newest" | "latest" | "named";
+
+const POLICIES: ImagePolicy[] = ["latest", "newest", "named"];
+
+/** Values saved before this change used gold_at_approval. They now mean the image tagged latest. */
+function normalPolicy(value: unknown): ImagePolicy {
+  const text = String(value || "");
+  if (text === "gold_at_approval" || !text) return "latest";
+  return (POLICIES as string[]).includes(text) ? (text as ImagePolicy) : "latest";
+}
 
 export type Standards = {
   patchBranch: string;
@@ -13,7 +28,7 @@ export type Standards = {
   secondAdminForProd: boolean;
 };
 
-const EMPTY: Standards = { patchBranch: "", extras: [], imagePolicy: "gold_at_approval", secondAdminForProd: false };
+const EMPTY: Standards = { patchBranch: "", extras: [], imagePolicy: "latest", secondAdminForProd: false };
 
 let current: Standards = { ...EMPTY };
 
@@ -26,13 +41,38 @@ export function getStandards(): Standards {
   return {
     patchBranch: current.patchBranch,
     extras: current.extras.map((item) => ({ ...item })),
-    imagePolicy: current.imagePolicy || "gold_at_approval",
+    imagePolicy: normalPolicy(current.imagePolicy),
     secondAdminForProd: Boolean(current.secondAdminForProd),
   };
 }
 
 export function imagePolicy(): ImagePolicy {
-  return current.imagePolicy || "gold_at_approval";
+  return normalPolicy(current.imagePolicy);
+}
+
+/**
+ * Every value added with "Add a value", read fresh each time a plan is made. Nothing in code lists them.
+ * A value whose name matches a parameter of the Jenkins job being built is passed to that build.
+ */
+export function standardValues(): StandardValue[] {
+  return current.extras.map((item) => ({ ...item }));
+}
+
+/** Standard values as step args. The "param." prefix keeps them apart from the step's own args. */
+export function standardParamArgs(): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const item of current.extras) out[`param.${item.name}`] = item.value;
+  return out;
+}
+
+/** One line for the planner, so Claude reads the saved values instead of a list written in code. */
+export function standardsBrief() {
+  const lines = [
+    current.patchBranch ? `patch release branch = ${current.patchBranch}` : "",
+    `single-service release image = ${normalPolicy(current.imagePolicy)}`,
+    ...current.extras.map((item) => `${item.name} = ${item.value}`),
+  ].filter(Boolean);
+  return lines.length ? `Standard values saved by an admin in Settings (use these, do not guess them): ${lines.join("; ")}.` : "";
 }
 
 export function secondAdminForProd() {
@@ -64,9 +104,10 @@ export function applyStandards(input: { patchBranch?: unknown; extras?: unknown;
     extras.push({ name, value });
     if (extras.length >= 12) break;
   }
-  const policy = String(input.imagePolicy ?? current.imagePolicy ?? "gold_at_approval");
-  if (!["gold_at_approval", "latest", "named"].includes(policy)) return { error: "The image policy must be gold_at_approval, latest or named." };
+  const asked = String(input.imagePolicy ?? current.imagePolicy ?? "latest");
+  if (![...POLICIES, "gold_at_approval"].includes(asked)) return { error: "The image policy must be latest, newest or named." };
+  const policy = normalPolicy(asked);
   const second = input.secondAdminForProd === undefined ? Boolean(current.secondAdminForProd) : Boolean(input.secondAdminForProd);
-  current = { patchBranch: branch, extras, imagePolicy: policy as ImagePolicy, secondAdminForProd: second };
+  current = { patchBranch: branch, extras, imagePolicy: policy, secondAdminForProd: second };
   return { standards: getStandards() };
 }

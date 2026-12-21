@@ -3,7 +3,7 @@
 import type { AwsInventory } from "@/lib/decide";
 
 import { createElement, useEffect, useMemo, useState } from "react";
-import { Cpu, Database, Search, Server } from "lucide-react";
+import { Cpu, Database, Laptop, Search, Server } from "lucide-react";
 import { api } from "@/lib/core";
 import {
   EmptyState,
@@ -71,6 +71,14 @@ type FleetMachine = {
     online: boolean;
     lastSeen: string;
   };
+  alsoOnTailnet?: {
+    name: string;
+    dns: string;
+    ip: string;
+    os: string;
+    online: boolean;
+    lastSeen: string;
+  }[];
 };
 type TailState =
   | "running"
@@ -84,6 +92,7 @@ const norm = (value: string) => value.toLowerCase().replace(/[^a-z0-9]/g, "");
 
 function roleIcon(role: string, tags: string[]) {
   const all = `${role} ${tags.join(" ")}`;
+  if (role === "device") return Laptop;
   if (/db|database|mongo/i.test(all)) return Database;
   if (/dgx|spark|gpu/i.test(all)) return Cpu;
   if (/elastic|search|windows/i.test(all)) return Search;
@@ -113,7 +122,7 @@ export default function FleetPage() {
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState("");
   const [filter, setFilter] = useState<
-    "all" | "prod" | "test" | "missing" | "new"
+    "all" | "servers" | "devices" | "prod" | "test" | "missing" | "new"
   >("all");
   const [peerFilter, setPeerFilter] = useState<"online" | "all">("online");
 
@@ -174,8 +183,13 @@ export default function FleetPage() {
   const running = tail?.state === "running" || (tail?.ok && !tail.state);
   const missing = fleet.filter((m) => m.keyState === "missing");
   const discovered = fleet.filter((m) => !m.configured);
+  const isDevice = (m: FleetMachine) => m.role === "device";
   const shownFleet = fleet.filter((m) =>
-    filter === "prod"
+    filter === "servers"
+      ? !isDevice(m)
+      : filter === "devices"
+        ? isDevice(m)
+        : filter === "prod"
       ? /prod/i.test(m.env)
       : filter === "test"
         ? /test|stag/i.test(m.env)
@@ -281,6 +295,16 @@ export default function FleetPage() {
                 onChange={setFilter}
                 options={[
                   { value: "all", label: "All", count: fleet.length },
+                  {
+                    value: "servers",
+                    label: "Servers",
+                    count: fleet.filter((m) => !isDevice(m)).length,
+                  },
+                  {
+                    value: "devices",
+                    label: "Devices",
+                    count: fleet.filter(isDevice).length,
+                  },
                   {
                     value: "prod",
                     label: "Prod",
@@ -664,6 +688,7 @@ const SLAB_COLOR: Record<string, string> = {
 
 function rackGroup(machine: FleetMachine) {
   if (machine.azure) return "Azure";
+  if (machine.role === "device") return "Devices";
   if (/dgx|spark|gpu/i.test(`${machine.role} ${machine.id}`)) return "GPU";
   if (/elastic|windows|es-node/i.test(`${machine.role} ${machine.id}`))
     return "Elastic";
@@ -684,7 +709,7 @@ function Rack({
   onActive: (id: string) => void;
   loading: boolean;
 }) {
-  const groups = ["Azure", "GPU", "Elastic", "Tailnet"]
+  const groups = ["Azure", "GPU", "Elastic", "Tailnet", "Devices"]
     .map((name) => ({
       name,
       items: machines.filter((m) => rackGroup(m) === name),
@@ -849,6 +874,12 @@ function RegisterRow({
             ) : null}
           </div>
         ) : null}
+        {(machine.alsoOnTailnet || []).map((node) => (
+          <div key={node.ip} title={`${node.name} · same box`}>
+            {node.name} <span className="font-mono text-[12px]">{node.ip}</span>
+            {running ? <span> · {node.online ? "online" : "offline"}</span> : null}
+          </div>
+        ))}
         {!vm && !net ? <span>config only</span> : null}
       </td>
       <td className="py-3 pr-4">
@@ -866,6 +897,11 @@ function RegisterRow({
         <Pill
           tone={lamp === "ok" ? "ok" : lamp === "warn" ? "warn" : "muted"}
           dot
+          title={
+            !vm && net && !running
+              ? "Tailscale is not connected on this Mac, so this machine's live state cannot be read. Connect Tailscale and reload."
+              : undefined
+          }
         >
           {vm
             ? vm.power || "unknown"
@@ -874,7 +910,7 @@ function RegisterRow({
                 ? net.online
                   ? "online"
                   : "offline"
-                : "unknown"
+                : "Tailscale off here"
               : "unknown"}
         </Pill>
       </td>

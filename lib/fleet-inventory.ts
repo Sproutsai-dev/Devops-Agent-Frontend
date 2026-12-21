@@ -21,6 +21,8 @@ export type FleetMachine = {
   keyState: KeyState;
   azure?: { name: string; group: string; size: string; power: string; privateIp: string; publicIp: string; location: string; os: string };
   tailnet?: { name: string; dns: string; ip: string; os: string; online: boolean; lastSeen: string };
+  /** More tailnet nodes on the same box, from tailnet_aliases in config. */
+  alsoOnTailnet?: { name: string; dns: string; ip: string; os: string; online: boolean; lastSeen: string }[];
 };
 
 export type FleetInventory = {
@@ -93,7 +95,7 @@ function infer(name: string): { env: string; role: string; product: string } {
   return { env, role, product };
 }
 
-/** Personal devices on the tailnet are not servers: Windows and Mac desktops, WSL shells. */
+/** Personal devices on the tailnet are not servers: Windows and Mac desktops, WSL shells. They are listed, but as devices. */
 function isServerPeer(peer: TailnetMachine) {
   if (peer.self) return false;
   if (!/linux/i.test(peer.os)) return false;
@@ -134,11 +136,20 @@ async function build(): Promise<FleetInventory> {
     result.push({ id: vm.name, sources: ["azure"], configured: false, ...guess, tags: [], pem: "", keyState: "not_mapped", azure: vm });
   }
 
-  // Tailnet peers: attach by configured address, alias or Azure name. A new Linux server is added; desktops are not.
+  // Tailnet peers: attach by configured address, alias or Azure name. Anything else is added, servers and devices alike.
   const claimedHosts = new Set<string>();
   for (const peer of tail.machines) {
     if (peer.self) continue;
     const candidates = [peer.name, peer.dns.split(".")[0]];
+    const node = { name: peer.name, dns: peer.dns, ip: peer.ip || "", os: peer.os, online: peer.online, lastSeen: peer.lastSeen || "" };
+    // A configured alias is the same box: list it under that machine, not as a machine of its own.
+    const owner = config.findIndex((entry) => (entry.tailnet_aliases || []).some((alias) => candidates.some((name) => flat(name) === flat(alias))));
+    if (owner >= 0) {
+      const home = result[owner];
+      home.alsoOnTailnet = [...(home.alsoOnTailnet || []), node];
+      if (!home.sources.includes("tailscale")) home.sources.push("tailscale");
+      continue;
+    }
     const index = config.findIndex((entry) => matchesConfig(entry, candidates, [peer.ip || ""]));
     let target: FleetMachine | undefined = index >= 0 ? result[index] : undefined;
     if (!target) target = result.find((item) => item.azure && candidates.some((name) => flat(name) === flat(item.azure!.name)));
@@ -150,8 +161,8 @@ async function build(): Promise<FleetInventory> {
       claimedHosts.add(peer.name.toLowerCase());
       continue;
     }
-    if (!isServerPeer(peer)) continue;
-    const guess = infer(peer.name);
+    // Every tailnet node is listed, so the register matches the Tailscale app. Laptops and desktops are marked as devices.
+    const guess = isServerPeer(peer) ? infer(peer.name) : { env: "", role: "device", product: "" };
     result.push({
       id: peer.name,
       sources: ["tailscale"],

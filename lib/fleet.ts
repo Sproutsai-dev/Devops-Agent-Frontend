@@ -1,38 +1,15 @@
-import { execFile } from "node:child_process";
 import { readdirSync } from "node:fs";
 import { resolve } from "node:path";
-import { promisify } from "node:util";
 import { formatEdgeEvidence, latestEdgeReport, listEdgeHosts, queueEdgeJob } from "./edge-agent";
-
-const exec = promisify(execFile);
+import { tailscale, tailscaleStatus } from "./tailscale-cli";
 
 export type Machine = { name: string; os: string; online: boolean; dns: string; self: boolean; ip?: string; lastSeen?: string };
 export type TailscaleState = "running" | "stopped" | "needs_login" | "starting" | "not_installed" | "error";
 
 type TailscalePeer = { HostName?: string; DNSName?: string; OS?: string; Online?: boolean; TailscaleIPs?: string[]; LastSeen?: string };
 
-// A GUI-started Node process often has no /usr/local/bin on PATH, so the usual install places are tried too.
-const TAILSCALE_BINS = ["tailscale", "/usr/local/bin/tailscale", "/opt/homebrew/bin/tailscale", "/Applications/Tailscale.app/Contents/MacOS/Tailscale"];
-
-async function tailscaleStatus(): Promise<{ stdout: string; bin: string } | { error: "not_installed" | "error"; message: string }> {
-  let last = "";
-  for (const bin of TAILSCALE_BINS) {
-    try {
-      const { stdout } = await exec(bin, ["status", "--json"], { timeout: 8000 });
-      return { stdout, bin };
-    } catch (err) {
-      const e = err as NodeJS.ErrnoException & { stdout?: string; stderr?: string };
-      if (e.code === "ENOENT") continue;
-      // `status` exits non-zero when stopped or signed out but still prints JSON.
-      if (e.stdout && e.stdout.trim().startsWith("{")) return { stdout: e.stdout, bin };
-      last = (e.stderr || e.message || "").trim().split("\n")[0];
-    }
-  }
-  return last ? { error: "error", message: last } : { error: "not_installed", message: "" };
-}
-
 /** Machines on the tailnet. The address used to call a sub-agent stays off the page. */
-export async function listMachines(): Promise<{ ok: boolean; state: TailscaleState; detail: string; machines: Machine[] }> {
+export async function listMachines(): Promise<{ ok: boolean; state: TailscaleState; detail: string; machines: Machine[]; cli?: string }> {
   const status = await tailscaleStatus();
   if ("error" in status) {
     return status.error === "not_installed"
@@ -75,7 +52,7 @@ export async function listMachines(): Promise<{ ok: boolean; state: TailscaleSta
           : state === "starting"
             ? "Tailscale is still starting on this Mac. Reload in a few seconds."
             : `Tailscale reports state "${backend || "unknown"}". ${(data.Health || []).join(" ")}`.trim();
-  return { ok: live, state, detail, machines };
+  return { ok: live, state, detail, machines, cli: status.bin };
 }
 
 export function pemFolder() {
@@ -95,7 +72,7 @@ const ACTIONS = new Set(["ping", "hostname", "docker_ps", "service_status", "hea
 /** One ping, so Check reports a live round trip when Tailscale can reach the machine. */
 async function tailscalePing(name: string) {
   try {
-    const { stdout } = await exec("tailscale", ["ping", "--c", "1", "--timeout", "3s", name], { timeout: 6000 });
+    const { stdout } = await tailscale(["ping", "--c", "1", "--timeout", "3s", name], 6000);
     const line = stdout.split("\n").map((item) => item.trim()).find(Boolean) || "";
     const timing = line.match(/in ([\d.]+ ?ms)/i);
     return timing ? `Reachable on Tailscale in ${timing[1].replace(" ", "")}.` : "Reachable on Tailscale.";

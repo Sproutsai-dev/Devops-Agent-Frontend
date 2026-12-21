@@ -4,6 +4,7 @@ import { classifyIntent, userSentence, type RequestScope } from "./intent";
 import { llmComplete, type ChatMessage, type LlmSettings } from "./llm/hosted";
 import { isAllowedSshCommand, loadMachines, selectMachine } from "./machines";
 import { catalogServices, pickJobForQuestion, STAGING_PIPELINES } from "./service-catalog";
+import { standardsBrief } from "./standards";
 
 type PlannedStep = {
   id: number;
@@ -368,6 +369,7 @@ function planningContext(prompt: string, jenkinsBrief: string, azureBrief = "", 
     `Services: ${services || "none"}.`,
     jenkinsBrief,
     azureBrief,
+    standardsBrief(),
     `Question: ${prompt.slice(0, 14000)}`,
   ].filter(Boolean).join("\n");
 }

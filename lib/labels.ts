@@ -4,6 +4,7 @@ export const STEP_LABELS: Record<string, string> = {
   "jenkins.build": "Deploy the service",
   "plan.hold": "Stop before deploying",
   "jenkins.set_tag": "Set the deploy tag in Jenkins",
+  "acr.promote_gold": "Tag the chosen image GOLD and push it",
   "jenkins.create_job": "Create the Jenkins job",
   "obs.verify_release": "Check the service after the deploy",
   "obs.service_health": "Read live service health",

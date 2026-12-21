@@ -103,7 +103,9 @@ function answeredHere(joined: string): boolean {
     head === "files" ||
     head === "approvals" ||
     head === "fleet" ||
-    head === "reports"
+    head === "reports" ||
+    // Learning from past chats: ratings and accuracy, answered through the decision service with the console token.
+    head === "learning"
   );
 }
 
@@ -745,6 +747,47 @@ async function handle(request: Request, ctx: { params: Promise<{ path: string[] 
       if (msg === "missing run") return jsonError(msg, 404);
       if (msg === "already decided") return jsonError(msg, 409);
       return jsonError(msg, 403);
+    }
+  }
+
+  const feedbackMatch = joined.match(/^runs\/([^/]+)\/feedback$/);
+  if (feedbackMatch && request.method === "POST") {
+    // Thumbs up or down on an answer. Only someone who can see the run may rate it; the backend allows the asker or an admin.
+    const { loadRun, setRunFeedback } = await import("../../../../lib/engine/runtime");
+    await loadRun(feedbackMatch[1]);
+    const run = globalStore.runs[feedbackMatch[1]];
+    if (!canAccessRun(run, principal)) return jsonError("not found", 404);
+    if (!run.decision_id) return jsonError("This answer was not planned by the decision service, so it cannot be rated.", 409);
+    const body = (await request.json().catch(() => ({}))) as { rating?: string; note?: string };
+    if (body.rating !== "up" && body.rating !== "down") return jsonError("rating must be up or down", 400);
+    const { rateDecision, BackendUnavailable } = await import("../../../../lib/decide");
+    try {
+      const saved = await rateDecision(principal, run.decision_id, body.rating, String(body.note || ""));
+      await setRunFeedback(run.run_id, principal.userId, body.rating, String(body.note || ""));
+      return Response.json(saved, { headers: NO_STORE });
+    } catch (err) {
+      if (err instanceof BackendUnavailable) return jsonError("The decision service is not answering. Try again in a minute.", 503);
+      const status = (err as { status?: number }).status || 400;
+      return jsonError(err instanceof Error ? err.message : String(err), status);
+    }
+  }
+
+  if (joined === "learning/stats" && request.method === "GET") {
+    const { learningStats, BackendUnavailable } = await import("../../../../lib/decide");
+    try {
+      return Response.json(await learningStats(principal, Number(url.searchParams.get("days") || 14)), { headers: NO_STORE });
+    } catch (err) {
+      return jsonError(err instanceof BackendUnavailable ? "The decision service is not answering." : err instanceof Error ? err.message : String(err), err instanceof BackendUnavailable ? 503 : 400);
+    }
+  }
+
+  if (joined === "learning/attention" && request.method === "GET") {
+    if (principal.role !== "admin") return jsonError("admins only", 403);
+    const { learningAttention, BackendUnavailable } = await import("../../../../lib/decide");
+    try {
+      return Response.json(await learningAttention(principal, Number(url.searchParams.get("limit") || 30)), { headers: NO_STORE });
+    } catch (err) {
+      return jsonError(err instanceof BackendUnavailable ? "The decision service is not answering." : err instanceof Error ? err.message : String(err), err instanceof BackendUnavailable ? 503 : 400);
     }
   }
 

@@ -1045,7 +1045,20 @@ function jenkinsParameterBody(
       body.set(parameter.name, value);
     }
   }
-  // Patch releases pass the patch TAG. Full production passes GOLD. They replace the job default.
+  // Standard values from Settings ride on the step as "param.NAME". Any one whose NAME the job declares is passed,
+  // so a value added in Settings reaches the pipeline without a code change. Undeclared names are left out.
+  const declared = new Map<string, string>();
+  for (const property of properties || []) {
+    for (const parameter of property.parameterDefinitions || []) {
+      if (parameter.name) declared.set(parameter.name.toLowerCase(), parameter.name);
+    }
+  }
+  for (const [key, value] of Object.entries(overrides || {})) {
+    if (!key.startsWith("param.") || !value) continue;
+    const name = declared.get(key.slice(6).trim().toLowerCase());
+    if (name) body.set(name, value);
+  }
+  // Patch releases pass the patch TAG. Full production passes GOLD. They replace the job default and any standard value.
   const tag = overrides?.TAG || "";
   const branch = overrides?.BRANCH || "";
   if (tag) body.set("TAG", tag);
@@ -1730,6 +1743,71 @@ export async function acrDigest(repo: string, tag: string) {
   return (await acrTagInfo(repo, tag)).digest;
 }
 
+export type AcrImage = { digest: string; tags: string[]; created: string; updated: string };
+
+/**
+ * Images of one repository, newest push first. Read-only.
+ * Uses `az acr manifest list-metadata`, and the older `az acr repository show-manifests` when that is missing.
+ * Untagged manifests (dangling layers, platform children) are left out: a release always starts from a tagged push.
+ */
+export async function acrImages(repo: string, top = 10): Promise<AcrImage[]> {
+  const registry = (await envOrVault("AZURE_ACR_NAME")).replace(/[^A-Za-z0-9.-]/g, "");
+  const name = repo.replace(/[^A-Za-z0-9._/-]/g, "");
+  if (!registry) throw new Error("The container registry name is not set, so images were not read.");
+  if (!name) throw new Error("No image repository was named, so images were not read.");
+  let stdout = await azOutput(["acr", "manifest", "list-metadata", "-r", registry, "-n", name, "--orderby", "time_desc", "--top", "50", "-o", "json"], 45000);
+  if (!stdout.trim().startsWith("[")) {
+    stdout = await azOutput(["acr", "repository", "show-manifests", "-n", registry, "--repository", name, "--orderby", "time_desc", "--top", "50", "-o", "json"], 45000);
+  }
+  if (!stdout.trim().startsWith("[")) throw new Error(`Images of ${name} were not read from ${registry}. The signed-in Azure account did not return them.`);
+  let rows: { digest?: string; tags?: string[] | null; createdTime?: string; lastUpdateTime?: string; timestamp?: string }[] = [];
+  try {
+    rows = JSON.parse(stdout);
+  } catch {
+    throw new Error(`Images of ${name} were not read from ${registry}.`);
+  }
+  const images = rows
+    .map((row) => ({
+      digest: row.digest || "",
+      tags: (row.tags || []).filter((tag) => typeof tag === "string"),
+      created: row.createdTime || row.timestamp || row.lastUpdateTime || "",
+      updated: row.lastUpdateTime || row.timestamp || row.createdTime || "",
+    }))
+    .filter((image) => /^sha256:[a-f0-9]{64}$/.test(image.digest) && image.tags.length);
+  // Retagging GOLD moves lastUpdateTime, so the push time (createdTime) decides which image is newest.
+  images.sort((a, b) => (Date.parse(b.created) || 0) - (Date.parse(a.created) || 0));
+  return images.slice(0, Math.max(1, top));
+}
+
+/** The tag a person would recognise for an image: a version tag before latest, never GOLD. */
+export function imageLabel(image: { tags: string[] }) {
+  const named = image.tags.filter((tag) => tag !== "GOLD");
+  return named.find((tag) => /\d+\.\d+/.test(tag)) || named.find((tag) => tag !== "latest") || named[0] || "";
+}
+
+/**
+ * Tag one digest as GOLD and push it, inside the registry (`az acr import --force`, no docker pull).
+ * The source is the digest itself, so a tag that moves meanwhile cannot change what becomes GOLD.
+ */
+async function acrPromoteGold(args: Record<string, string>, live: boolean) {
+  const registry = (await envOrVault("AZURE_ACR_NAME")).replace(/[^A-Za-z0-9.-]/g, "");
+  const repo = (args.repo || "").replace(/[^A-Za-z0-9._/-]/g, "");
+  const digest = args.digest || "";
+  const label = args.source_tag ? `${repo}:${args.source_tag}` : repo;
+  if (!registry) return { ok: false, summary: "The container registry name is not set, so GOLD was not changed." };
+  if (!repo || !/^sha256:[a-f0-9]{64}$/.test(digest)) return { ok: false, summary: "The image digest was not valid, so GOLD was not changed." };
+  const before = await acrTagInfo(repo, "GOLD").catch(() => ({ digest: "", updated: "" }));
+  if (before.digest === digest) return { ok: true, summary: `${repo}:GOLD already points to ${label} (${digest.slice(0, 19)}…). Nothing to push.` };
+  const command = ["acr", "import", "-n", registry, "--source", `${registry}.azurecr.io/${repo}@${digest}`, "--image", `${repo}:GOLD`, "--force"];
+  if (!live) return { ok: true, summary: `Shadow: would tag ${label} (${digest.slice(0, 19)}…) as ${repo}:GOLD and push it (az ${command.join(" ")}).` };
+  const ran = await azRun(command, 300000);
+  if (!ran.ok) return { ok: false, summary: `${repo}:GOLD was not pushed: ${(ran.stderr || "az acr import failed").trim().slice(0, 300)}` };
+  const after = await acrTagInfo(repo, "GOLD").catch(() => ({ digest: "", updated: "" }));
+  if (after.digest !== digest) return { ok: false, summary: `${repo}:GOLD reads ${after.digest.slice(0, 19) || "nothing"}… after the push, not ${digest.slice(0, 19)}…, so the release stopped.` };
+  const was = before.digest ? ` It was ${before.digest.slice(0, 19)}… before.` : "";
+  return { ok: true, summary: `Tagged ${label} (${digest.slice(0, 19)}…) as ${repo}:GOLD and pushed it to ${registry}.${was}` };
+}
+
 const azureBriefCache = { at: 0, text: "" };
 
 /** Groups, machines, and registries the signed-in Azure account can see. Claude copies a group from this list. */
@@ -2041,6 +2119,9 @@ export async function executeStep(
     }
     if (step.tool === "jenkins.build") {
       return jenkinsBuild(step.job || "", liveWrites && write, onProgress, step.args);
+    }
+    if (step.tool === "acr.promote_gold") {
+      return acrPromoteGold(step.args || {}, liveWrites);
     }
     if (step.tool === "jenkins.set_tag") {
       if (!liveWrites && write) return { ok: true, summary: `Shadow: would set TAG=${step.args?.TAG || step.args?.tag || ""} on ${step.job}` };
@@ -2362,8 +2443,14 @@ export type HealthTile = {
   cpu_trace?: number[];
 };
 
-/** Jenkins registry names from ops-agents config/services.yaml. Shown until Prometheus answers. */
-const REGISTRY: { name: string; full_release: boolean }[] = [
+/** Service names from config/services.yaml, read each time. A service added there shows up without a code change. */
+function registryServices(): { name: string; full_release: boolean }[] {
+  const listed = catalogServices().map((svc) => ({ name: svc.name, full_release: svc.fullRelease }));
+  return listed.length ? listed : FALLBACK_REGISTRY;
+}
+
+/** Used only when services.yaml cannot be read. */
+const FALLBACK_REGISTRY: { name: string; full_release: boolean }[] = [
   { name: "sptsbackend", full_release: true },
   { name: "sprouts-frontend", full_release: true },
   { name: "llm-gateway", full_release: true },
@@ -2390,7 +2477,7 @@ const REGISTRY: { name: string; full_release: boolean }[] = [
 const discovered = new Set<string>();
 
 export function registryHealth(): HealthTile[] {
-  return REGISTRY.map((svc) => ({
+  return registryServices().map((svc) => ({
     name: svc.name,
     status: "unmonitored",
     error_rate: -1,
@@ -2402,7 +2489,7 @@ export function registryHealth(): HealthTile[] {
 /** A service the text actually names. Empty when the text is not about one service. */
 export function mentionedService(prompt: string): string | null {
   const text = prompt.toLowerCase();
-  const names = [...REGISTRY.map((svc) => svc.name), ...discovered].sort((a, b) => b.length - a.length);
+  const names = [...registryServices().map((svc) => svc.name), ...discovered].sort((a, b) => b.length - a.length);
   const hit = names.find((name) => text.includes(name.toLowerCase()));
   if (hit) return hit;
   if (text.includes("resume")) return "resume_match";
@@ -2417,7 +2504,7 @@ export function namedService(prompt: string) {
   const catalog = matchCatalog(prompt);
   if (catalog) return catalog.name;
   const text = prompt.toLowerCase();
-  const names = [...REGISTRY.map((svc) => svc.name), ...discovered].sort((a, b) => b.length - a.length);
+  const names = [...registryServices().map((svc) => svc.name), ...discovered].sort((a, b) => b.length - a.length);
   const hit = names.find((name) => text.includes(name.toLowerCase()));
   if (hit) return hit;
   if (text.includes("resume")) return "resume_match";
@@ -2434,6 +2521,8 @@ export function commandFor(step: { tool: string; job?: string; args?: Record<str
   switch (step.tool) {
     case "release.branch":
       return "read the patch release branch from the registry. No build is started.";
+    case "acr.promote_gold":
+      return `az acr import --source ${step.args?.repo || ""}@${step.args?.digest || ""} --image ${step.args?.repo || ""}:GOLD --force (tag ${step.args?.source_tag || "the chosen image"} as GOLD and push)`;
     case "obs.service_health":
       return `prometheus query up{job="${service}"}`;
     case "logs.search": {
@@ -3108,7 +3197,7 @@ export async function liveHealth(instance = "") {
 async function liveHealthUncached(
   instance = "",
 ): Promise<{ services: HealthTile[]; source: "prometheus" | "registry"; checked_at: string; detail: string }> {
-  const known = new Map(REGISTRY.map((svc) => [svc.name, svc.full_release]));
+  const known = new Map(registryServices().map((svc) => [svc.name, svc.full_release]));
   const wanted = safeInstance(instance);
   const checked_at = new Date().toISOString();
   const usable = (name: string) => SERVICE_NAME.test(name) && !SKIP_CONTAINERS.has(name);

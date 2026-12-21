@@ -3,6 +3,7 @@
 import { PlanCard } from "@/components/cards/plan-card";
 import { ChoiceCard } from "@/components/chat/choice-card";
 import { AskCard, sendMoreContext } from "@/components/chat/ask-card";
+import { AnswerFeedback } from "@/components/chat/answer-feedback";
 import { isMachineDump, parseApiFinding, stripRichMarker } from "@/lib/report-text";
 import { Markdown } from "@/components/chat/markdown";
 import { consumerUseChip } from "@/lib/labels";
@@ -28,6 +29,9 @@ type Run = {
   /** "Explain X and then deploy Y": the order, offered as its own plan. */
   next_order?: string;
   failure?: { step_id: number; tool: string; system: string; target: string; error_class: string; message: string };
+  /** The backend decision behind this answer; only those answers can be rated. */
+  decision_id?: string;
+  feedback?: Record<string, { rating: "up" | "down"; note: string; at: string }>;
 };
 
 export function AssistantCard({
@@ -196,6 +200,9 @@ export function AssistantCard({
           </ul>
         </details>
       )}
+      {run?.decision_id && run.run_id && state !== "running" && state !== "awaiting_choice" && !run.ask?.question ? (
+        <AnswerFeedback runId={run.run_id} feedback={run.feedback} />
+      ) : null}
       {!conversational && state !== "running" && <p className="mt-4 mb-2 text-[11px] tracking-wide text-[var(--quiet)]">TRY A PROMPT</p>}
       {!conversational && state !== "running" && <div className="flex flex-wrap gap-2">
         {followUps.map((p) => (

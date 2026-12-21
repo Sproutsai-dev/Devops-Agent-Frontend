@@ -261,9 +261,11 @@ export function classifyIntent(prompt: string): RequestScope {
       allowedTools:
         askedRelease === "staging"
           ? ["jenkins.build", "obs.verify_release"]
-          : askedRelease === "patch_release" || askedRelease === "full_production_release"
-            ? ["plan.hold", "jenkins.set_tag", "jenkins.build", "obs.verify_release"]
-            : ["plan.hold"],
+          : askedRelease === "single_service_release"
+            ? ["plan.hold", "acr.promote_gold", "jenkins.set_tag", "jenkins.build", "obs.verify_release"]
+            : askedRelease === "patch_release" || askedRelease === "full_production_release" || askedRelease === "individual_prod_deploy"
+              ? ["plan.hold", "jenkins.set_tag", "jenkins.build", "obs.verify_release"]
+              : ["plan.hold"],
       forbiddenWorkflows: ["ssh_connect", "prometheus_investigation"],
     };
   }

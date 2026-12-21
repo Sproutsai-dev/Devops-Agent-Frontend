@@ -38,10 +38,11 @@ await check("prod deploy without a tag asks which tag", async () => {
 await check("answering the tag choice plans the production job only", async () => {
   const open = Object.values(globalStore.runs).find((run) => run.chat_id === chat("chat-a") && run.choice);
   const packed = await answerChoice(admin, chat("chat-a"), open.choice.choice_id, "o1", "");
-  assert.ok(["running", "succeeded", "failed"].includes(packed.run.state), packed.run.state);
+  // Every write waits for an admin's approval, an admin's own too (DECIDE_ADMIN_WRITES_NEED_APPROVAL=off runs it at once).
+  assert.ok(["awaiting_approval", "running", "succeeded", "failed"].includes(packed.run.state), packed.run.state);
   const jobs = packed.run.plan.steps.map((s) => s.job).filter(Boolean);
   assert.deepEqual([...new Set(jobs)], ["production/SproutsBackend-Prod-Deploy"]);
-  assert.ok(packed.run.confidence.some((line) => line.startsWith("jenkins_job: production/SproutsBackend-Prod-Deploy (100")));
+  assert.ok(packed.run.confidence.some((line) => /^jenkins[ _]job: production\/SproutsBackend-Prod-Deploy \((confidence )?100/.test(line)));
 });
 
 await check("a member's production deploy waits for an admin", async () => {
@@ -60,10 +61,13 @@ await check("an admin approves the member's run on the backend gate, then it run
   assert.ok(["approved", "failed", "succeeded"].includes(gate.state), gate.state);
 });
 
-await check("an admin's staging deploy runs at once", async () => {
+await check("an admin's staging deploy waits for approval like any write, then runs once approved", async () => {
   const packed = await startPrompt("deploy sprouts backend to staging", admin, "", chat("chat-c"), `t3-${tag}`);
-  assert.ok(packed.run.state !== "awaiting_approval");
   assert.equal(packed.run.plan.steps[0].job, "software-stack-pipelines/SproutsBackend-Dev-Deploy");
+  if (packed.run.state === "awaiting_approval") {
+    const done = await approve(packed.run.run_id, admin, packed.run.plan.hash, "");
+    assert.ok(done.run.state !== "awaiting_approval", done.run.state);
+  }
 });
 
 await check("a failed step records what failed, where, and why", async () => {

@@ -1,10 +1,8 @@
-import { execFile, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { readFileSync, readdirSync } from "node:fs";
 import { resolve } from "node:path";
-import { promisify } from "node:util";
 import { Client } from "ssh2";
-
-const exec = promisify(execFile);
+import { tailscale } from "./tailscale-cli";
 
 export type Machine = {
   id: string;
@@ -14,6 +12,8 @@ export type Machine = {
   role: string;
   tags: string[];
   host_hints: string[];
+  /** Other tailnet nodes on the same box (the Elasticsearch side of a Windows node). Shown in the Fleet, never used to pick an SSH address. */
+  tailnet_aliases?: string[];
   user?: string;
   host?: string;
   /** No PEM by design: reached over Tailscale SSH (or a password for the Windows nodes). */
@@ -144,14 +144,14 @@ function windowsPassword() {
 /** Start Tailscale when this Mac is logged out of the tailnet. Empty means it is up. */
 export async function ensureTailscale() {
   try {
-    const { stdout } = await exec("tailscale", ["status", "--json"], { timeout: 5000 });
+    const { stdout } = await tailscale(["status", "--json"], 5000);
     const data = JSON.parse(stdout) as { BackendState?: string };
     if (data.BackendState === "Running") return "";
   } catch {
     // Status failed. Try to bring the tailnet up below.
   }
   try {
-    await exec("tailscale", ["up", "--timeout=20s"], { timeout: 25000 });
+    await tailscale(["up", "--timeout=20s"], 25000);
     return "";
   } catch {
     return "Tailscale is not running on this Mac, so the sign-in did not start.";
@@ -161,7 +161,7 @@ export async function ensureTailscale() {
 /** Live Tailscale address for a DGX or Windows node. Empty when that peer is offline. */
 export async function fleetTailscaleHost(machine: Machine) {
   try {
-    const { stdout } = await exec("tailscale", ["status", "--json"], { timeout: 5000 });
+    const { stdout } = await tailscale(["status", "--json"], 5000);
     const data = JSON.parse(stdout) as { Peer?: Record<string, TailscalePeer & { Online?: boolean }> };
     const hints = (machine.host_hints || []).map((hint) => hint.toLowerCase());
     const peer = Object.values(data.Peer || {}).find((item) => {
@@ -229,7 +229,7 @@ function sshWithPassword(host: string, user: string, password: string, command: 
 async function tailscaleHost(hints: string[]) {
   if (!hints.length) return "";
   try {
-    const { stdout } = await exec("tailscale", ["status", "--json"], { timeout: 4000 });
+    const { stdout } = await tailscale(["status", "--json"], 4000);
     const data = JSON.parse(stdout) as { Self?: TailscalePeer; Peer?: Record<string, TailscalePeer> };
     const peers = [data.Self, ...Object.values(data.Peer || {})].filter(Boolean) as TailscalePeer[];
     // Longer hints win, so sprouts-prod-app-server is not replaced by a shorter name.
@@ -288,7 +288,7 @@ export async function machineDirectory(): Promise<FleetHost[]> {
   let peers: TailscalePeer[] = [];
   let selfOffline = false;
   try {
-    const { stdout } = await exec("tailscale", ["status", "--json"], { timeout: 4000 });
+    const { stdout } = await tailscale(["status", "--json"], 4000);
     const data = JSON.parse(stdout) as { BackendState?: string; Self?: TailscalePeer; Peer?: Record<string, TailscalePeer> };
     selfOffline = data.BackendState === "Stopped";
     peers = [data.Self, ...Object.values(data.Peer || {})].filter(Boolean) as TailscalePeer[];
