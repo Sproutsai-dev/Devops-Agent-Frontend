@@ -1,4 +1,5 @@
 import { Fragment, type ReactNode } from "react";
+import { CodeBlock, DiffBlock } from "@/components/chat/code-block";
 
 /*
  * One renderer for every written answer. It understands the markdown Claude writes
@@ -76,23 +77,42 @@ const cells = (line: string) =>
 const isDivider = (line: string) => /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(line);
 const LIST = /^(\s*)([-*+•]|\d+[.)])\s+(.*)$/;
 
+const FENCE = /^(\s*)(`{3,})([^`\s]*)[^`]*$/;
+/** A block ends with at least as many backticks as it started with. */
+const fenceEnd = (open: RegExpMatchArray) => new RegExp(`^\\s*\`{${open[2].length},}\\s*$`);
+
 export function parseBlocks(source: string): Block[] {
-  const lines = decodeEntities(source).replace(/\r\n?/g, "\n").split("\n");
+  // A text that was escaped as a whole has no plain < or > left. Only then the code in it is decoded too; otherwise an
+  // &amp; in a script is part of the script and stays.
+  const escaped = /&(?:lt|gt|quot|#39);/.test(source) && !/[<>]/.test(source);
+  const lines = source.replace(/\r\n?/g, "\n").split("\n");
+  // Every line outside a code block is decoded, once.
+  let closing: RegExp | null = null;
+  for (let k = 0; k < lines.length; k++) {
+    const open: RegExpMatchArray | null = closing ? null : lines[k].match(FENCE);
+    if (open) closing = fenceEnd(open);
+    else if (!closing) lines[k] = decodeEntities(lines[k]);
+    else if (closing.test(lines[k])) closing = null;
+  }
   const blocks: Block[] = [];
   let i = 0;
   while (i < lines.length) {
+    const fence = lines[i].match(FENCE);
+    if (fence) {
+      const body: string[] = [];
+      const end = fenceEnd(fence);
+      // Code inside a list item is indented as a whole. That indent is not part of it.
+      const indent = new RegExp(`^\\s{0,${fence[1].length}}`);
+      i++;
+      while (i < lines.length && !end.test(lines[i])) body.push(lines[i++].replace(indent, ""));
+      i++;
+      const text = body.join("\n");
+      blocks.push({ t: "code", lang: fence[3], text: escaped ? decodeEntities(text) : text });
+      continue;
+    }
     const line = lines[i];
     if (!line.trim()) {
       i++;
-      continue;
-    }
-    const fence = line.match(/^\s*```(\S*)/);
-    if (fence) {
-      const body: string[] = [];
-      i++;
-      while (i < lines.length && !/^\s*```/.test(lines[i])) body.push(lines[i++]);
-      i++;
-      blocks.push({ t: "code", lang: fence[1], text: body.join("\n") });
       continue;
     }
     const heading = line.match(/^\s*(#{1,6})\s+(.*?)\s*#*\s*$/);
@@ -132,7 +152,7 @@ export function parseBlocks(source: string): Block[] {
         if (m && m[1].length <= base + 1 && /\d/.test(m[2]) === ordered) {
           items.push([m[3]]);
           i++;
-        } else if (items.length && lines[i].trim() && (/^\s{2,}/.test(lines[i]) || (m && m[1].length > base + 1))) {
+        } else if (items.length && lines[i].trim() && !FENCE.test(lines[i]) && (/^\s{2,}/.test(lines[i]) || (m && m[1].length > base + 1))) {
           items[items.length - 1].push(lines[i].trim());
           i++;
         } else break;
@@ -246,11 +266,7 @@ function renderBlock(block: Block, i: number, sourcesFrom: number): ReactNode {
       return <Callout key={key} text={block.lines.join("\n")} />;
     }
     case "code":
-      return (
-        <pre key={key} className="overflow-x-auto border-l-2 border-[var(--ink)] bg-[color-mix(in_srgb,var(--ink)_4%,transparent)] px-3 py-2 font-mono text-[12.5px] leading-6">
-          <code>{block.text}</code>
-        </pre>
-      );
+      return block.lang === "diff" && /^@@ line \d+ @@$/m.test(block.text) ? <DiffBlock key={key} text={block.text} /> : <CodeBlock key={key} text={block.text} lang={block.lang} />;
     case "table":
       return (
         <div key={key} className="my-1 overflow-x-auto">

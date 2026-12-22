@@ -4,10 +4,11 @@ import { PlanCard } from "@/components/cards/plan-card";
 import { ChoiceCard } from "@/components/chat/choice-card";
 import { AskCard, sendMoreContext } from "@/components/chat/ask-card";
 import { AnswerFeedback } from "@/components/chat/answer-feedback";
-import { isMachineDump, parseApiFinding, stripRichMarker } from "@/lib/report-text";
+import { isMachineDump, parseApiFinding, settledText, stripRichMarker } from "@/lib/report-text";
 import { Markdown } from "@/components/chat/markdown";
-import { consumerUseChip } from "@/lib/labels";
-import { api } from "@/lib/core";
+import { CodeBlock } from "@/components/chat/code-block";
+import { consumerUseChip, stepTitle } from "@/lib/labels";
+import { sendTurn } from "@/lib/turn-client";
 
 type Run = {
   run_id: string;
@@ -31,6 +32,8 @@ type Run = {
   failure?: { step_id: number; tool: string; system: string; target: string; error_class: string; message: string };
   /** The backend decision behind this answer; only those answers can be rated. */
   decision_id?: string;
+  /** A monitored release: its report already explains what failed. */
+  release?: { phase: string };
   feedback?: Record<string, { rating: "up" | "down"; note: string; at: string }>;
 };
 
@@ -98,12 +101,10 @@ export function AssistantCard({
     { title: "Show investigation report", prompt: `Give me the investigation report for ${service}` },
   ];
 
+  const failedStep = run?.failure ? steps.find((step) => step.id === run.failure?.step_id) : undefined;
+
   async function continueChat(prompt: string) {
-    await api("chats", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ content: prompt, chat_id: chatId }),
-    });
+    await sendTurn("chats", { content: prompt, chat_id: chatId }, { chatId, text: prompt });
     onApproved();
   }
 
@@ -122,7 +123,7 @@ export function AssistantCard({
         </p>
       ) : (
         // Every written answer goes through one markdown renderer: tables, steps, callouts and code read as a document.
-        <Markdown text={stripRichMarker(content)} className={conversational ? "" : "mb-3"} />
+        <Markdown text={settledText(stripRichMarker(content), state)} className={conversational ? "" : "mb-3"} />
       )}
       {!conversational && (
       <div className="mb-2 flex items-start justify-between gap-2">
@@ -177,16 +178,15 @@ export function AssistantCard({
         </div>
       ) : null}
       {!conversational && run?.plan && <PlanCard run={run} onApproved={onApproved} />}
-      {run?.failure && run.state === "failed" && (
+      {run?.failure && run.state === "failed" && run.release?.phase !== "done" && (
         <div className="mt-3 border-l-2 border-[var(--bad)] py-1 pl-3 text-xs text-[var(--bad)]">
           <p className="font-semibold">
-            Failed at step {run.failure.step_id}: {run.failure.tool}
-            {run.failure.target ? ` on ${run.failure.target}` : ""}
+            Failed at step {run.failure.step_id}: {failedStep ? stepTitle(failedStep) : `${run.failure.tool}${run.failure.target ? ` on ${run.failure.target}` : ""}`}
           </p>
           <p className="mt-1">
             {run.failure.system} · {run.failure.error_class.replaceAll("_", " ")}
           </p>
-          <p className="mt-1 whitespace-pre-wrap">{run.failure.message}</p>
+          {run.failure.message.trim().includes("\n") ? <CodeBlock text={run.failure.message.trim()} title="Error" /> : <p className="mt-1">{run.failure.message}</p>}
           <p className="mt-2 text-[var(--quiet)]">Ask me to fix it in this chat and I will start from this failure.</p>
         </div>
       )}

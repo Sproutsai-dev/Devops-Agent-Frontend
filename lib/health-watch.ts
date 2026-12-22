@@ -1,14 +1,17 @@
 import { liveHealth, probeConnector } from "./connectors/live";
-import { listConnectors, recordAlert, recordHistory } from "./engine/runtime";
+import { justDeployed, listConnectors, recordAlert, recordHistory } from "./engine/runtime";
+import { healthNews } from "./health-classify";
 import { noticeCopy } from "./notice-templates";
-import { notifyAdminsOfSources, notifyAdminsOfUnhealthy } from "./mail";
+import { notifyAdminsOfSources, notifyTeamOfUnhealthy } from "./mail";
 
-const WATCH_VERSION = 3;
+const WATCH_VERSION = 4;
 
 type WatchState = {
   timer?: ReturnType<typeof setInterval>;
   version?: number;
   last: Record<string, string>;
+  /** The bad status each service was last mailed about. */
+  mailed?: Record<string, string>;
   sources?: string;
 };
 
@@ -32,12 +35,12 @@ async function checkHealthAndAlert() {
     if (previous === service.status) continue;
     const copy = noticeCopy("health", { service: service.name, status: service.status }, `/health?service=${encodeURIComponent(service.name)}`);
     recordAlert(copy.title, copy.body, { summary: copy.summary, kind: copy.kind, href: copy.href });
-    await notifyAdminsOfUnhealthy(service.name, service.status).catch(() => undefined);
   }
   // A service that recovered can alert again the next time it fails.
   for (const name of Object.keys(state().last)) {
     if (!seen.has(name)) delete state().last[name];
   }
+  await notifyTeamOfUnhealthy(healthNews(board.services, (state().mailed ||= {}), justDeployed())).catch(() => undefined);
 }
 
 /** Probe every source. Mail and notify only when the not-connected set changes. */

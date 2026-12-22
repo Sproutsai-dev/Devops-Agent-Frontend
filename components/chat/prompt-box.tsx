@@ -6,7 +6,8 @@ import { Textarea } from "@/components/ui/textarea";
 import { Button } from "@/components/ui/button";
 import type { PromptTemplate } from "@/lib/engine/runtime";
 import { toast } from "sonner";
-import { api } from "@/lib/core";
+import { TurnPanel } from "@/components/chat/live-panel";
+import { sendTurn, useActiveTurn } from "@/lib/turn-client";
 
 export function PromptBox({
   prompts,
@@ -18,6 +19,7 @@ export function PromptBox({
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
   const router = useRouter();
+  const turn = useActiveTurn();
 
   async function run(prompt: string) {
     const value = prompt.trim();
@@ -27,11 +29,7 @@ export function PromptBox({
     }
     setBusy(true);
     try {
-      const res = await api("conversations", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ content: value }),
-      });
+      const res = await sendTurn("conversations", { content: value }, { text: value });
       const data = await res.json();
       if (!res.ok) {
         toast.error(data.detail || "The agent refused this prompt.");
@@ -70,6 +68,11 @@ export function PromptBox({
           </Button>
         </div>
       </div>
+      {busy && turn ? (
+        <div className="mt-4">
+          <TurnPanel key={turn.id} turnId={turn.id} />
+        </div>
+      ) : null}
       <div className="mt-4 flex flex-wrap justify-center gap-2">
         {prompts.filter((p) => p.enabled).map((s) => (
           <button

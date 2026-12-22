@@ -7,12 +7,12 @@ import { Composer } from "@/components/chat/composer";
 import { Recents } from "@/components/chat/recents";
 import { Suspense } from "react";
 import { SproutsBars } from "@/components/sprouts/bars";
-import { ProcessingCard } from "@/components/chat/processing";
+import { TurnPanel } from "@/components/chat/live-panel";
+import { sendTurn, useActiveTurn } from "@/lib/turn-client";
 import { readJson } from "@/lib/api";
 import { useStage } from "@/lib/stage-context";
 import { displayServerName } from "@/lib/server-name";
 import { toast } from "sonner";
-import { api } from "@/lib/core";
 import { EmptyState, Pill, StatRow, StatTile } from "@/components/ui/page-kit";
 
 type Prompt = { id: string; title: string; prompt: string };
@@ -33,15 +33,19 @@ function HomeBody() {
   // The question just sent. While it is set the page shows the chat view, before the plan comes back.
   const [pending, setPending] = useState("");
   const router = useRouter();
+  const turn = useActiveTurn();
+  const thread = useRef<HTMLDivElement>(null);
+  // A long question fills the page. The live view below it is what changes, so it is brought into sight once.
+  useEffect(() => {
+    if (!pending || !turn?.id) return;
+    const timer = setTimeout(() => thread.current?.scrollTo({ top: thread.current.scrollHeight }), 1500);
+    return () => clearTimeout(timer);
+  }, [pending, turn?.id]);
 
   async function startFromChip(prompt: string) {
     setPending(prompt);
     try {
-      const res = await api("chats", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ content: prompt, project_id: projectId }),
-      });
+      const res = await sendTurn("chats", { content: prompt, project_id: projectId }, { text: prompt });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.chat?.id) {
         toast.error(data.detail || "Could not start this chat.");
@@ -120,10 +124,10 @@ function HomeBody() {
         {/* Same parent and slot order in both views, so the composer stays mounted when the chat view opens. */}
         <div className={pending ? "flex min-h-0 w-full flex-1 flex-col" : "mx-auto flex w-full max-w-5xl flex-1 flex-col px-6 pt-12 pb-16 lg:px-10"}>
           {pending ? (
-            <div className="flex-1 overflow-auto px-4 py-6">
-              <div className="mx-auto max-w-2xl space-y-5">
+            <div ref={thread} className="flex-1 overflow-auto px-4 py-6">
+              <div className="mx-auto max-w-3xl space-y-5">
                 <p className="display ml-auto max-w-[80%] border-r-2 border-[var(--ink)] pr-4 text-right text-lg">{pending}</p>
-                <ProcessingCard />
+                {turn ? <TurnPanel key={turn.id} turnId={turn.id} /> : null}
               </div>
             </div>
           ) : (

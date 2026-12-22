@@ -3,7 +3,9 @@
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { stepLabel } from "@/lib/labels";
+import { CodeBlock, DiffBlock } from "@/components/chat/code-block";
+import { changeCount } from "@/lib/diff-count";
+import { stepLabel, stepTitle } from "@/lib/labels";
 import { useMe } from "@/lib/me-context";
 import { toast } from "sonner";
 import { Check, Loader2, OctagonX, RotateCcw, ShieldAlert } from "lucide-react";
@@ -106,6 +108,8 @@ export function PlanCard({
     plan?: { hash: string; max_tier: string; typed_target?: string; steps: PlanStep[] };
     rollback?: { steps: PlanStep[]; summary: string; unavailable?: string } | null;
     rollback_ok?: boolean;
+    /** What approving this release covers: the monitoring, and the rollback of a service that crashes. */
+    release_notice?: string;
   };
   onApproved?: () => void;
   paused?: boolean;
@@ -197,7 +201,9 @@ export function PlanCard({
           const rev = step.tier !== "T0" ? REV[step.args?._rev || ""] : undefined;
           const undo = step.tier !== "T0" ? undoText(step.args?._undo) : "";
           const unsure = typeof step.confidence === "number" && run.review && step.confidence < run.review.threshold;
-          const exact = step.tier !== "T0" ? step.command || step.args?.command : step.args?.command;
+          const diff = step.tool === "vm.edit_file" ? step.args?.diff || "" : "";
+          const over = ["succeeded", "failed", "skipped"].includes(step.status || "");
+          const exact = diff ? "" : step.tier !== "T0" ? step.command || step.args?.command : step.args?.command;
           return (
             <li key={step.id} className="relative flex items-start gap-3 py-2.5 text-sm">
               <span
@@ -209,7 +215,7 @@ export function PlanCard({
               </span>
               <div className="min-w-0 flex-1">
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className="font-medium">{stepLabel(step.tool, step.args)}</span>
+                  <span className="font-medium">{stepTitle(step)}</span>
                   <span className={`text-[10.5px] font-semibold tracking-[0.12em] ${TIER[step.tier]}`}>{step.tier}</span>
                   {rev && (
                     <span title={rev.title} className={`border px-1.5 text-[10px] font-medium leading-4 ${rev.cls}`}>
@@ -229,7 +235,16 @@ export function PlanCard({
                 {exact && (exact.length >= 160 || exact.includes("\n")) && (
                   <details className="mt-1">
                     <summary className="cursor-pointer text-xs text-[var(--quiet)]">Exactly what runs</summary>
-                    <pre className="mt-1 max-h-72 overflow-auto whitespace-pre-wrap bg-[#1c1a16] px-2 py-1 font-mono text-[11px] text-[#e9e1cc]">{exact}</pre>
+                    <CodeBlock text={exact} lang="bash" title="Command" />
+                  </details>
+                )}
+                {/* Open until the change is made: it is what the approval is for. The report shows it again afterwards. */}
+                {diff && (
+                  <details key={over ? "over" : "ahead"} className="mt-1" open={!over}>
+                    <summary className="cursor-pointer text-xs text-[var(--quiet)]">
+                      {over ? "Show the change" : "Exactly what changes"}: {changeCount(diff)}
+                    </summary>
+                    <DiffBlock text={diff} file={step.args?.path || ""} />
                   </details>
                 )}
                 {step.args?._expect && (
@@ -288,9 +303,11 @@ export function PlanCard({
         </div>
       )}
 
+      {run.release_notice && <p className="mt-3 border-l-2 border-[var(--signal)] px-3 py-2 text-xs font-medium">{run.release_notice}</p>}
+
       {run.rollback && (run.rollback.summary || run.rollback.unavailable) && (
         <div className="mt-3 border-l-2 border-[var(--quiet)] px-3 py-2 text-xs">
-          <p className="font-medium">After the deploy, the agent watches errors and health for 10 minutes and checks the running image digest.</p>
+          <p className="font-medium">{run.release_notice ? "Then, in the background, " : "After the deploy, "}the agent watches errors and health for 10 minutes and checks the running image digest.</p>
           {run.rollback.summary ? (
             <>
               <p className="mt-1">{run.rollback.summary}</p>

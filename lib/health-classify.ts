@@ -53,6 +53,25 @@ function perMin(perHour: number) {
   return value >= 10 ? value.toFixed(0) : value >= 1 ? value.toFixed(1) : value.toFixed(2);
 }
 
+/**
+ * The services to mail the team about: newly down or degraded since the last mail. `mailed` is updated in place, and a
+ * service that recovered can be mailed again. A release restarts its containers; that restart alone is not a problem.
+ */
+export function healthNews(services: { name: string; status: string; reason?: string }[], mailed: Record<string, string>, deployed: Set<string>) {
+  const names = new Set(services.map((service) => service.name));
+  for (const name of Object.keys(mailed)) if (!names.has(name)) delete mailed[name];
+  return services.filter((service) => {
+    if (service.status !== "degraded" && service.status !== "down") {
+      delete mailed[service.name];
+      return false;
+    }
+    if (mailed[service.name] === service.status) return false;
+    if (deployed.has(service.name) && /^restarted [^;]* ago$/.test(service.reason || "")) return false;
+    mailed[service.name] = service.status;
+    return true;
+  });
+}
+
 export function classifyHealth(s: HealthSignals): HealthVerdict {
   if (!s.promAnswered) return { status: "unmonitored", reason: "Prometheus did not answer" };
   if (s.lastSeenAgeSec === undefined) return { status: "unmonitored", reason: "No cAdvisor series for this container" };

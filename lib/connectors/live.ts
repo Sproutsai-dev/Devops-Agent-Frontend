@@ -17,10 +17,20 @@ import {
 } from "../deploy-repair";
 import { matchContainer } from "../container-request";
 import { machinePhrase } from "../labels";
-import { clockRange } from "../log-window";
+import { isLive, lineReader, quietly, say, sshStory, stage } from "../live";
+import { redactSecrets } from "../redact";
+import { logEnvNamed, logWindowOrDefault } from "../log-window";
 import { classifyHealth, DOWN_AFTER_SEC } from "../health-classify";
-import { ensureTailscale, fleetTailscaleHost, isAllowedSshCommand, isWriteSshCommand, loadMachines, machineDirectory, openMachine, readMachinePem, signIn } from "../machines";
+import { diagnoseJenkins, focusLog, type JenkinsDiagnosis } from "../error-cause";
+import { imageRepo, type ContainerState } from "../release-monitor";
+import type { Listed, Target } from "../engine/release-watch";
+import { markIncompleteCommand, parseReleaseState, parseScriptState, pollScriptCommand, RELEASE_ARGUMENT, RELEASE_MACHINE, RELEASE_SCRIPTS, releaseStateCommand, scriptErrors, startScriptCommand, type ReleaseScript, type ReleaseServerState } from "../release-scripts";
+import { checkPath } from "./ops-tools";
+import { applyEdits, changeCount, checkSyntaxScript, diffLines, editFileScript, editPathProblem, editPrompt, packEdits, parseEditAnswer, parseReadFile, readFileScript, sha256, unpackEdits } from "../file-edit";
+import { isAllowedSshCommand, isWriteSshCommand, loadMachines, machineDirectory, readMachinePem, signIn, type SshView } from "../machines";
+import { forgetRoute, knownAddresses, openMachine, serverAt, sshPort } from "../server-address";
 import { canonicalServerName, displayServerName } from "../server-name";
+import { pipelineFact, plainName, repoFor, repoReport, serviceRepos, type PipelineFact, type ServiceRepoRow } from "../repo-map";
 import { catalogServices, jobsForQuestion, matchCatalog, pickJobForQuestion, pickStagingJob, STAGING_PIPELINES } from "../service-catalog";
 import { patchReleaseBranch } from "../standards";
 import { NEEDS_INPUT, certbotScript, cronScript, jobFromTemplate, needsInput, nginxScript, writeFileScript } from "./ops-tools";
@@ -117,18 +127,6 @@ function pemFromCreds() {
   const hit = files.find((name) => name === preferred) || files[0];
   if (!hit) return "";
   return readFileSync(resolve(dir, hit), "utf8");
-}
-
-/** Drop secrets before a command result is stored on a report or shown in the trace. */
-function redactSecrets(text: string) {
-  return text
-    .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g, "(redacted key)")
-    .replace(/(password|token|secret|authorization)(["']?\s*[:=]\s*["']?)[^\s"',]+/gi, "$1$2(redacted)")
-    .replace(/Bearer\s+\S+/gi, "Bearer (redacted)");
-}
-
-function redact(text: string) {
-  return redactSecrets(text).slice(0, 700);
 }
 
 /** A service or container name made safe for a query. Empty stays empty: there is no default service. */
@@ -764,35 +762,46 @@ export async function azureResourceHealth(group = "") {
 }
 
 /** SSH for a task. The remote command runs until it exits. There is no time limit. */
-function sshExec(host: string, username: string, privateKey: string, command: string) {
+function sshExec(host: string, username: string, privateKey: string, command: string, timeoutMs = 0) {
   const key = privateKey.includes("\\n") ? privateKey.replace(/\\n/g, "\n") : privateKey;
   return new Promise<string>((resolve, reject) => {
     const conn = new Client();
+    const story = sshStory(serverAt(host));
     let out = "";
     let phase: "connecting" | "running" = "connecting";
+    // Only the release monitor sets a limit: one server that does not answer must not hold up the others.
+    const timer = timeoutMs ? setTimeout(() => fail(new Error(`The server did not answer within ${Math.round(timeoutMs / 1000)} s`)), timeoutMs) : undefined;
     const fail = (err: Error) => {
+      clearTimeout(timer);
       conn.end();
+      story.failed(err.message.split("\n")[0].slice(0, 160));
       // A dropped session still keeps every byte the command already printed.
       const logged = redactSecrets(out).trim();
       const prefix = phase === "running" ? "CONNECTED" : "NOT_CONNECTED";
+      if (phase === "connecting") forgetRoute(host);
       reject(new Error(logged ? `${prefix} ${err.message}\n${logged}` : `${prefix} ${err.message}`));
     };
+    story.connecting();
     conn
       .on("ready", () => {
         phase = "running";
+        story.connected();
+        story.command(command);
         conn.exec(command, (err, stream) => {
           if (err) {
             fail(err);
             return;
           }
-          stream.on("data", (buf: Buffer) => {
+          const took = (buf: Buffer) => {
             out += buf.toString("utf8");
-          });
-          stream.stderr.on("data", (buf: Buffer) => {
-            out += buf.toString("utf8");
-          });
+            story.output(buf.toString("utf8"));
+          };
+          stream.on("data", took);
+          stream.stderr.on("data", took);
           stream.on("close", () => {
+            clearTimeout(timer);
             conn.end();
+            story.closed();
             // Secret values are replaced. The command log itself is stored in full.
             resolve(redactSecrets(out.trim()));
           });
@@ -803,7 +812,7 @@ function sshExec(host: string, username: string, privateKey: string, command: st
       })
       .connect({
         host,
-        port: Number(process.env.VM_TEST_PORT || "22") || 22,
+        port: sshPort(),
         username,
         privateKey: key,
         readyTimeout: 0,
@@ -1080,12 +1089,27 @@ async function jenkinsRead(session: JenkinsSession, target: string) {
   }).catch(() => null);
 }
 
-/** The tail of a failed console, with secrets removed. It is classified, never executed. */
-async function consoleTail(session: JenkinsSession, path: string, number: number) {
-  const res = await jenkinsRead(session, `${path}/${number}/consoleText`);
-  if (!res?.ok) return "Jenkins did not return the build log.";
-  const lines = (await res.text()).split("\n").map((line) => line.trim()).filter(Boolean);
-  return redactSecrets(lines.slice(-180).join("\n")).slice(0, 12000);
+/** The console of a failed build, with secrets removed: its tail, and the real error found in it. It is read, never executed. */
+async function failedConsole(session: JenkinsSession, path: string, number: number, job: string, result: string) {
+  let res = await jenkinsRead(session, `${path}/${number}/consoleText`);
+  if (!res?.ok) {
+    await sleep(3000);
+    res = await jenkinsRead(session, `${path}/${number}/consoleText`);
+  }
+  const url = `${session.url}/${path}/${number}/console`;
+  if (!res?.ok) {
+    return {
+      tail: "Jenkins did not return the build log.",
+      log: "",
+      diagnosis: { job, build: number, result, stage: "", skipped: [], url, error: `Jenkins did not return the console of build ${number}, so its error could not be read`, cause: "", fix: "", excerpt: "" } as JenkinsDiagnosis,
+    };
+  }
+  const raw = redactSecrets((await res.text()).slice(-600_000));
+  const lines = raw.split("\n").map((line) => line.trim()).filter(Boolean);
+  const diagnosis = diagnoseJenkins({ job, build: number, result, url, console: raw });
+  if (result === "ABORTED") Object.assign(diagnosis, { error: "The build was stopped in Jenkins before it finished", cause: "A person or a time limit in Jenkins stopped it.", fix: "" });
+  else if (!diagnosis.error) diagnosis.error = lines.filter((line) => !/^(\[Pipeline\]|Finished: )/.test(line)).at(-1)?.slice(0, 300) || "The build stopped without a console line";
+  return { tail: lines.slice(-180).join("\n").slice(0, 12000), log: focusLog(raw), diagnosis };
 }
 
 function escapeXml(value: string) {
@@ -1116,28 +1140,20 @@ function replacePipelineScript(xml: string, script: string) {
 
 type LocatedMachine = { host: string; source: string; user: string; name: string; group: string };
 
-/** Azure public address first. A deploy pipeline is used only when Azure has no virtual machine for this server. */
+/**
+ * The public address Azure lists first, then the Tailscale one, each only after a sign-in with it worked. The address on a
+ * deploy pipeline is used only when neither has this server.
+ */
 async function addressForMachine(machineId: string, group = ""): Promise<LocatedMachine> {
-  const machine = loadMachines().find((item) => item.id === machineId);
-  if (!machine) return { host: "", source: "", user: "", name: "", group: "" };
-  // DGX and Windows have no PEM. Bring Tailscale up, then use the live tailnet address.
-  if (machine.role === "dgx" || machine.role === "windows") {
-    const stopped = await ensureTailscale();
-    if (stopped) return { host: "", source: stopped, user: machine.user || "", name: "", group: "" };
-    const host = await fleetTailscaleHost(machine);
-    if (!host) return { host: "", source: `Tailscale is running, but ${machine.id} is not on this tailnet.`, user: machine.user || "", name: "", group: "" };
-    return { host, source: "Tailscale", user: machine.user || "", name: "", group: "" };
-  }
-  if (machine.host) return { host: machine.host, source: "the address saved for this server", user: machine.user || "", name: "", group: "" };
-  const azure = await addressFromAzure(machine.host_hints || [], machine.id, group);
-  // A public address from Azure is enough. Jenkins is only the fallback when that address is missing.
-  if (azure.host) {
-    return { host: azure.host, source: "Azure", user: azure.user || machine.user || "", name: azure.name, group: azure.group };
-  }
+  const opened = await openMachine(machineId, "", group);
+  const machine = opened.machine;
+  const azure = { ...opened.azure, user: opened.user };
+  if (opened.ok) return { host: opened.host, source: opened.source, user: opened.user, name: azure.name, group: azure.group };
+  if (machine.role === "dgx" || machine.role === "windows" || !machine.role) return { host: "", source: opened.summary, user: opened.user, name: "", group: "" };
   // Only the Sprouts app pipelines. Another service's deploy is not this server's address.
-  const jobs = appPipelineJobs(machine);
-  const session = await jenkinsSession();
-  if (jobs.length && !("refusal" in session)) {
+  const jobs = opened.pem ? appPipelineJobs(machine) : [];
+  const session = jobs.length ? await jenkinsSession() : { refusal: "" };
+  if (!("refusal" in session)) {
     for (const job of jobs) {
       const located = await jenkinsLocate(session, job);
       if ("error" in located) continue;
@@ -1148,7 +1164,7 @@ async function addressForMachine(machineId: string, group = ""): Promise<Located
         return {
           host: target.host,
           source: azure.name
-            ? "Azure has this server but no public address, so the address saved on its Sprouts deploy pipeline was used"
+            ? "Its Azure and Tailscale addresses did not work, so the address saved on its Sprouts deploy pipeline was used"
             : "Azure does not list this server, so the address saved on its Sprouts deploy pipeline was used",
           user: target.user || azure.user || machine.user || "",
           name: azure.name,
@@ -1157,34 +1173,16 @@ async function addressForMachine(machineId: string, group = ""): Promise<Located
       }
     }
   }
-  // No public address anywhere. The Azure account can still run a read on the virtual machine it does list.
-  if (azure.name) {
-    return { host: "", source: "Azure", user: azure.user || machine.user || "", name: azure.name, group: azure.group };
-  }
-  return {
-    host: "",
-    source: "Azure does not list this server, and its Sprouts deploy pipeline does not record an address",
-    user: "",
-    name: "",
-    group: "",
-  };
+  // No address works. The Azure account can still run a read on the virtual machine it lists.
+  return { host: "", source: opened.summary, user: opened.user, name: azure.name, group: azure.group };
 }
-
-type AzureVm = {
-  name?: string;
-  id?: string;
-  group?: string;
-  user?: string;
-  public?: string | null;
-  properties?: { osProfile?: { adminUsername?: string }; networkProfile?: { networkInterfaces?: { id?: string }[] } };
-};
 
 /** Run the signed-in Azure CLI. A missing binary tries the next path. The command text is not logged. */
 async function azOutput(args: string[], timeout: number) {
   for (const bin of AZ_BINS) {
     try {
       // A task command waits until Azure finishes. Lookups still use a clock.
-      const options = timeout > 0 ? { timeout } : {};
+      const options = { ...(timeout > 0 ? { timeout } : {}), maxBuffer: 32 * 1024 * 1024 };
       const { stdout } = await execFileAsync(bin, args, options);
       return stdout;
     } catch (err) {
@@ -1209,38 +1207,6 @@ async function azRun(args: string[], timeout: number): Promise<AzResult> {
     }
   }
   return { ok: false, stdout: "", stderr: "The Azure CLI (az) is not installed on this machine." };
-}
-
-/** Virtual machines the signed-in Azure account can see. The service principal often cannot list them. */
-async function vmsFromAzureAccount() {
-  const stdout = await azOutput(
-    ["vm", "list", "-d", "--query", "[].{name:name, group:resourceGroup, user:osProfile.adminUsername, public:publicIps}", "-o", "json"],
-    40000,
-  );
-  if (!stdout.trim().startsWith("[")) return [];
-  try {
-    return JSON.parse(stdout) as AzureVm[];
-  } catch {
-    return [];
-  }
-}
-
-/** Prefer the closest name. A short hint must not beat the full server name. */
-function pickAzureVm(vms: AzureVm[], hints: string[], id: string, group = "") {
-  const needles = [id, ...hints].map((item) => item.toLowerCase().replace(/ /g, "-")).filter((item) => item.length > 4);
-  const want = group.toLowerCase();
-  let best: { vm: AzureVm; score: number } | null = null;
-  for (const vm of vms) {
-    const name = (vm.name || "").toLowerCase();
-    if (!name) continue;
-    for (const hint of needles) {
-      if (name !== hint && !name.includes(hint)) continue;
-      // The group Claude named wins when two servers share a name.
-      const score = hint.length + (want && (vm.group || "").toLowerCase() === want ? 50 : 0);
-      if (!best || score > best.score) best = { vm, score };
-    }
-  }
-  return best?.vm;
 }
 
 /** Read-only command through the Azure account when the saved sign-in key does not match. */
@@ -1276,16 +1242,9 @@ function appPipelineJobs(machine: { env: string; role: string }) {
   return [...new Set(jobs)];
 }
 
-/** Public address and admin account of the Azure VM whose name matches this machine. Private addresses are not used. */
-async function addressFromAzure(hints: string[], id: string, preferredGroup = "") {
+/** The VM as the console's own Azure sign-in sees it, for when the Azure CLI is signed out or missing. */
+export async function azureVmFromApi(fits: (name: string) => boolean) {
   const empty = { host: "", user: "", name: "", group: "" };
-  const fromAccount = await vmsFromAzureAccount();
-  const accountVm = pickAzureVm(fromAccount, hints, id, preferredGroup);
-  // The signed-in Azure account is the source. The service principal list is only a backup.
-  if (accountVm?.name) {
-    const host = (accountVm.public || "").split(",")[0].trim();
-    return { host, user: accountVm.user || "", name: accountVm.name, group: accountVm.group || "" };
-  }
   const token = await azureArmToken();
   const sub = await envOrVault("AZURE_SUBSCRIPTION_ID");
   if (!token || !sub) return empty;
@@ -1296,7 +1255,7 @@ async function addressFromAzure(hints: string[], id: string, preferredGroup = ""
   const body = (await listed.json()) as {
     value?: { name?: string; id?: string; properties?: { osProfile?: { adminUsername?: string }; networkProfile?: { networkInterfaces?: { id?: string }[] } } }[];
   };
-  const vm = pickAzureVm(body.value || [], hints, id, preferredGroup);
+  const vm = (body.value || []).find((item) => item.name && fits(item.name));
   const nicId = vm?.properties?.networkProfile?.networkInterfaces?.[0]?.id;
   const user = vm?.properties?.osProfile?.adminUsername || "";
   const name = vm?.name || "";
@@ -1492,6 +1451,17 @@ async function followBuild(
   const queue = location;
   let lastSummary = "";
   let lastEmit = 0;
+  // The build's own console, read as it grows. Only when somebody is watching.
+  const buildLog = lineReader((line) => say("out", line), 2000);
+  let read = 0;
+  const follow = async (build: number) => {
+    if (!isLive()) return;
+    const res = await jenkinsRead(session, `${path}/${build}/logText/progressiveText?start=${read}`);
+    const size = Number(res?.headers.get("x-text-size") || 0);
+    if (!res?.ok || size <= read) return;
+    buildLog.push(await res.text().catch(() => ""));
+    read = size;
+  };
   // The bar should move, without a new chat line on every poll.
   const report = (summary: string, percent: number) => {
     const now = Date.now();
@@ -1527,6 +1497,7 @@ async function followBuild(
       onProgress?.({ summary: `${label} Aborting: asked Jenkins to stop build #${number}.`, percent: 90 });
     }
     if (number) {
+      await follow(number);
       const current = await jenkinsRead(session, `${path}/${number}/api/json?tree=result,building,estimatedDuration`);
       const build = current?.ok
         ? ((await current.json()) as { result?: string | null; building?: boolean; estimatedDuration?: number })
@@ -1538,13 +1509,15 @@ async function followBuild(
         report(`${label} Build #${number} is running.`, percent);
       } else if (build && build.building === false && build.result) {
         if (stopKey) stopRequests.delete(stopKey);
+        await follow(number);
+        buildLog.end();
         if (build.result === "SUCCESS") {
           return { ok: true, summary: `Build ${number} completed successfully.`, signature: "SUCCESS", number, consoleText: "" };
         }
         if (build.result === "ABORTED" && stopSent) {
           return { ok: false, summary: `Build ${number} was stopped by the abort (Jenkins: ABORTED).`, signature: "ABORTED", number, consoleText: "" };
         }
-        const consoleText = await consoleTail(session, path, number);
+        const { tail: consoleText, log, diagnosis } = await failedConsole(session, path, number, stopKey || label, build.result);
         const reason = consoleText.split("\n").map((line) => line.trim()).filter(Boolean).reverse().find((line) => /error|failed|exception|failure|not found|already in use|allocated|no space|daemon/i.test(line)) || "The build stopped without a console line.";
         return {
           ok: false,
@@ -1552,6 +1525,7 @@ async function followBuild(
           signature: reason.slice(0, 240),
           number,
           consoleText,
+          failure: { diagnosis, log },
         };
       }
     }
@@ -1559,11 +1533,22 @@ async function followBuild(
   }
 }
 
-export async function jenkinsBuild(
+/** Why a build failed, and the end of its console for a closer reading. */
+export type BuildFailure = { diagnosis: JenkinsDiagnosis; log: string };
+
+/** Build a job and follow it to its result. A failed build comes back with the real error from its console. */
+export async function jenkinsBuild(job: string, live: boolean, onProgress?: (update: BuildUpdate) => void, overrides?: Record<string, string>): Promise<{ ok: boolean; summary: string; failure?: BuildFailure }> {
+  const seen: { failure?: BuildFailure } = {};
+  const result = await buildAndFollow(job, live, onProgress, overrides, seen);
+  return result.ok || !seen.failure ? result : { ...result, failure: seen.failure };
+}
+
+async function buildAndFollow(
   job: string,
   live: boolean,
-  onProgress?: (update: BuildUpdate) => void,
-  overrides?: Record<string, string>,
+  onProgress: ((update: BuildUpdate) => void) | undefined,
+  overrides: Record<string, string> | undefined,
+  seen: { failure?: BuildFailure },
 ) {
   const session = await jenkinsSession();
   if ("refusal" in session) throw new Error(session.refusal);
@@ -1614,6 +1599,7 @@ export async function jenkinsBuild(
     }
     const watched = await followBuild(session, path, res.headers.get("location") || "", label, floor, onProgress, job);
     if (watched.number) floor = watched.number;
+    seen.failure = "failure" in watched ? watched.failure : undefined;
     if (watched.ok) {
       notes.push(watched.summary);
       return { ok: true, summary: notes.join(" ") };
@@ -1749,15 +1735,18 @@ export type AcrImage = { digest: string; tags: string[]; created: string; update
  * Images of one repository, newest push first. Read-only.
  * Uses `az acr manifest list-metadata`, and the older `az acr repository show-manifests` when that is missing.
  * Untagged manifests (dangling layers, platform children) are left out: a release always starts from a tagged push.
+ * A rollback asks for them too, because the image that was GOLD before may have had no other tag.
  */
-export async function acrImages(repo: string, top = 10): Promise<AcrImage[]> {
+export async function acrImages(repo: string, top = 10, untagged = false): Promise<AcrImage[]> {
   const registry = (await envOrVault("AZURE_ACR_NAME")).replace(/[^A-Za-z0-9.-]/g, "");
   const name = repo.replace(/[^A-Za-z0-9._/-]/g, "");
   if (!registry) throw new Error("The container registry name is not set, so images were not read.");
   if (!name) throw new Error("No image repository was named, so images were not read.");
-  let stdout = await azOutput(["acr", "manifest", "list-metadata", "-r", registry, "-n", name, "--orderby", "time_desc", "--top", "50", "-o", "json"], 45000);
+  // A busy repository gets many untagged pushes. The image from before a release must still be on the list.
+  const limit = String(Math.max(50, top));
+  let stdout = await azOutput(["acr", "manifest", "list-metadata", "-r", registry, "-n", name, "--orderby", "time_desc", "--top", limit, "-o", "json"], 45000);
   if (!stdout.trim().startsWith("[")) {
-    stdout = await azOutput(["acr", "repository", "show-manifests", "-n", registry, "--repository", name, "--orderby", "time_desc", "--top", "50", "-o", "json"], 45000);
+    stdout = await azOutput(["acr", "repository", "show-manifests", "-n", registry, "--repository", name, "--orderby", "time_desc", "--top", limit, "-o", "json"], 45000);
   }
   if (!stdout.trim().startsWith("[")) throw new Error(`Images of ${name} were not read from ${registry}. The signed-in Azure account did not return them.`);
   let rows: { digest?: string; tags?: string[] | null; createdTime?: string; lastUpdateTime?: string; timestamp?: string }[] = [];
@@ -1773,7 +1762,7 @@ export async function acrImages(repo: string, top = 10): Promise<AcrImage[]> {
       created: row.createdTime || row.timestamp || row.lastUpdateTime || "",
       updated: row.lastUpdateTime || row.timestamp || row.createdTime || "",
     }))
-    .filter((image) => /^sha256:[a-f0-9]{64}$/.test(image.digest) && image.tags.length);
+    .filter((image) => /^sha256:[a-f0-9]{64}$/.test(image.digest) && (untagged || image.tags.length));
   // Retagging GOLD moves lastUpdateTime, so the push time (createdTime) decides which image is newest.
   images.sort((a, b) => (Date.parse(b.created) || 0) - (Date.parse(a.created) || 0));
   return images.slice(0, Math.max(1, top));
@@ -1795,6 +1784,7 @@ async function acrPromoteGold(args: Record<string, string>, live: boolean) {
   const digest = args.digest || "";
   const label = args.source_tag ? `${repo}:${args.source_tag}` : repo;
   if (!registry) return { ok: false, summary: "The container registry name is not set, so GOLD was not changed." };
+  if (repo && !digest) return { ok: false, summary: `${label} was not found in the registry, so GOLD was not changed` };
   if (!repo || !/^sha256:[a-f0-9]{64}$/.test(digest)) return { ok: false, summary: "The image digest was not valid, so GOLD was not changed." };
   const before = await acrTagInfo(repo, "GOLD").catch(() => ({ digest: "", updated: "" }));
   if (before.digest === digest) return { ok: true, summary: `${repo}:GOLD already points to ${label} (${digest.slice(0, 19)}…). Nothing to push.` };
@@ -1806,6 +1796,226 @@ async function acrPromoteGold(args: Record<string, string>, live: boolean) {
   if (after.digest !== digest) return { ok: false, summary: `${repo}:GOLD reads ${after.digest.slice(0, 19) || "nothing"}… after the push, not ${digest.slice(0, 19)}…, so the release stopped.` };
   const was = before.digest ? ` It was ${before.digest.slice(0, 19)}… before.` : "";
   return { ok: true, summary: `Tagged ${label} (${digest.slice(0, 19)}…) as ${repo}:GOLD and pushed it to ${registry}.${was}` };
+}
+
+// Full production release: the team's scripts on the release server ---------------------------------------------------
+
+const releaseServer = () => openMachine(RELEASE_MACHINE);
+
+/** What the release server says about its scripts and earlier releases. Read-only. */
+export async function releaseServerState(): Promise<ReleaseServerState> {
+  const server = await releaseServer();
+  if (!server.ok) throw new Error(server.summary);
+  say("info", `Reading the release scripts and earlier releases on ${RELEASE_MACHINE}`);
+  const output = await quietly(() => sshExec(server.host, server.user, server.pem, releaseStateCommand(), RELEASE_SSH_MS));
+  const state = parseReleaseState(output);
+  if (!state) throw new Error(`the reading on ${RELEASE_MACHINE} was cut off`);
+  return state;
+}
+
+/** After azure-release.sh: every image that carried the last release must carry the new one, and be GOLD. */
+async function checkReleasedImages(repos: string[], tag: string) {
+  const wrong: string[] = [];
+  const queue = [...repos];
+  await Promise.all(Array.from({ length: 5 }, async () => {
+    for (let repo = queue.shift(); repo; repo = queue.shift()) {
+      const [made, gold] = await Promise.all([acrDigest(repo, tag).catch(() => ""), acrDigest(repo, "GOLD").catch(() => "")]);
+      if (!made) wrong.push(`${repo} has no ${tag}`);
+      else if (made !== gold) wrong.push(`${repo}:GOLD is not the ${tag} image`);
+    }
+  }));
+  return wrong.sort();
+}
+
+/**
+ * Run one release script on the release server and wait for it. No pipeline may start unless it really finished:
+ * its exit code, errors in its output (branches) and the registry itself (images) are all checked.
+ */
+async function runReleaseScript(args: Record<string, string>, live: boolean, onProgress?: (update: { summary: string; percent: number }) => void) {
+  const script = args.name as ReleaseScript;
+  const argument = args.tag || "";
+  const label = `${script} ${argument}`;
+  if (args.machine !== RELEASE_MACHINE || !RELEASE_SCRIPTS.includes(script) || !RELEASE_ARGUMENT.test(argument)) return { ok: false, summary: "The release script or the release tag was not valid, so nothing was run." };
+  if (!live) return { ok: true, summary: `Would run ./${label} in ~/release on ${RELEASE_MACHINE}. Live writes are off, so nothing was run.` };
+  const server = await releaseServer();
+  if (!server.ok) return { ok: false, summary: server.summary };
+  // The script runs on by itself on the server and is asked every five seconds: those connections are not listed.
+  const run = (command: string) => quietly(() => sshExec(server.host, server.user, server.pem, command, RELEASE_SSH_MS));
+  say("info", `SSH connection to ${RELEASE_MACHINE} started`);
+  onProgress?.({ summary: `Starting ${label} on ${RELEASE_MACHINE}.`, percent: 5 });
+  const begun = parseScriptState(await run(startScriptCommand(script, argument)));
+  const joined = begun.state === "busy" && begun.detail === label && args.resume === "yes";
+  if (begun.state === "busy" && !joined) return { ok: false, summary: `${begun.detail || "Another release script"} is still running on ${RELEASE_MACHINE}, so ${label} was not started.` };
+  if (begun.state === "done" && args.resume !== "yes") return { ok: false, summary: `${label} already ran on ${RELEASE_MACHINE} after this release was planned, so it was not run again. Ask for the release again.` };
+  if (begun.state === "unusable") return { ok: false, summary: `~/release/${script} is missing or not executable on ${RELEASE_MACHINE}, so nothing was run.` };
+  if (!joined && begun.state !== "done" && begun.state !== "started") return { ok: false, summary: `${label} was not started: ${begun.log.slice(-300) || "the server gave no answer"}` };
+  say("ok", `SSH connection to ${RELEASE_MACHINE} succeeded`);
+  say("cmd", `cd ~/release && ./${label}`);
+  say("info", begun.state === "done" ? `${script} had already finished` : joined ? `${script} is already running there, following it` : `${script} started`);
+  const log = lineReader((line) => say("out", line), 2000);
+  let shown = "";
+  const started = Date.now();
+  let seen = { state: "", detail: "", log: "" };
+  let missed = 0;
+  while (seen.state !== "exit") {
+    if (begun.state !== "done") await new Promise((resolve) => setTimeout(resolve, 5000));
+    try {
+      seen = parseScriptState(await run(pollScriptCommand(script, argument)));
+      missed = 0;
+      // Only what is new since the last look. The log is cut to its end when it is very long, so it may not start the same.
+      const from = seen.log.startsWith(shown) ? shown.length : Math.max(0, seen.log.lastIndexOf(shown.slice(-200)) + Math.min(200, shown.length));
+      log.push(seen.log.slice(from));
+      shown = seen.log;
+    } catch (err) {
+      missed += 1;
+      say("fail", `${RELEASE_MACHINE} did not answer, trying again (${missed})`);
+      if (missed >= 24) return { ok: false, summary: `${RELEASE_MACHINE} stopped answering while ${label} was running (${err instanceof Error ? err.message.split("\n")[0] : "no answer"}). The script goes on there by itself. No pipeline was started. Ask for the full production release again to continue with this release.` };
+      continue;
+    }
+    if (seen.state === "gone") return { ok: false, summary: `${label} stopped before it finished.\n${seen.log.slice(-1500)}` };
+    const minutes = Math.round((Date.now() - started) / 60_000);
+    if (minutes >= 180) return { ok: false, summary: `${label} has been running for three hours and is still going on ${RELEASE_MACHINE}. No pipeline was started. Ask for the full production release again when it is done.` };
+    onProgress?.({ summary: `${label} is running on ${RELEASE_MACHINE}${minutes ? `, ${minutes} min` : ""}. ${seen.log.split("\n").at(-1)?.slice(0, 200) || ""}`.trim(), percent: 50 });
+  }
+  log.end();
+  say(seen.detail === "0" ? "ok" : "fail", `${script} ended with exit code ${seen.detail}`);
+  say("info", `SSH connection to ${RELEASE_MACHINE} closed`);
+  const tail = seen.log.slice(-1500);
+  if (seen.detail !== "0") return { ok: false, summary: `${label} failed with exit code ${seen.detail}.\n${tail}` };
+  let wrong: string[] = [];
+  if (script === "azure-release.sh") {
+    onProgress?.({ summary: "Checking the new images in the container registry.", percent: 90 });
+    wrong = await checkReleasedImages((args.repos || "").split(",").filter(Boolean), args.release_tag || "");
+  } else if (args.accept_errors !== "yes") {
+    wrong = scriptErrors(seen.log);
+  }
+  if (wrong.length) {
+    await run(markIncompleteCommand(script, argument)).catch(() => "");
+    return { ok: false, summary: `${label} ended, but not everything was done: ${wrong.slice(0, 8).join("; ")}${wrong.length > 8 ? `; and ${wrong.length - 8} more` : ""}.\n${tail}` };
+  }
+  const checked = script === "azure-release.sh" ? ` ${(args.repos || "").split(",").filter(Boolean).length} images now carry ${args.release_tag} and are GOLD.${args.unchecked ? ` Not checked, because they had no ${args.previous} image and azure-release.sh does not list them: ${args.unchecked}.` : ""}` : "";
+  return { ok: true, summary: `${label} ${begun.state === "done" ? "had already finished" : "finished"} on ${RELEASE_MACHINE}.${checked}${tail ? `\n${tail}` : ""}` };
+}
+
+/** Give one image a fixed tag, so a pipeline can deploy it. An existing tag is never moved: there is no --force. */
+export async function acrTagDigest(repo: string, digest: string, tag: string) {
+  const registry = (await envOrVault("AZURE_ACR_NAME")).replace(/[^A-Za-z0-9.-]/g, "");
+  const name = repo.replace(/[^A-Za-z0-9._/-]/g, "");
+  if (!registry || !name || !/^sha256:[a-f0-9]{64}$/.test(digest) || !/^rollback-[a-f0-9]{12}$/.test(tag)) return { ok: false, summary: "The image or the tag was not valid, so no tag was added." };
+  const there = await acrDigest(name, tag).catch(() => "");
+  if (there) return there === digest ? { ok: true, summary: `${name}:${tag} is already there.` } : { ok: false, summary: `${name}:${tag} already points to another image` };
+  const ran = await azRun(["acr", "import", "-n", registry, "--source", `${registry}.azurecr.io/${name}@${digest}`, "--image", `${name}:${tag}`], 300000);
+  if (!ran.ok) return { ok: false, summary: `${name}:${tag} was not added: ${redactSecrets((ran.stderr || "az acr import failed").trim()).slice(0, 300)}` };
+  return { ok: true, summary: `Tagged ${digest.slice(0, 19)}… as ${name}:${tag}.` };
+}
+
+/** One question to the release server takes seconds. The scripts themselves are not bound by this. */
+const RELEASE_SSH_MS = 60_000;
+
+/**
+ * The GitHub repository of a service, read live from its Jenkins pipelines, in the order given. The script comes first,
+ * then what the last builds really checked out, for a pipeline that builds the address from a variable.
+ * A pipeline that names several repositories counts only when one is called like the service: a wrong repository would
+ * send a code fix to the wrong place. `guessed` jobs were found by their name only, so there the repository has to be
+ * called like the service in any case.
+ */
+export async function pipelineRepoUrl(names: string[], jobNames: string[], guessed: string[] = []) {
+  const session = await jenkinsSession();
+  if ("refusal" in session) return "";
+  const own = (text: string, sure: boolean) => repoFor(names, text, sure);
+  for (const job of [...jobNames, ...guessed.filter((item) => !jobNames.includes(item))]) {
+    const sure = jobNames.includes(job);
+    const located = await jenkinsLocate(session, job).catch(() => null);
+    if (!located || "error" in located) continue;
+    const { xml, script } = await readPipelineScript(session, located.path);
+    let repo = own(`${xml}\n${script}`, sure);
+    if (!repo) {
+      const builds = await jenkinsRead(session, `${located.path}/api/json?tree=builds[actions[remoteUrls]]{0,5}`).catch(() => null);
+      if (builds?.ok) repo = own(await builds.text().catch(() => ""), sure);
+    }
+    if (repo) return `https://github.com/${repo}`;
+  }
+  return "";
+}
+
+const repoMapCache = { at: 0, rows: [] as ServiceRepoRow[], read: 0, unread: [] as string[] };
+/** Jobs that build or deploy a service. The rest (cleanups, backups, GOLD promotion) do not say where code lives. */
+const CODE_JOB = /build|deploy|dev|staging|patch/i;
+const NOT_CODE_JOB = /clean-?up|backup|rollback|promote|gold/i;
+
+/**
+ * The repository of every service, worked out from all staging, patch-release and production pipelines in Jenkins.
+ * Read-only: nothing is built. Kept for 30 minutes. A partly unreadable Jenkins is not kept.
+ */
+export async function pipelineRepoMap(onProgress?: (update: { summary: string; percent: number }) => Promise<void> | void) {
+  if (repoMapCache.rows.length && Date.now() - repoMapCache.at < 30 * 60_000) return { ...repoMapCache, refusal: "" };
+  const none = { rows: [] as ServiceRepoRow[], read: 0, unread: [] as string[] };
+  const session = await jenkinsSession();
+  if ("refusal" in session) return { ...none, refusal: session.refusal || "Jenkins did not accept the sign-in." };
+  const catalog = catalogServices();
+  const named = catalog.flatMap((service) => [service.patchBuild, service.stagingBuild, service.stagingDeploy, ...service.prodJobs]).filter(Boolean);
+  const found = await jenkinsJobNames().catch(() => [] as string[]);
+  const jobs = (found.length ? found : [...new Set(named)]).filter((job) => named.includes(job) || (CODE_JOB.test(job) && !NOT_CODE_JOB.test(job)));
+  const facts: PipelineFact[] = [];
+  const unread: string[] = [];
+  const queue = [...jobs];
+  let done = 0;
+  const reader = async () => {
+    for (let job = queue.shift(); job; job = queue.shift()) {
+      const path = job.split("/").map((part) => `job/${encodeURIComponent(part)}`).join("/");
+      const { xml, script } = await readPipelineScript(session, path).catch(() => ({ xml: "", script: "" }));
+      if (!xml) unread.push(job);
+      else {
+        // The settings around the script also hold the repository of a Jenkinsfile kept in git.
+        const text = `${script}\n${xml.replace(/<script>[\s\S]*?<\/script>/g, "")}`;
+        let fact = pipelineFact({ job, text }, catalog);
+        if (!fact.repo) {
+          const builds = await jenkinsRead(session, `${path}/api/json?tree=builds[actions[remoteUrls]]{0,5}`).catch(() => null);
+          if (builds?.ok) fact = pipelineFact({ job, text, checkouts: await builds.text().catch(() => "") }, catalog);
+        }
+        facts.push(fact);
+      }
+      done += 1;
+      if (done % 10 === 0) await onProgress?.({ summary: `Read ${done} of ${jobs.length} pipelines.`, percent: Math.round((done / jobs.length) * 100) });
+    }
+  };
+  await Promise.all(Array.from({ length: 8 }, reader));
+  const made = { rows: serviceRepos(facts, catalog), read: facts.length, unread };
+  if (facts.length && unread.length * 4 < jobs.length) Object.assign(repoMapCache, made, { at: Date.now() });
+  return { ...made, refusal: "" };
+}
+
+const githubCache = { at: 0, repos: [] as string[] };
+
+/**
+ * The repository called like the service, looked up with the console's GitHub connector. Read-only. Empty when GitHub
+ * is not connected, or when none or several fit and no known organisation of the team settles it.
+ */
+export async function githubRepoUrl(names: string[], owners: string[]) {
+  const token = await envOrVault("GITHUB_TOKEN");
+  if (!token) return "";
+  if (!githubCache.repos.length || Date.now() - githubCache.at > 10 * 60_000) {
+    const base = (process.env.GITHUB_API_URL || "https://api.github.com").replace(/\/$/, "");
+    const found: string[] = [];
+    for (let page = 1; page <= 20; page += 1) {
+      const res = await fetch(`${base}/user/repos?per_page=100&page=${page}`, {
+        headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json", "user-agent": "sprouts-ops-console" },
+        signal: AbortSignal.timeout(15_000),
+      });
+      if (!res.ok) return "";
+      const rows = (await res.json()) as { full_name?: string; archived?: boolean }[];
+      found.push(...rows.filter((row) => row.full_name && !row.archived).map((row) => row.full_name!));
+      if (rows.length < 100) break;
+    }
+    Object.assign(githubCache, { at: Date.now(), repos: found });
+  }
+  for (const name of names.map(plainName).filter(Boolean)) {
+    const fits = githubCache.repos.filter((repo) => plainName(repo.split("/")[1]) === name);
+    const ours = fits.filter((repo) => owners.some((owner) => owner.toLowerCase() === repo.split("/")[0].toLowerCase()));
+    const repo = ours.length === 1 ? ours[0] : fits.length === 1 ? fits[0] : "";
+    if (repo) return `https://github.com/${repo}`;
+  }
+  return "";
 }
 
 const azureBriefCache = { at: 0, text: "" };
@@ -2048,7 +2258,7 @@ export async function executeStep(
   step: Step,
   liveWrites: boolean,
   onProgress?: (update: { summary: string; percent: number }) => void,
-): Promise<{ ok: boolean; summary: string }> {
+): Promise<{ ok: boolean; summary: string; failure?: BuildFailure }> {
   const write = step.tier !== "T0";
   try {
     if (step.tool === "plan.hold") {
@@ -2123,6 +2333,12 @@ export async function executeStep(
     if (step.tool === "acr.promote_gold") {
       return acrPromoteGold(step.args || {}, liveWrites);
     }
+    if (step.tool === "vm.edit_file") {
+      return editServerFile(step.args || {}, liveWrites && write);
+    }
+    if (step.tool === "vm.run_script") {
+      return runReleaseScript(step.args || {}, liveWrites && write, onProgress);
+    }
     if (step.tool === "jenkins.set_tag") {
       if (!liveWrites && write) return { ok: true, summary: `Shadow: would set TAG=${step.args?.TAG || step.args?.tag || ""} on ${step.job}` };
       const saved = await writeReleaseParameters(step.job || "", step.args?.TAG || step.args?.tag || "", step.args?.BRANCH || "");
@@ -2149,13 +2365,19 @@ export async function executeStep(
       const script = await jenkinsPipelineScript(step.args?.job || step.job || "");
       return script ? { ok: true, summary: `Pipeline of ${step.args?.job || step.job}:\n${script}` } : { ok: false, summary: `The pipeline of ${step.args?.job || step.job} could not be read.` };
     }
+    if (step.tool === "jenkins.repos") {
+      const map = await pipelineRepoMap(onProgress);
+      if (map.refusal) return { ok: false, summary: map.refusal };
+      if (!map.read) return { ok: false, summary: "No Jenkins pipeline could be read." };
+      return { ok: true, summary: repoReport(map.rows, map.read, map.unread, step.args?.service || step.args?.repo || "") };
+    }
     if (["vm.write_file", "vm.cron", "nginx.site", "vm.certbot"].includes(step.tool)) {
       const args = step.args || {};
       const built =
         step.tool === "vm.write_file" ? writeFileScript(args) : step.tool === "vm.cron" ? cronScript(args) : step.tool === "nginx.site" ? nginxScript(args) : certbotScript(args);
       if (!built.ok) return { ok: false, summary: built.reason };
       if (!liveWrites) return { ok: true, summary: `Would run on ${args.machine}:\n${built.script}\nLive writes are off, so the server was not changed. Undo: ${built.undo}` };
-      const ran = await runServerScript(args.machine || "", built.script, args.service || "", onProgress);
+      const ran = await runServerScript(args.machine || "", built.script, args.service || "", { command: built.script, output: true });
       return { ok: ran.ok, summary: `${ran.summary}\nUndo: ${built.undo}` };
     }
     if (step.tool === "dns.check") return dnsCheck(step.args || {}, onProgress);
@@ -2164,18 +2386,21 @@ export async function executeStep(
       const named = (step.args?.container || step.args?.service || "").trim();
       if (!named) return { ok: false, summary: "No service in that question matched the registry, so nothing was read." };
       const name = safeName(named);
-      // A clock range in the question replaces the default last-3-hours sample.
-      const window = clockRange([step.args?.question, step.args?.from, step.args?.to, step.args?.find].filter(Boolean).join(" "));
+      // The time the question names is what is read, however long. Without one it is the last 30 minutes.
+      const window = logWindowOrDefault(logTimeText(step.args));
       // A decided plan carries the registry's Loki labels and the datasource it chose. Those are used as given.
       const found = await searchGrafanaLogs(name, step.args?.query || "", window, {
         app: step.args?.app || "",
         container: step.args?.datasource_uid ? step.args?.container || "" : "",
         datasourceUid: step.args?.datasource_uid || "",
+        // The same container name can log from test and prod. The environment the question names is the only one read.
+        env: logEnvNamed(step.args?.question || ""),
       });
-      const span = window ? window.label : "the last 3 hours";
+      const span = window.label;
       if (!found.lines.length) {
         const filter = found.query ? ` matching ${found.query}` : "";
-        return { ok: true, summary: `Grafana logs for ${found.containers.join(", ")} returned no lines${filter} during ${span}.` };
+        const where = found.env ? ` on ${found.env}` : "";
+        return { ok: true, summary: `Grafana logs for ${found.containers.join(", ")}${where} returned no lines${filter} during ${span}.` };
       }
       const asked = `${step.args?.find || ""} ${step.args?.question || ""}`;
       const aboutApis = /\b(api|apis|endpoint|endpoints|route|routes)\b/i.test(asked);
@@ -2189,26 +2414,37 @@ export async function executeStep(
           summary: `Most: ${top.method} ${top.path}\nCount: ${top.count}\nLines: ${found.lines.length}\nOthers:\n${others}\nNote: Counted every API line during ${span}.${capped}`,
         };
       }
-      const identified = await identifyInLogs(step.args?.find || "what these logs show", found.containers, found.lines, span);
-      return { ok: true, summary: identified };
+      const picked = linesToRead([...found.lines, ...found.older]);
+      const identified = await identifyInLogs(step.args?.find || "what these logs show", found.containers, picked, span);
+      // Written from the labels Loki returned with the lines, not by the model, so it shows what was really read.
+      const partly = picked.length < found.lines.length + found.older.length ? ` ${picked.length} of them were analysed: lines that look like errors first, then the newest.` : "";
+      const more = found.truncated
+        ? ` This container logs a lot: every line was read back to ${new Date(found.reached).toISOString().slice(0, 16).replace("T", " ")} UTC, and before that ${found.older.length} lines that look like errors${found.olderCut ? " (there are more)" : ""}.`
+        : "";
+      return { ok: true, summary: `Read ${found.lines.length} log lines from ${found.sources.join(", ") || found.containers.join(", ")} during ${span}.${partly}${more}\n\n${identified}` };
     }
     if (step.tool === "obs.service_health") {
       // Same reading the Service health tab uses. Nothing is loaded from a stored report.
       const named = (step.args?.service || "").trim();
       if (!named) return { ok: false, summary: "No service in that question matched the registry, so nothing was read." };
       const name = safeName(named);
-      const board = await liveHealth();
+      // The board of a named environment also says why a service is degraded. The board of all servers knows only up or down.
+      const board = await liveHealth(logEnvNamed(step.args?.question || ""));
       const matched = containerCandidates(name, board.services.map((service) => service.name));
       const tiles = board.services.filter((service) => matched.includes(service.name));
       if (!tiles.length) return { ok: true, summary: `Health endpoint: ${name} is unmonitored.` };
       const status = tiles.some((service) => service.status !== "healthy") ? "degraded" : "healthy";
-      return { ok: true, summary: `Health endpoint: ${name} matches ${tiles.map((service) => service.name).join(", ")} and is ${status}.` };
+      const reasons = tiles
+        .filter((service) => service.status !== "healthy" && service.reason)
+        .map((service) => (tiles.length > 1 ? `${service.name}: ${service.reason}` : service.reason || "").replace(/\.$/, ""))
+        .join("; ");
+      return { ok: true, summary: `Health endpoint: ${name} matches ${tiles.map((service) => service.name).join(", ")} and is ${status}.${reasons ? ` Reason: ${reasons}.` : ""}` };
     }
     if (step.tool === "obs.error_rate") {
       // The agent loop's error reading: error lines in the last N minutes, as a number it can compare.
       const name = safeName(step.args?.service || "");
       if (!name) return { ok: false, summary: "No service was named, so no error count was read." };
-      return errorRate(name, Number(step.args?.minutes || 10));
+      return errorRate(name, Number(step.args?.minutes || 30));
     }
     if (step.tool === "obs.running_digest") {
       const name = safeName(step.args?.service || "");
@@ -2341,7 +2577,7 @@ export async function executeStep(
         return { ok: false, summary: located.source || "Azure does not list this server, and its Sprouts deploy pipeline does not record an address." };
       }
       // The terminal shows the command while the sign-in and the read are still running.
-      onProgress?.({ summary: "Connecting.", percent: 30 });
+      stage(`Connecting to ${machineId}`, 20);
       // A write uses the saved key only. The Azure account is not a path around the role check.
       if ((isWriteSshCommand(command) || write) && !liveWrites) {
         return { ok: true, summary: `Would run ${command} on ${machineId}. Live writes are off, so the server was not changed.` };
@@ -2349,27 +2585,20 @@ export async function executeStep(
       // The backend tiered this command and authorized the step (a write only after an admin approved it).
       const permitWrite = ["T0", "T1", "T2"].includes(step.tier) && !isAllowedSshCommand(command);
       const opened = located.host
-        ? await signIn(machineId, step.args?.service || "", located.host, command, located.user, permitWrite, (line) => {
-            onProgress?.({ summary: line, percent: 60 });
-          })
-        : { ok: false as const, summary: "The server has no public address for a direct sign-in." };
+        ? await signIn(machineId, step.args?.service || "", located.host, command, located.user, permitWrite, () => stage(`Running the command on ${machineId}`, 60))
+        : { ok: false as const, summary: located.source };
       if (opened.ok) {
-        const fromAzure = located.source === "Azure" ? "" : ` ${located.source}.`;
-        return { ok: true, summary: `${opened.summary}${fromAzure}`.trim() };
+        const fromAzure = ["Azure", "Tailscale", "saved"].includes(located.source) ? "" : ` ${located.source}.`;
+        return { ok: true, summary: redactSecrets(`${opened.summary}${fromAzure}`.trim()) };
       }
       if (located.name && located.group && command && isAllowedSshCommand(command)) {
-        onProgress?.({ summary: "Reading the result.", percent: 70 });
+        say("info", `Asking Azure to run it on ${located.name} instead`);
+        stage("Reading the result through Azure", 70);
         const read = await azureReadCommand(located.group, located.name, command);
         if (read) return { ok: true, summary: `AZURE_ACCOUNT\n${read}` };
       }
-      if (/rejected|authentication methods failed|permission denied/i.test(opened.summary)) {
-        return {
-          ok: false,
-          summary: "I found the server in your Azure account, but the saved sign-in key does not match the key on the server, so the command did not run. Nothing on the server was changed.",
-        };
-      }
-      const fromAzure = located.source === "Azure" ? "" : ` ${located.source}.`;
-      return { ok: false, summary: `${opened.summary}${fromAzure}`.trim() };
+      const fromAzure = !located.host || ["Azure", "Tailscale", "saved"].includes(located.source) ? "" : ` ${located.source}.`;
+      return { ok: false, summary: redactSecrets(`${opened.summary}${fromAzure}`.trim()) };
     }
     if (step.tool === "vm.status") {
       const name = safeName(step.args?.service || step.args?.unit || "");
@@ -2522,15 +2751,20 @@ export function commandFor(step: { tool: string; job?: string; args?: Record<str
     case "release.branch":
       return "read the patch release branch from the registry. No build is started.";
     case "acr.promote_gold":
+      if (!step.args?.digest) return `${step.args?.repo || ""}:${step.args?.source_tag || "latest"} was not found in the registry, so this service will not be deployed`;
       return `az acr import --source ${step.args?.repo || ""}@${step.args?.digest || ""} --image ${step.args?.repo || ""}:GOLD --force (tag ${step.args?.source_tag || "the chosen image"} as GOLD and push)`;
+    case "vm.edit_file":
+      return `ssh ${step.args?.machine || "the server"}: copy ${step.args?.path} to ${step.args?.path}.bak-<time>, then change it (sha256 ${(step.args?.after || "").slice(0, 12)})\n${step.args?.diff || step.args?.instruction || ""}`;
+    case "vm.run_script":
+      return `ssh ${step.args?.machine || RELEASE_MACHINE}\ncd ~/release && ./${step.args?.name || ""} ${step.args?.tag || ""}`;
     case "obs.service_health":
       return `prometheus query up{job="${service}"}`;
     case "logs.search": {
       const query = step.args?.query ? ` matching ${step.args.query}` : "";
       const find = step.args?.find ? `. Identify: ${step.args.find}` : "";
-      const named = clockRange([step.args?.question, step.args?.from, step.args?.to].filter(Boolean).join(" "));
-      const span = named ? named.label : "the last 3 hours";
-      return `grafana logs for ${service}${query} during ${span}${find}`;
+      const span = logWindowOrDefault(logTimeText(step.args)).label;
+      const env = logEnvNamed(step.args?.question || "");
+      return `grafana logs for ${service}${env ? ` on ${env}` : ""}${query} during ${span}${find}`;
     }
     case "prom.query":
       return `prometheus query container cpu, memory, network, and host cpu, memory, disk for ${service}`;
@@ -2588,7 +2822,7 @@ export function commandFor(step: { tool: string; job?: string; args?: Record<str
     case "jenkins.stop_build":
       return `jenkins: stop the running build of ${step.args?.job}`;
     case "obs.error_rate":
-      return `grafana logs for ${service}: count error lines in the last ${step.args?.minutes || 10} minutes`;
+      return `grafana logs for ${service}: count error lines in the last ${step.args?.minutes || 30} minutes`;
     case "obs.running_digest":
       return `ssh docker inspect ${service}: the image digest it runs${step.args?.digest ? `, compared with ${step.args.digest.slice(0, 19)}…` : ""}`;
     case "jenkins.recent_failures":
@@ -2698,8 +2932,8 @@ function logNeedle(query: string) {
   return query.replace(/["\\]/g, "").replace(/[{}|`]/g, " ").replace(/\s+/g, " ").trim().slice(0, 80);
 }
 
-type LogLine = { ts: string; text: string };
-type LogStream = { data?: { result?: { stream?: { container?: string }; values?: string[][] }[] } };
+type LogLine = { ts: string; text: string; source: string };
+type LogStream = { data?: { result?: { stream?: { container?: string; service_name?: string }; values?: string[][] }[] } };
 
 /** One Loki page. Timestamps stay strings so a later page can start just before the oldest line. */
 async function lokiPage(selector: string, startNs: string, endNs: string, limit: number, datasourceUid = "") {
@@ -2715,12 +2949,14 @@ async function lokiPage(selector: string, startNs: string, endNs: string, limit:
   const rows: LogLine[] = [];
   for (const stream of data.data?.result || []) {
     const label = stream.stream?.container || "";
+    const source = [label, stream.stream?.service_name].filter(Boolean).join(" on ");
     for (const value of stream.values || []) {
       const text = redactSecrets(`${label ? `[${label}] ` : ""}${value[1] || ""}`).trim();
-      if (text && value[0]) rows.push({ ts: value[0], text });
+      if (text && value[0]) rows.push({ ts: value[0], text, source });
     }
   }
-  return rows;
+  // Loki answers stream by stream. Newest first over all streams, so a cut never drops a whole stream.
+  return rows.sort((a, b) => (BigInt(a.ts) < BigInt(b.ts) ? 1 : BigInt(a.ts) > BigInt(b.ts) ? -1 : 0));
 }
 
 /** HTTP routes in the scraped lines, with ids folded so the same API is one count. */
@@ -2745,17 +2981,22 @@ function countApis(lines: string[]) {
 }
 
 /** Recent lines from the Grafana logs datasource. A named clock range keeps every line in that range. */
-type LokiLabels = { app?: string; container?: string; datasourceUid?: string };
+type LokiLabels = { app?: string; container?: string; datasourceUid?: string; env?: string };
 
 /** A label value safe inside a Loki selector string. */
 function labelValue(value: string) {
   return value.replace(/["\\{}|`]/g, "").trim().slice(0, 120);
 }
 
+/** The words that name the time of a log read. The person's question comes first. */
+function logTimeText(args: Record<string, string> = {}) {
+  return [args.question, args.from && args.to ? `${args.from} to ${args.to}` : args.from ? `since ${args.from}` : "", args.find].filter(Boolean).join("\n");
+}
+
 async function searchGrafanaLogs(
   container: string,
   query = "",
-  window: { start: number; end: number } | null = null,
+  window: { start: number; end: number } = logWindowOrDefault(""),
   labels: LokiLabels = {},
 ) {
   // With registry labels the selector is exact: {app, container} on the chosen datasource. No name guessing.
@@ -2773,20 +3014,17 @@ async function searchGrafanaLogs(
     if (!containers.length) throw new Error(`Grafana logs has no container matching ${container}.`);
     base = containers.length === 1 ? `{container="${containers[0]}"}` : `{container=~"${containers.join("|")}"}`;
   }
+  // Loki keeps the environment (sprouts-prod, sprouts-test, metantz) in service_name.
+  const env = labelValue(labels.env || "");
+  if (env) base = base.replace(/}$/, `, service_name="${env}"}`);
   const uid = labels.datasourceUid || "";
   const needle = logNeedle(query);
   const filter = needle ? ` |~ "(?i)${needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}"` : "";
   const selector = base + filter;
-  // No clock range stays a short recent sample. A range pages until the window is covered.
-  if (!window) {
-    const end = String(Date.now() * 1_000_000);
-    const start = String((Date.now() - 3 * 60 * 60 * 1000) * 1_000_000);
-    const rows = await lokiPage(selector, start, end, 400, uid);
-    return { containers, lines: rows.map((row) => row.text).slice(0, 400), query: needle, truncated: false };
-  }
   let endNs = String(BigInt(window.end) * 1_000_000n);
   const startNs = String(BigInt(window.start) * 1_000_000n);
   const lines: string[] = [];
+  const sources = new Set<string>();
   let truncated = false;
   for (let page = 0; page < 40; page += 1) {
     const rows = await lokiPage(selector, startNs, endNs, 1000, uid);
@@ -2794,23 +3032,50 @@ async function searchGrafanaLogs(
     let oldest = endNs;
     for (const row of rows) {
       lines.push(row.text);
+      if (row.source) sources.add(row.source);
       if (BigInt(row.ts) < BigInt(oldest)) oldest = row.ts;
     }
     if (rows.length < 1000 || BigInt(oldest) <= BigInt(startNs)) break;
-    if (page === 39) {
-      truncated = true;
-      break;
-    }
     endNs = (BigInt(oldest) - 1n).toString();
+    if (page === 39) truncated = true;
   }
-  return { containers, lines, query: needle, truncated };
+  // A long window on a busy container does not fit. The rest of it is still searched for lines that look like errors.
+  const older: string[] = [];
+  const reached = Number(BigInt(endNs) / 1_000_000n);
+  let olderCut = false;
+  for (let page = 0; truncated && page < 5; page += 1) {
+    const rows = await lokiPage(`${selector} ${ERROR_LINE}`, startNs, endNs, 1000, uid);
+    for (const row of rows) older.push(row.text);
+    if (rows.length < 1000) break;
+    endNs = (BigInt(rows[rows.length - 1].ts) - 1n).toString();
+    olderCut = page === 4;
+  }
+  return { containers, env, sources: [...sources], lines, older, olderCut, reached, query: needle, truncated };
+}
+
+const READ_CHARS = 14000;
+
+/** The lines the model reads. When they do not all fit, lines that look like errors go first, then the newest. */
+function linesToRead(lines: string[]) {
+  const clipped = lines.map((line) => line.slice(0, 2000));
+  if (clipped.join("\n").length <= READ_CHARS) return clipped;
+  const keep = new Set<number>();
+  let used = 0;
+  const take = (index: number, budget: number) => {
+    if (keep.has(index) || used + clipped[index].length + 1 > budget) return;
+    keep.add(index);
+    used += clipped[index].length + 1;
+  };
+  clipped.forEach((line, index) => ERROR_LINE_RE.test(line) && take(index, READ_CHARS * 0.8));
+  clipped.forEach((_, index) => take(index, READ_CHARS));
+  return clipped.filter((_, index) => keep.has(index));
 }
 
 /** Claude reads the scraped lines and names what the plan asked to identify. */
-async function identifyInLogs(find: string, containers: string[], lines: string[], span = "the last 3 hours") {
+async function identifyInLogs(find: string, containers: string[], lines: string[], span: string) {
   const { llmComplete } = await import("../llm/hosted");
   const { globalStore } = await import("../engine/runtime");
-  const body = lines.join("\n").slice(0, 14000);
+  const body = lines.join("\n").slice(0, READ_CHARS);
   const asked = await llmComplete(
     globalStore.llm,
     [
@@ -3289,19 +3554,96 @@ async function liveHealthUncached(
 // Operation tools ---------------------------------------------------------------------------------------------
 
 /** Run a built script on a server as one bash process. The caller already checked the tier and the approval. */
-async function runServerScript(machineId: string, script: string, service: string, onProgress?: (update: { summary: string; percent: number }) => void) {
+async function runServerScript(machineId: string, script: string, service: string, view: SshView) {
   const located = await addressForMachine(machineId, "");
   if (!located.host) return { ok: false, summary: located.source || `No address was found for ${machineId}, so nothing was changed.` };
-  onProgress?.({ summary: "Connecting.", percent: 30 });
   // The exit code is printed, because the session reports only the output.
   const command = `echo ${Buffer.from(script, "utf8").toString("base64")} | base64 -d | bash 2>&1; echo "OPS_EXIT=$?"`;
-  const opened = await signIn(machineId, service, located.host, command, located.user, true, (line) => onProgress?.({ summary: line, percent: 60 }));
+  const opened = await signIn(machineId, service, located.host, command, located.user, true, undefined, false, view);
   const text = opened.summary.replace(command, "(script)");
   const asked = needsInput(text);
   if (asked) return { ok: false, summary: `${NEEDS_INPUT} ${asked}\n${text}` };
   const code = Number(text.match(/OPS_EXIT=(\d+)/)?.[1] ?? (opened.ok ? 0 : 1));
   const shown = text.replace(/\n?OPS_EXIT=\d+\s*$/, "").trim();
   return { ok: opened.ok && code === 0, summary: code === 0 ? shown : `${shown}\nThe script stopped with exit code ${code}.` };
+}
+
+/** Read a text file of a server, for an edit. Nothing on the server changes. */
+export async function readServerFile(machine: string, path: string) {
+  const bad = editPathProblem(path);
+  if (bad) return { ok: false as const, reason: bad };
+  const ran = await runServerScript(machine, readFileScript(path), "", { command: `cat ${path}`, output: false });
+  if (!ran.ok) return { ok: false as const, reason: ran.summary.split("\n")[0] };
+  const read = parseReadFile(ran.summary);
+  // A link must not lead to a protected file.
+  const real = read.ok ? checkPath(read.path) : "";
+  return real ? { ok: false as const, reason: real } : read;
+}
+
+/**
+ * Work out the change for one file, before anybody approves it: read the file, let Claude write the edits, apply them
+ * here, and check the syntax on the server. An answer that does not fit goes back to Claude, up to three times.
+ */
+export async function draftFileEdit(args: Record<string, string>, question: string, ask: (prompt: string) => Promise<string>, onPart?: () => void): Promise<{ ok: true; args: Record<string, string> } | { ok: false; reason: string }> {
+  const { machine = "", path = "", instruction = "" } = args;
+  const name = path.split("/").pop() || path;
+  say("info", `${name}: reading the file as it is now`);
+  const file = await readServerFile(machine, path);
+  say(file.ok ? "ok" : "fail", file.ok ? `${name}: read, ${file.content.split("\n").length} lines` : `${name}: ${file.reason}`);
+  onPart?.();
+  if (!file.ok) return { ok: false, reason: `${path} on ${machine} could not be edited: ${file.reason.replace(/\.$/, "")}.` };
+  let problem = "";
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    if (problem) say("fail", `${name}: ${problem.split("\n")[0]} Claude corrects it.`);
+    say("info", `${name}: Claude is writing the change`);
+    const answer = parseEditAnswer(await ask(editPrompt({ machine, path: file.path, instruction, question, content: redactSecrets(file.content), problem })));
+    if (!answer) {
+      problem = "It was not the JSON that was asked for.";
+      continue;
+    }
+    if (!answer.edits.length && answer.problem) return { ok: false, reason: `${file.path} on ${machine} was not changed: ${answer.problem}` };
+    const next = applyEdits(file.content, answer.edits);
+    if (!next.ok) {
+      problem = next.reason;
+      continue;
+    }
+    const diff = diffLines(file.content, next.content);
+    say("ok", `${name}: change written, ${changeCount(diff)}`);
+    const check = checkSyntaxScript(file.path, next.content);
+    if (!check.ok) return { ok: false, reason: check.reason };
+    if (check.script) say("info", `${name}: checking the syntax of the new version`);
+    const checked = check.script ? await runServerScript(machine, check.script, "", { command: `check the syntax of the new ${name} (in a temporary file)`, output: true }) : { ok: true, summary: "" };
+    if (!checked.ok) {
+      problem = `The changed file has a syntax error: ${checked.summary.slice(-600)}`;
+      continue;
+    }
+    if (check.script) say("ok", `${name}: syntax check passed`);
+    onPart?.();
+    return { ok: true, args: { ...args, path: file.path, before: sha256(file.content), after: sha256(next.content), edits: packEdits(answer.edits), diff: redactSecrets(diff), change: answer.summary } };
+  }
+  return { ok: false, reason: `${file.path} on ${machine} was not changed. No change that fits the file came back after three tries. The last problem: ${problem}` };
+}
+
+async function editServerFile(args: Record<string, string>, live: boolean) {
+  const { machine = "", path = "" } = args;
+  const name = path.split("/").pop() || path;
+  say("info", `${name} update started`);
+  stage(`Reading ${name}`, 10);
+  const file = await readServerFile(machine, path);
+  if (!file.ok) return { ok: false, summary: `${path} was not changed: ${file.reason}` };
+  if (sha256(file.content) !== args.before) return { ok: false, summary: `${path} was changed by someone after it was read, so it was not touched. Ask again and the change is worked out on the new file.` };
+  const next = applyEdits(file.content, unpackEdits(args.edits || ""));
+  if (!next.ok || sha256(next.content) !== args.after) return { ok: false, summary: `The change no longer gives the file that was shown, so ${path} was not touched.` };
+  const built = editFileScript(path, next.content, args.before);
+  if (!built.ok) return { ok: false, summary: built.reason };
+  say("ok", `${name} is still the version the plan was made for`);
+  if (!live) say("info", "Live writes are off, so nothing is written");
+  if (!live) return { ok: true, summary: `Would back up and change ${path} on ${machine}. Live writes are off, so nothing was changed.\n${args.diff || ""}` };
+  stage(`Backing up and writing ${name}`, 50);
+  const ran = await runServerScript(machine, built.script, "", { command: `cp -p ${path} ${path}.bak-<time> && tee ${path} < <the new version, checked by its fingerprint>`, output: true });
+  say(ran.ok ? "ok" : "fail", ran.ok ? `${name} update completed, the old version is kept as a backup` : `${name} was not updated`);
+  const said = ran.summary.replace(/^Connected to .*\n/, "").trim();
+  return { ok: ran.ok, summary: ran.ok ? `Changed ${path} on ${machine}. ${args.change || ""}\n${said}\n${args.diff || ""}` : said };
 }
 
 /** Resolve a name through public resolvers, waiting for the expected answer when one is given. */
@@ -3413,8 +3755,8 @@ async function createJenkinsJob(args: Record<string, string>, live: boolean) {
 const ERROR_LINE_RE = /\b(error|exception|fatal|panic|traceback)\b|\s5\d\d\s/i;
 
 /** Error lines for a service in the last N minutes, from Grafana logs. "error_lines=N" is what the backend reads. */
-export async function errorRate(service: string, minutes = 10) {
-  const span = Math.max(1, Math.min(180, Number.isFinite(minutes) ? minutes : 10));
+export async function errorRate(service: string, minutes = 30) {
+  const span = Math.max(1, Math.min(30 * 24 * 60, Number.isFinite(minutes) ? minutes : 30));
   const end = Date.now();
   try {
     const found = await searchGrafanaLogs(service, "", { start: end - span * 60_000, end });
@@ -3435,9 +3777,10 @@ export async function runningDigest(service: string, machine = "", expected = ""
   if (!names.length) return { ok: false, summary: `No running container matches ${service} on ${opened.machine.id}.` };
   const lines: string[] = [];
   for (const name of names.slice(0, 4)) {
-    const out = await sshExec(opened.host, opened.user, opened.pem, `docker inspect --format '{{index .RepoDigests 0}} {{.Config.Image}}' ${name}`).catch(() => "");
-    const digest = out.match(/sha256:[0-9a-f]{64}/)?.[0] || "";
-    const image = out.trim().split(/\s+/)[1] || "";
+    // The digest is on the image, not on the container, so the container's image is looked up first.
+    const out = await sshExec(opened.host, opened.user, opened.pem, `docker inspect --format '{{.Config.Image}}' ${name}; docker image inspect --format '{{range .RepoDigests}}{{.}} {{end}}' $(docker inspect --format '{{.Image}}' ${name})`).catch(() => "");
+    const image = out.trim().split(/\s+/)[0] || "";
+    const digest = digestFor(image, out.split("\n").slice(1).join(" "));
     lines.push(`${name}: running_digest=${digest || "unknown"} image=${image}${expected && digest ? (digest === expected ? " (matches)" : " (MISMATCH)") : ""}`);
   }
   return { ok: true, summary: `On ${opened.machine.id}:\n${lines.join("\n")}` };
@@ -3498,4 +3841,95 @@ export async function previousRelease(service: string, repo: string): Promise<{ 
   const fixed = tags.filter((tag) => !/^(gold|latest|stable|prod)$/i.test(tag)).sort().reverse();
   if (!fixed.length) return { tag: "", digest, reason: `no fixed tag points to the running image ${digest.slice(0, 19)}…` };
   return { tag: fixed[0], digest, reason: "" };
+}
+
+// Release monitor reads -----------------------------------------------------------------------------------------
+
+const CONTAINER_NAME = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/;
+const MONITOR_SSH_MS = 25_000;
+
+/** The registry digest of an image, out of "repo@sha256:..." entries. The entry of the same repository wins. */
+function digestFor(image: string, repoDigests: string) {
+  const entries = repoDigests.split(/\s+/).filter((entry) => /@sha256:[0-9a-f]{64}$/.test(entry));
+  const own = entries.find((entry) => imageRepo(entry) === imageRepo(image)) || entries[0] || "";
+  return own.split("@")[1] || "";
+}
+
+/** Where a deploy job puts its containers: the server, the key for it, the container names and the tag saved on the job. */
+export async function releaseTarget(job: string): Promise<Target> {
+  const none = (reason: string, tag = "", branch = ""): Target => ({ ok: false, reason, key: "", host: "", user: "", pem: "", machine: "", containers: [], tag, branch });
+  const session = await jenkinsSession();
+  if ("refusal" in session) return none(session.refusal);
+  const located = await jenkinsLocate(session, job);
+  if ("error" in located) return none(located.error || "the pipeline was not found");
+  const { script: source } = await readPipelineScript(session, located.path);
+  if (!source) return none(`the pipeline script of ${job} could not be read`);
+  // Groovy takes either quote. The readers below look for double quotes, and for a bare name after --name.
+  const script = source.replace(/'([A-Za-z0-9_.-]+)'/g, '"$1"').replace(/(--name(?:=|\s+))"([^"$]+)"/g, "$1$2");
+  const saved = (name: string) =>
+    script.match(new RegExp(`name:\\s*['"]${name}['"][^\\n]*defaultValue:\\s*['"]([^'"]*)['"]`))?.[1] || script.match(new RegExp(`^\\s*${name}\\s*=\\s*['"]?([A-Za-z0-9._/-]+)`, "m"))?.[1] || "";
+  const tag = saved("TAG");
+  const branch = saved("BRANCH");
+  const direct = script.match(/\bssh\b[^\n]*?\s([a-z_][a-z0-9_-]{0,31})@([A-Za-z0-9][A-Za-z0-9.-]+)/);
+  const address = deployTarget(script) || (direct ? { user: direct[1], host: direct[2] } : null);
+  // Pipelines named CloudRun or GKE run on the production app server too, so every job without an address falls back to it.
+  const product = /metantz/i.test(`${job} ${address?.host || ""}`) ? "metantz" : "sprouts";
+  const machines = loadMachines().filter((machine) => machine.pem);
+  const known = address ? await Promise.all(machines.map(async (machine) => ({ machine, at: await knownAddresses(machine).catch(() => [] as string[]) }))) : [];
+  // The machine whose own address is in the pipeline, else the product's production app server.
+  const owner = known.find((item) => item.at.includes(address!.host))?.machine;
+  const machine = owner || machines.find((item) => item.product === product && item.env === "prod" && item.role === "app");
+  if (!machine) return none("no server in the machine list matches its pipeline", tag, branch);
+  const opened = await openMachine(machine.id);
+  if (!opened.pem) return none(opened.summary, tag, branch);
+  // The pipeline can hold an address that only works inside Azure, or an old one. A known server is opened where it is now.
+  const host = address && !owner ? address.host : opened.host;
+  if (!host) return none(opened.summary, tag, branch);
+  const user = address && !owner ? address.user || opened.user : opened.user;
+  const { pem } = opened;
+  return { ok: true, reason: "", key: `${user}@${host}`, host, user, pem, machine: machine.id, containers: serviceContainers(script).filter((name) => CONTAINER_NAME.test(name)), tag, branch };
+}
+
+/** Run one read-only docker script on the target. $D is docker, with sudo when the account needs it. */
+async function dockerRead(target: Target, script: string) {
+  const command = `D=docker; $D ps -q >/dev/null 2>&1 || D="sudo -n docker"; if $D ps -q >/dev/null 2>&1; then ${script}; echo OPS_END; else echo OPS_NO_DOCKER; fi`;
+  const out = await quietly(() => sshExec(target.host, target.user, target.pem, command, MONITOR_SSH_MS));
+  if (/^OPS_NO_DOCKER$/m.test(out)) throw new Error(`Docker did not answer on ${target.machine || target.host}`);
+  if (!/^OPS_END$/m.test(out)) throw new Error(`The reading on ${target.machine || target.host} was cut off`);
+  return out.replace(/^OPS_END$/m, "").trim();
+}
+
+export async function releaseList(target: Target): Promise<Listed[]> {
+  const out = await dockerRead(target, "$D ps -a --no-trunc --format '{{.Names}}|{{.Image}}|{{.ID}}'");
+  return out
+    .split("\n")
+    .map((line) => line.trim().split("|"))
+    .filter((row) => row.length === 3 && CONTAINER_NAME.test(row[0]))
+    .map(([name, image, id]) => ({ name, image, id }));
+}
+
+export async function releaseStates(target: Target, names: string[]): Promise<ContainerState[]> {
+  const wanted = names.filter((name) => CONTAINER_NAME.test(name));
+  if (!wanted.length) return [];
+  const format = "{{.Id}}|{{.State.Status}}|{{.RestartCount}}|{{.State.ExitCode}}|{{.State.OOMKilled}}|{{.State.StartedAt}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}|{{.Config.Image}}|{{.State.Error}}";
+  const out = await dockerRead(
+    target,
+    `for n in ${wanted.join(" ")}; do s=$($D inspect --type container --format '${format}' "$n" 2>/dev/null); if [ -n "$s" ]; then echo "OPSC|$n|$s"; echo "OPSD|$n|$($D image inspect --format '{{range .RepoDigests}}{{.}} {{end}}' "$($D inspect --type container --format '{{.Image}}' "$n")" 2>/dev/null)"; else echo "OPSC|$n"; fi; done`,
+  );
+  const lines = out.split("\n");
+  return wanted.map((name) => {
+    const row = lines.find((line) => line.startsWith(`OPSC|${name}|`))?.split("|").slice(2);
+    const missing: ContainerState = { name, id: "", status: "missing", restarts: 0, exitCode: 0, oomKilled: false, startedAt: "", health: "", image: "", digest: "", error: "" };
+    if (!row) return missing;
+    const [id, status, restarts, exitCode, oom, startedAt, health, image, ...error] = row;
+    const digests = lines.find((line) => line.startsWith(`OPSD|${name}|`))?.split("|")[2] || "";
+    return { name, id, status, restarts: Number(restarts) || 0, exitCode: Number(exitCode) || 0, oomKilled: oom === "true", startedAt, health: health === "none" ? "" : health, image, digest: digestFor(image, digests), error: error.join("|").trim() };
+  });
+}
+
+/** What a container wrote in the last 30 minutes, with times, and with secrets removed. Its last lines when it was silent. */
+export async function releaseLogs(target: Target, name: string) {
+  if (!CONTAINER_NAME.test(name)) return "";
+  const recent = await dockerRead(target, `$D logs --timestamps --since 30m ${name} 2>&1 | tail -c 400000`);
+  return recent || dockerRead(target, `$D logs --timestamps --tail 200 ${name} 2>&1 | tail -c 60000`);
 }

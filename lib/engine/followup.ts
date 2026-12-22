@@ -20,6 +20,7 @@ export const FOLLOWUP_TOOLS = [
   "grafana.query",
   "obs.service_health",
   "jenkins.query",
+  "jenkins.repos",
   "vm.status",
   "vm.ssh",
   "azure.health",
@@ -66,16 +67,19 @@ export async function planFollowUp(
   const done = steps
     .map((step) => `Step ${step.id} ${step.tool} ${JSON.stringify(step.args || {})} -> ${step.status || "not run"}: ${String(step.summary || "").replace(/<!--report:[a-z_]+ [\s\S]*?-->/g, "").slice(0, 1500)}`)
     .join("\n");
+  const read = [...new Set(steps.filter((step) => /^(logs|prom|grafana|obs)\./.test(step.tool)).map((step) => step.args?.service || "").filter((name) => name && name !== "all"))];
   const content = [
     "You check whether the reads below answer the person's question. Reply with JSON only.",
     'If they answer it, reply {"done":true,"why":"one sentence"}.',
     'If not, reply {"steps":[{"tool":"","args":{}}],"why":"one sentence"} with at most three more read-only steps that fill the gap.',
     `Read tools you may use: ${FOLLOWUP_TOOLS.join(", ")}. No tool may change anything.`,
     "vm.ssh takes args.machine (a machine id) and args.command: one read-only line. Pipes into grep, head, tail, awk, sort, uniq, wc, cut or jq and && are allowed; ;, loops, $( ), backticks and redirection are refused.",
+    "Logs are read for the time the question names, or the last 30 minutes when it names none. docker logs and journalctl over vm.ssh take --since with that same time.",
     "Do not repeat a step that already succeeded with the same arguments. When a step failed, try a different source or a narrower query instead.",
     machine ? `Stay on server ${machine}.` : "",
     `Machines: ${machines || "none"}.`,
     `Services: ${services || "none"}.`,
+    read.length ? `This question is about ${read.join(", ")}. Use exactly that name in args.service and args.container; do not swap it for a similar name in the list above.` : "",
     `Round ${round} of ${MAX_FOLLOWUP_ROUNDS}.`,
     `Question: ${prompt.slice(0, 4000)}`,
     `Reads so far:\n${done}`,

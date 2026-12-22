@@ -60,7 +60,7 @@ export const NOTICE_TEMPLATES: Record<string, { title: string; summary: string; 
   },
 };
 
-/** Approval and incident mail. Approval rows go to admins. Incident rows go to every operator. */
+/** Approval and incident mail. Approval rows go to admins. Incident rows go to the team (TEAM_ALERT_EMAIL) and the admins. */
 export const EMAIL_TEMPLATES: MessageTemplate[] = [
   {
     id: "email-approval",
@@ -87,8 +87,15 @@ export const EMAIL_TEMPLATES: MessageTemplate[] = [
     id: "email-health",
     kind: "email",
     workflow: "health",
-    title: "{{service}} is {{status}}",
-    body: "{{service}} failed a health check.\nStatus: {{status}}\nOpen Service health and choose Investigate for the live trace.\nServices whose secrets are not configured stay unmonitored and do not send this mail.",
+    title: "{{headline}}",
+    body: "{{lines}}\n\nOpen Service health and choose Investigate for the live trace.\nServices whose secrets are not configured stay unmonitored and do not send this mail.",
+  },
+  {
+    id: "email-release-problem",
+    kind: "email",
+    workflow: "release_problem",
+    title: "{{count}} failed in the {{workflow}}",
+    body: "{{lines}}\n\n{{running}}\n\nOpen the chat of this release in the console for the full report and the logs.",
   },
 ];
 

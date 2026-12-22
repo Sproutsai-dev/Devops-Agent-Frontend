@@ -9,7 +9,8 @@ import { readJson } from "@/lib/api";
 import { useStage } from "@/lib/stage-context";
 import { displayServerName } from "@/lib/server-name";
 import { formatIst } from "@/lib/time";
-import { api } from "@/lib/core";
+import { TurnPanel } from "@/components/chat/live-panel";
+import { sendTurn, useActiveTurn } from "@/lib/turn-client";
 
 type Svc = {
   name: string;
@@ -48,6 +49,7 @@ export default function HealthPage() {
   const [busy, setBusy] = useState("");
   const [focus, setFocus] = useState("");
   const router = useRouter();
+  const turn = useActiveTurn();
   const { stage, servers, entries, setStage } = useStage();
   const current = entries.find((entry) => entry.id === stage);
   const noMetrics = Boolean(current && !current.metrics);
@@ -121,11 +123,7 @@ export default function HealthPage() {
     const status = services.find((service) => service.name === name)?.status;
     const how = status === "degraded" || status === "down" ? status : "slow";
     setBusy(name);
-    const res = await api("chats", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ content: `Why is ${name} ${how}${stage ? ` on ${displayServerName(stage)}` : ""} in the last hour?` }),
-    });
+    const res = await sendTurn("chats", { content: `Why is ${name} ${how}${stage ? ` on ${displayServerName(stage)}` : ""} in the last hour?` }, { text: name });
     const data = await res.json().catch(() => ({}));
     if (!res.ok || !data.chat?.id) {
       toast.error(data.detail || "Could not start this check.");
@@ -222,6 +220,11 @@ export default function HealthPage() {
         </PageHeader>
       }
     >
+      {busy && turn ? (
+        <div className="mb-6">
+          <TurnPanel key={turn.id} turnId={turn.id} />
+        </div>
+      ) : null}
       {loading && services.length === 0 ? (
         <div className="space-y-4">
           <Skeleton className="h-6 w-full" />

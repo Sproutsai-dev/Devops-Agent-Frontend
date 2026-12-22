@@ -1,16 +1,13 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { LivePanel } from "@/components/chat/live-panel";
 import { api } from "@/lib/core";
 import { stripRichMarker } from "@/lib/report-text";
+import { runProgress, terminalLines, type RunEvent } from "@/lib/run-progress";
 
 type Step = { id: number; tool: string; command?: string; status?: string; summary?: string };
-type Run = { run_id: string; state: string; workflow?: string; plan?: { steps: Step[] } };
-type TraceEvent = {
-  seq: number;
-  type: string;
-  payload: { command?: string; summary?: string; ok?: boolean; tool?: string; percent?: number };
-};
+type Run = { run_id: string; state: string; workflow?: string; release?: { phase: string }; plan?: { steps: Step[] } };
 
 /**
  * Prune image ids stay in the stored log. The terminal shows the command and the reclaimed total.
@@ -24,116 +21,75 @@ function terminalOutput(raw: string) {
   return space || "Total reclaimed space: not in the saved log.";
 }
 
-/** Live percent and the commands the investigation is running, then the same trace after it finishes. */
+const ACTIVE = new Set(["running", "aborting"]);
+const ENDING: Record<string, string> = { succeeded: "Finished", failed: "Stopped", aborted: "Aborted and undone", abort_failed: "The abort is incomplete", paused: "Paused", awaiting_input: "Waiting for you", awaiting_approval: "Waiting for approval", awaiting_review: "Waiting for your review" };
+
+function titleFor(run: Run, running: boolean) {
+  if (run.workflow === "ssh") return "Terminal";
+  if (!running) return "What was done";
+  if (run.state === "aborting") return "Aborting and undoing";
+  if (run.release && ["monitoring", "rolling_back"].includes(run.release.phase)) return "Monitoring the release";
+  if (run.workflow === "staging" || run.release) return "Deploying";
+  if (run.workflow === "container_control") return "Changing containers";
+  if (run.workflow === "file_edit") return "Updating files";
+  if (run.workflow === "fix") return "Finding and fixing the failure";
+  return "Running the plan";
+}
+
+/** The plan while it runs: the current operation, the percent and the live terminal. Afterwards, the same record. */
 export function InvestigationTrace({ run }: { run: Run }) {
-  const [events, setEvents] = useState<TraceEvent[]>([]);
-  const total = Math.max(run.plan?.steps.length || 1, 1);
-  const fromPlan = run.plan?.steps.filter((step) => step.status === "succeeded" || step.status === "failed").length || 0;
-  const fromEvents = events.filter((event) => event.type === "step.finished").length;
-  const done = Math.max(fromPlan, fromEvents);
-  const running = run.state === "running";
-  const livePercent = [...events].reverse().find((event) => event.type === "step.progress")?.payload.percent;
-  const pct = !running ? 100 : typeof livePercent === "number" ? Math.min(99, Math.max(livePercent, Math.round((done / total) * 100))) : Math.min(99, Math.round((done / total) * 100));
+  const [events, setEvents] = useState<RunEvent[]>([]);
+  const running = ACTIVE.has(run.state);
 
   useEffect(() => {
     let after = 0;
     let stop = false;
-    // Pull new events. While the run is open, keep pulling so the terminal moves with the checks.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    // While the run works, the next look starts when the last one is back, so a slow answer is never asked for twice.
     async function pull() {
-      const res = await api(`runs/${run.run_id}/events?after=${after}`);
-      if (!res.ok) return;
-      const data = (await res.json()) as { events?: TraceEvent[] };
-      const next = data.events || [];
-      if (!next.length) return;
-      after = next[next.length - 1].seq;
-      // A second fetch after the run finishes repeats seq 1. Keep each event once.
-      setEvents((prev) => {
-        const seen = new Set(prev.map((event) => event.seq));
-        const fresh = next.filter((event) => !seen.has(event.seq));
-        return fresh.length ? [...prev, ...fresh] : prev;
-      });
+      const res = await api(`runs/${run.run_id}/events?after=${after}`).catch(() => null);
+      const next = res?.ok ? ((await res.json().catch(() => ({}))) as { events?: RunEvent[] }).events || [] : [];
+      if (stop) return;
+      if (next.length) {
+        after = next[next.length - 1].seq;
+        // The run is read again from its start when it ends. Each event is kept once.
+        setEvents((all) => {
+          const seen = new Set(all.map((event) => event.seq));
+          const fresh = next.filter((event) => !seen.has(event.seq));
+          return fresh.length ? [...all, ...fresh].sort((a, b) => a.seq - b.seq) : all;
+        });
+      }
+      if (running) timer = setTimeout(() => void pull(), 700);
     }
     void pull();
-    if (!running) return;
-    const timer = setInterval(() => {
-      if (!stop) void pull();
-    }, 800);
     return () => {
       stop = true;
-      clearInterval(timer);
+      clearTimeout(timer);
     };
   }, [run.run_id, running]);
 
-  const lines: { kind: "cmd" | "out"; text: string }[] = [];
-  if (events.length) {
-    const progress: string[] = [];
-    for (const event of events) {
-      if (event.type === "step.started" && event.payload.command) {
-        progress.length = 0;
-        lines.push({ kind: "cmd", text: event.payload.command });
-      }
-      // Connection lines stay. A repeating build line replaces only the previous build line.
-      if (event.type === "step.progress" && event.payload.summary) {
-        const text = event.payload.summary;
-        if (text.startsWith("$ ")) lines.push({ kind: "cmd", text: text.slice(2) });
-        else if (progress[progress.length - 1] !== text) {
-          const previous = progress[progress.length - 1] || "";
-          if (/^(Build |Waiting )/.test(text) && /^(Build |Waiting )/.test(previous)) progress[progress.length - 1] = text;
-          else progress.push(text);
-        }
-      }
-      if (event.type === "step.finished") {
-        progress.length = 0;
-        const fromPlan = run.plan?.steps.find((step) => step.summary && step.summary.length > (event.payload.summary || "").length)?.summary || "";
-        const text = fromPlan || event.payload.summary || (event.payload.ok ? "done" : "failed");
-        if (!text.startsWith("AZURE_ACCOUNT")) lines.push({ kind: "out", text: terminalOutput(text) });
-      }
-    }
-    for (const text of progress) lines.push({ kind: "out", text: terminalOutput(text) });
-  } else {
-    for (const step of run.plan?.steps || []) {
-      lines.push({ kind: "cmd", text: step.command || step.tool });
-      if (step.summary) lines.push({ kind: "out", text: terminalOutput(step.summary) });
-    }
-  }
-
+  const steps = useMemo(() => run.plan?.steps || [], [run.plan]);
+  const progress = runProgress(run.state, steps, events);
+  const lines = useMemo(() => {
+    const told = terminalLines(events).map((line) => (line.kind === "out" ? { ...line, text: terminalOutput(line.text) } : line));
+    if (told.length) return told;
+    // A run from before events were kept still has its steps.
+    return steps.flatMap((step) => [
+      { kind: "cmd" as const, text: step.command || step.tool, step: step.id },
+      ...(step.summary ? [{ kind: "out" as const, text: terminalOutput(step.summary), step: step.id }] : []),
+    ]);
+  }, [events, steps]);
+  const first = events.find((event) => event.type === "step.started") || events[0];
   return (
-    <section className="rounded-[3px] border border-[var(--rule)] bg-[color-mix(in_srgb,var(--paper)_55%,white)] p-4">
-      <div className="mb-2 flex items-center justify-between text-sm">
-        <span className="font-medium">
-          {run.workflow === "ssh"
-            ? "Terminal"
-            : running
-              ? run.workflow === "staging"
-                ? "Deploying"
-                : run.workflow === "container_control"
-                  ? "Changing containers"
-                  : "Preparing the report"
-              : run.workflow === "container_control"
-                ? "Container change"
-                : "Investigation trace"}
-        </span>
-        <span className="tabular-nums text-[var(--quiet)]">{pct}%</span>
-      </div>
-      <div
-        className="mb-3 h-[3px] overflow-hidden bg-[var(--rule)]"
-        role="progressbar"
-        aria-valuenow={pct}
-        aria-valuemin={0}
-        aria-valuemax={100}
-        aria-label="Investigation progress"
-      >
-        <div className="h-full rounded-full bg-[var(--ink)] transition-all" style={{ width: `${pct}%` }} />
-      </div>
-      <div className="ops-terminal-log bg-[#1c1a16] p-3 font-mono text-xs leading-5 text-[#e9e1cc]">
-        {lines.length === 0 && <p className="text-[#d8c79a]">Waiting for the first source…</p>}
-        {lines.map((line, index) => (
-          <p key={`${line.kind}-${index}`} className={line.kind === "cmd" ? "whitespace-pre-wrap text-[#d8c79a]" : "whitespace-pre-wrap text-[#cfc6b0]"}>
-            {line.kind === "cmd" ? `$ ${line.text}` : line.text}
-            {running && index === lines.length - 1 ? <span className="ops-terminal-cursor" /> : null}
-          </p>
-        ))}
-      </div>
-    </section>
+    <LivePanel
+      title={titleFor(run, running)}
+      now={running ? progress.now || "Starting" : ENDING[run.state] || run.state}
+      percent={progress.percent}
+      right={steps.length ? (running && progress.current ? `step ${progress.current} of ${steps.length}` : `${progress.done} of ${steps.length} step${steps.length === 1 ? "" : "s"}`) : ""}
+      lines={lines}
+      running={running}
+      startedAt={first?.ts}
+      steps={steps.length > 1}
+    />
   );
 }

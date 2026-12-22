@@ -91,6 +91,7 @@ function answeredHere(joined: string): boolean {
   const head = joined.split("/")[0];
   return (
     head === "chats" ||
+    head === "live" ||
     head === "projects" ||
     head === "runs" ||
     head === "operators" ||
@@ -227,7 +228,7 @@ async function handle(request: Request, ctx: { params: Promise<{ path: string[] 
         configured: m.configured,
         keyless: m.keyState === "not_needed",
         key: m.keyState,
-        azure: m.azure ? { name: m.azure.name, group: m.azure.group, size: m.azure.size, power: m.azure.power, ip: m.azure.privateIp, os: m.azure.os } : null,
+        azure: m.azure ? { name: m.azure.name, group: m.azure.group, size: m.azure.size, power: m.azure.power, ip: m.azure.privateIp, public_ip: m.azure.publicIp, os: m.azure.os } : null,
         tailnet: m.tailnet ? { name: m.tailnet.name, ip: m.tailnet.ip, online: m.tailnet.online, os: m.tailnet.os } : null,
       })),
       servers: servers?.entries || [],
@@ -357,7 +358,7 @@ async function handle(request: Request, ctx: { params: Promise<{ path: string[] 
     const content = String(body.content || "");
     // Every question is a chat turn, so the decision service has its chat memory.
     try {
-      return Response.json(await startChatTurn(principal, content, { origin, chatId: body.chat_id, projectId: body.project_id }));
+      return Response.json(await startChatTurn(principal, content, { origin, chatId: body.chat_id, projectId: body.project_id, turnId: String(body.turn || "") }));
     } catch (err) {
       return jsonError(err instanceof Error ? err.message : "refused", 400);
     }
@@ -420,6 +421,13 @@ async function handle(request: Request, ctx: { params: Promise<{ path: string[] 
     }
   }
 
+  // What is being done for a message right now: polled by the chat until the answer is there.
+  if (joined === "live" && request.method === "GET") {
+    const { readTurn } = await import("../../../../lib/live");
+    const turn = readTurn({ id: url.searchParams.get("turn") || "", chat_id: url.searchParams.get("chat") || "" }, principal, Number(url.searchParams.get("after") || 0) || 0);
+    return Response.json({ turn }, { headers: NO_STORE });
+  }
+
   const choiceMatch = joined.match(/^chats\/([^/]+)\/choices\/([^/]+)$/);
   if (choiceMatch && (request.method === "POST" || request.method === "DELETE")) {
     try {
@@ -429,7 +437,7 @@ async function handle(request: Request, ctx: { params: Promise<{ path: string[] 
       }
       const body = await request.json().catch(() => ({}));
       return Response.json(
-        await answerChatChoice(principal, decodeURIComponent(choiceMatch[1]), decodeURIComponent(choiceMatch[2]), String(body.option_id || ""), publicOrigin(request)),
+        await answerChatChoice(principal, decodeURIComponent(choiceMatch[1]), decodeURIComponent(choiceMatch[2]), String(body.option_id || ""), publicOrigin(request), String(body.turn || "")),
       );
     } catch (err) {
       const status = (err as { status?: number }).status;
@@ -448,6 +456,7 @@ async function handle(request: Request, ctx: { params: Promise<{ path: string[] 
           origin: publicOrigin(request),
           chatId: body.chat_id,
           projectId: body.project_id,
+          turnId: String(body.turn || ""),
           attachment,
         }),
       );
@@ -663,7 +672,7 @@ async function handle(request: Request, ctx: { params: Promise<{ path: string[] 
     if (denied) return denied;
     const body = await request.json().catch(() => ({}));
     try {
-      const result = await approveByToken(emailTok[1], principal, body.decision === "reject" ? "reject" : "approve");
+      const result = await approveByToken(emailTok[1], principal, body.decision === "reject" ? "reject" : "approve", false);
       const chat = await getChatByRun(principal, result.run?.run_id || "");
       return Response.json({ ...result, chat_id: chat?.id });
     } catch (err) {
@@ -702,7 +711,7 @@ async function handle(request: Request, ctx: { params: Promise<{ path: string[] 
   if (approveMatch && request.method === "POST") {
     const body = await request.json();
     try {
-      return Response.json(await approve(approveMatch[1], principal, body.plan_hash, body.typed_name, false, body.auto_rollback === true));
+      return Response.json(await approve(approveMatch[1], principal, body.plan_hash, body.typed_name, false, body.auto_rollback === true, false));
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (msg === "missing run") return jsonError(msg, 404);

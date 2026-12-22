@@ -4,14 +4,17 @@ import Link from "next/link";
 import { useParams } from "next/navigation";
 import { useEffect, useState } from "react";
 import { PlanCard } from "@/components/cards/plan-card";
+import { InvestigationTrace } from "@/components/chat/investigation-trace";
+import { Markdown } from "@/components/chat/markdown";
+import { StepBlocks } from "@/components/chat/step-blocks";
 import { AgentCanvas } from "@/components/canvas/agent-canvas";
 import { RunsList } from "@/components/runs/runs-list";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Button } from "@/components/ui/button";
 import { useMe } from "@/lib/me-context";
 import { api } from "@/lib/core";
-
-type EventRow = { seq: number; type: string; payload?: Record<string, unknown>; ts?: number };
+import { stepTitle } from "@/lib/labels";
+import { reportBlocks } from "@/lib/report-blocks";
 
 export default function RunPage() {
   const params = useParams<{ id: string }>();
@@ -27,9 +30,8 @@ export default function RunPage() {
       agent: string;
       gate?: string;
       report?: string;
-      plan?: { hash: string; max_tier: string; typed_target?: string; steps: { id: number; tool: string; tier: string; job?: string; status?: string; summary?: string }[] };
+      plan?: { hash: string; max_tier: string; typed_target?: string; steps: { id: number; tool: string; tier: string; job?: string; status?: string; summary?: string; args?: Record<string, string> }[] };
     };
-    events: EventRow[];
     kill_switch?: boolean;
   } | null>(null);
 
@@ -119,15 +121,9 @@ export default function RunPage() {
           </TabsList>
           <TabsContent value="conversation" className="flex-1 overflow-auto p-4 md:p-6">
             <PlanCard run={run} onApproved={() => setRefreshToken((n) => n + 1)} paused={paused} />
-            <h2 className="mt-6 mb-2 text-sm font-semibold">What I did</h2>
-            {data.events.length === 0 && <p className="text-sm text-[var(--quiet)]">No events yet.</p>}
-            <ol className="space-y-2">
-              {data.events.map((e) => (
-                <li key={e.seq} className="rounded-lg border border-[var(--rule)] bg-[color-mix(in_srgb,var(--paper)_55%,white)] px-3 py-2 text-xs">
-                  <span className="font-mono text-[var(--quiet)]">{e.seq}</span> {e.type}
-                </li>
-              ))}
-            </ol>
+            <div className="mt-6">
+              <InvestigationTrace key={run.run_id} run={run} />
+            </div>
           </TabsContent>
           <TabsContent value="canvas" className="flex-1 overflow-hidden p-4 md:p-6">
             <AgentCanvas workflow={run.workflow} steps={steps} />
@@ -136,14 +132,14 @@ export default function RunPage() {
             <ol className="space-y-2">
               {steps.map((s) => (
                 <li key={s.id} className="rounded-lg border border-[var(--rule)] bg-[color-mix(in_srgb,var(--paper)_55%,white)] p-3 text-sm">
-                  <span className="font-mono text-xs">{s.tier}</span> {s.tool} {s.job || ""} {s.status || ""}
-                  {s.summary && <p className="mt-1 text-xs text-[var(--ok)]">{s.summary}</p>}
+                  <span className="font-mono text-xs">{s.tier}</span> {stepTitle(s)} <span className="text-xs text-[var(--quiet)]">{s.status || ""}</span>
+                  {s.summary && <StepBlocks blocks={reportBlocks(s)} />}
                 </li>
               ))}
             </ol>
           </TabsContent>
           <TabsContent value="report" className="flex-1 overflow-auto p-4 md:p-6">
-            <pre className="rounded-[3px] border border-[var(--rule)] bg-[color-mix(in_srgb,var(--paper)_55%,white)] p-4 font-mono text-xs whitespace-pre-wrap">{run.report || "Report is written when the run finishes."}</pre>
+            {run.report ? <Markdown text={run.report} /> : <p className="text-sm text-[var(--quiet)]">Report is written when the run finishes.</p>}
             {run.report && (
               <Button
                 className="mt-3"

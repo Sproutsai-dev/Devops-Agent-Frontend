@@ -18,7 +18,8 @@ const nextConfig: NextConfig = {
   },
   // Interactive console: session cookies, live SSE and role-aware APIs must stay dynamic.
   cacheComponents: false,
-  serverExternalPackages: ["nodemailer"],
+  // ssh2 loads a compiled add-on when the machine can build one; bundling it fails the production build.
+  serverExternalPackages: ["nodemailer", "ssh2"],
   // Hide the Next.js "N" badge so it cannot cover Home tiles or the inbox in preview.
   devIndicators: false,
   turbopack: {

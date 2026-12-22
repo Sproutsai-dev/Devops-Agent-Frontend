@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { find, insert, patch } from "./db";
-import { adminEmails, operatorEmails } from "./operators";
+import { adminEmails, operatorEmails, teamEmails } from "./operators";
 import { sendMail } from "./core.js";
 import { renderEmail } from "./templates";
 
@@ -74,7 +74,8 @@ async function deliver(recipients: string[], subject: string, body: string, rela
     } catch {
       status = "failed";
     }
-    await insert("emails", { id, to_email: to, subject, body, related_run_id: relatedId, status });
+    // The record is only history. A database that is away must not stop the mail to the next person.
+    await insert("emails", { id, to_email: to, subject, body, related_run_id: relatedId, status }).catch(() => undefined);
   }
 }
 
@@ -124,12 +125,25 @@ export async function notifyAdminsOfSources(down: { name: string; status: string
   await deliver(await operatorEmails(), subject, body, "sources");
 }
 
-/** Mail every operator when a measured service is down. Unmonitored is not an incident. */
-export async function notifyAdminsOfUnhealthy(service: string, status: string) {
-  const rendered = renderEmail("health", { service, status });
-  const subject = rendered.subject;
-  const body = rendered.body;
-  await deliver(await operatorEmails(), subject, body, `health-${service}`);
+/** Mail the team when measured services go down or degrade. One mail per check, however many services changed. */
+export async function notifyTeamOfUnhealthy(services: { name: string; status: string; reason?: string }[]) {
+  if (!services.length) return;
+  const { subject, body } = renderEmail("health", {
+    headline: services.length === 1 ? `${services[0].name} is ${services[0].status}` : `${services.length} services are down or degraded`,
+    lines: services.map((item) => `${item.name} is ${item.status}${item.reason ? `: ${item.reason}` : ""}`).join("\n"),
+  });
+  await deliver(await teamEmails(), subject, body, services.length === 1 ? `health-${services[0].name}` : "health");
+}
+
+/** Mail the team when a release left a service failing, rolled back, or not deployed. */
+export async function notifyTeamOfRelease(release: { run_id: string; workflow: string; problems: string[]; running: string[] }) {
+  const { subject, body } = renderEmail("release_problem", {
+    count: release.problems.length === 1 ? "1 service" : `${release.problems.length} services`,
+    workflow: release.workflow.replaceAll("_", " "),
+    lines: release.problems.join("\n\n"),
+    running: release.running.length ? `Running successfully: ${release.running.join(", ")}` : "",
+  });
+  await deliver(await teamEmails(), subject, body, release.run_id);
 }
 
 export async function listEmails() {

@@ -4,9 +4,10 @@ import { useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { Paperclip, ArrowUp, X } from "lucide-react";
 import { toast } from "sonner";
-import { ProcessingCard } from "@/components/chat/processing";
+import { TurnPanel } from "@/components/chat/live-panel";
 import { SproutsBars } from "@/components/sprouts/bars";
 import { api } from "@/lib/core";
+import { sendTurn, useActiveTurn } from "@/lib/turn-client";
 import { useLiveSuggestions } from "@/lib/use-suggestions";
 
 const MAX_FILE_BYTES = 1_000_000;
@@ -47,6 +48,7 @@ export function Composer({
   const [busy, setBusy] = useState(false);
   const [sent, setSent] = useState("");
   const router = useRouter();
+  const turn = useActiveTurn();
   const picker = useRef<HTMLInputElement>(null);
 
   async function chooseFile(list: FileList | null) {
@@ -112,16 +114,16 @@ export function Composer({
     setBusy(true);
     onSending?.(shown);
     try {
-      const res = await api("chats", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
+      const res = await sendTurn(
+        "chats",
+        {
           content: prompt || `Explain ${kept?.name || "the file"}.`,
           project_id: projectId,
           chat_id: chatId,
           attachment: kept ? { name: kept.name, text: kept.text } : undefined,
-        }),
-      });
+        },
+        { chatId, text: shown },
+      );
       const data = await res.json();
       if (!res.ok) {
         setText(prompt);
@@ -157,7 +159,7 @@ export function Composer({
           <div className="flex justify-end">
             <div className="display max-w-[80%] border-r-2 border-[var(--ink)] pr-4 text-right text-lg">{sent}</div>
           </div>
-          <ProcessingCard />
+          {turn ? <TurnPanel key={turn.id} turnId={turn.id} /> : null}
         </div>
       ) : null}
       {suggestions?.length && !busy ? (

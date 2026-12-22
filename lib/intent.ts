@@ -1,3 +1,4 @@
+import { dockerSince } from "./log-window";
 import { loadMachines, selectMachine, type Machine } from "./machines";
 
 /** One request, frozen before any model or tool runs. Later steps cannot widen it. */
@@ -142,8 +143,9 @@ function edgeAsk(prompt: string) {
   if (/\bgpu\b/.test(text)) return { action: "command", unit: "nvidia-smi" };
   if (/\bresolve\b/.test(text)) return { action: "command", unit: "getent hosts grafana-metrics.aiflow.net.in" };
   if (/\blogs\b/.test(text)) {
-    const tail = text.includes("50") ? "50" : "100";
-    return { action: "command", unit: unit ? `docker logs --tail ${tail} ${unit}` : "docker ps -a" };
+    // The period the person named, else the last 30 minutes. A line count is used only when they gave one.
+    const count = text.match(/\b(\d{1,4})\s+(?:log\s+)?lines\b/)?.[1];
+    return { action: "command", unit: unit ? `docker logs ${count ? `--tail ${count}` : `${dockerSince(prompt)} --tail 1000`} ${unit}` : "docker ps -a" };
   }
   if (/\brunning\b/.test(text)) return { action: "docker_ps", unit };
   return { action: "investigate", unit: prompt.slice(0, 200) };
@@ -261,11 +263,13 @@ export function classifyIntent(prompt: string): RequestScope {
       allowedTools:
         askedRelease === "staging"
           ? ["jenkins.build", "obs.verify_release"]
-          : askedRelease === "single_service_release"
-            ? ["plan.hold", "acr.promote_gold", "jenkins.set_tag", "jenkins.build", "obs.verify_release"]
-            : askedRelease === "patch_release" || askedRelease === "full_production_release" || askedRelease === "individual_prod_deploy"
-              ? ["plan.hold", "jenkins.set_tag", "jenkins.build", "obs.verify_release"]
-              : ["plan.hold"],
+          : askedRelease === "full_production_release"
+            ? ["plan.hold", "vm.run_script", "jenkins.set_tag", "jenkins.build", "obs.verify_release"]
+            : askedRelease === "single_service_release"
+              ? ["plan.hold", "acr.promote_gold", "jenkins.set_tag", "jenkins.build", "obs.verify_release"]
+              : askedRelease === "patch_release" || askedRelease === "individual_prod_deploy"
+                ? ["plan.hold", "jenkins.set_tag", "jenkins.build", "obs.verify_release"]
+                : ["plan.hold"],
       forbiddenWorkflows: ["ssh_connect", "prometheus_investigation"],
     };
   }

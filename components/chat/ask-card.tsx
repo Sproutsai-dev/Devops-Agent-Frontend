@@ -2,17 +2,13 @@
 
 import { useRef, useState } from "react";
 import { toast } from "sonner";
-import { api } from "@/lib/core";
+import { sendTurn } from "@/lib/turn-client";
 
 export type ContextAsk = { question: string; suggestions?: string[] };
 
 /** Send more context into the same chat. The backend reads a short reply as detail for the open question. */
 export async function sendMoreContext(chatId: string, text: string) {
-  const res = await api("chats", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ content: text, chat_id: chatId }),
-  });
+  const res = await sendTurn("chats", { content: text, chat_id: chatId }, { chatId, text });
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));
     toast.error(body.detail || "That could not be sent.");

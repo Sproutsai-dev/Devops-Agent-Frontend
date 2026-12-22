@@ -50,7 +50,7 @@ export type Decision = {
   needs_approval: boolean;
   choice: Choice | null;
   reply: string;
-  constraints: Record<string, unknown> & { allowed_tools?: string[]; allowed_jobs?: string[]; machine?: string; writes?: boolean; service?: string };
+  constraints: Record<string, unknown> & { allowed_tools?: string[]; allowed_jobs?: string[]; machine?: string; writes?: boolean; service?: string; steps?: DecisionStep[] };
   workflow: string;
   resolutions: Resolution[];
   slots: Record<string, unknown>;
@@ -165,6 +165,16 @@ export function decide(principal: Principal, chatId: string, question: string, c
   return call<Decision>(principal, "internal/decide", post({ chat_id: chatId, question, client_turn_id: clientTurnId }));
 }
 
+/** What the backend is doing while it plans this message. null when it does not answer or is an older version. */
+export async function planningProgress(principal: Principal, chatId: string, key: string, after: number) {
+  try {
+    const seen = await call<{ key: string; notes: { seq: number; kind: string; text: string; percent: number }[] }>(principal, `internal/chats/${encodeURIComponent(chatId)}/progress?after=${after}`, { signal: AbortSignal.timeout(3000) });
+    return Array.isArray(seen?.notes) ? { notes: seen.key === key ? seen.notes : [] } : null;
+  } catch {
+    return null;
+  }
+}
+
 export function choose(principal: Principal, chatId: string, choiceId: string, optionId: string) {
   return call<Decision>(principal, `internal/chats/${encodeURIComponent(chatId)}/choices/${encodeURIComponent(choiceId)}`, post({ option_id: optionId }));
 }
@@ -231,6 +241,18 @@ export async function executeOnBackend(principal: Principal, runId: string, step
 /** The person reviewed a plan below the threshold: confirm sends it on to approval; change drops it for a new plan. */
 export function reviewDecision(principal: Principal, decisionId: string, action: "confirm" | "change", note = "") {
   return call<Decision>(principal, `internal/decisions/${encodeURIComponent(decisionId)}/review`, post({ action, note }));
+}
+
+/** May the release monitor roll this one job back? Covered by the release's approval, checked and recorded by the backend. */
+export async function authorizeRollback(principal: Principal, runId: string, request: { job: string; tag: string; digest: string; gold_digest: string; failing_digest: string; reason: string; adds_tag?: boolean }) {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await call<{ ok: boolean; reason: string; live_writes?: boolean }>(principal, `internal/runs/${encodeURIComponent(runId)}/rollback/authorize`, post({ ...request, reason: request.reason.slice(0, 2000) }));
+    } catch (err) {
+      if (attempt === 3 || !(err instanceof BackendUnavailable)) return { ok: false, reason: err instanceof Error ? err.message : "The decision service did not answer." };
+      await new Promise((resolve) => setTimeout(resolve, 2000 * attempt));
+    }
+  }
 }
 
 /** Stop a run in the backend gate: no further step is authorized, only the undo steps approved with the plan. */

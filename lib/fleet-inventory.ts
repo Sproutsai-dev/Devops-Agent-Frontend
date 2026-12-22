@@ -1,9 +1,7 @@
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
+import { azureVmList } from "./azure-vms";
 import { listMachines, pemFolder, type Machine as TailnetMachine, type TailscaleState } from "./fleet";
 import { loadMachines, type Machine as ConfigMachine } from "./machines";
-
-const exec = promisify(execFile);
+import { keysFor } from "./server-address";
 
 export type FleetSource = "azure" | "tailscale" | "config";
 export type KeyState = "on_disk" | "missing" | "not_needed" | "not_mapped";
@@ -31,39 +29,6 @@ export type FleetInventory = {
   tailscale: { state: TailscaleState; detail: string };
   builtAt: string;
 };
-
-type AzureVm = NonNullable<FleetMachine["azure"]>;
-
-const AZ_BINS = ["az", "/opt/homebrew/bin/az", "/usr/local/bin/az"];
-
-/** Live VMs from the signed-in Azure CLI, with power state and addresses. Read only. */
-async function azureVms(): Promise<{ ok: boolean; detail: string; vms: AzureVm[] }> {
-  const query =
-    "[].{name:name,group:resourceGroup,size:hardwareProfile.vmSize,power:powerState,privateIp:privateIps,publicIp:publicIps,location:location,os:storageProfile.osDisk.osType}";
-  let last = "";
-  for (const bin of AZ_BINS) {
-    try {
-      const { stdout } = await exec(bin, ["vm", "list", "-d", "--query", query, "-o", "json"], { timeout: 30000 });
-      const rows = JSON.parse(stdout) as Partial<AzureVm>[];
-      const vms = rows.map((row) => ({
-        name: row.name || "",
-        group: (row.group || "").toLowerCase(),
-        size: row.size || "",
-        power: (row.power || "").replace(/^VM /, ""),
-        privateIp: row.privateIp || "",
-        publicIp: row.publicIp || "",
-        location: row.location || "",
-        os: row.os || "",
-      }));
-      return { ok: true, detail: `${vms.length} VMs from the Azure subscription.`, vms };
-    } catch (err) {
-      const e = err as NodeJS.ErrnoException & { stderr?: string };
-      if (e.code === "ENOENT") continue;
-      last = (e.stderr || e.message || "").trim().split("\n")[0];
-    }
-  }
-  return { ok: false, detail: last ? `Azure CLI did not answer: ${last}` : "The Azure CLI is not installed on this Mac.", vms: [] };
-}
 
 const flat = (value: string) => value.toLowerCase().replace(/[^a-z0-9]+/g, "");
 
@@ -102,8 +67,8 @@ function isServerPeer(peer: TailnetMachine) {
   return !/^(wsl-|desktop-)/i.test(peer.name);
 }
 
-async function build(): Promise<FleetInventory> {
-  const [azure, tail] = await Promise.all([azureVms(), listMachines()]);
+async function build(force: boolean): Promise<FleetInventory> {
+  const [azure, tail] = await Promise.all([azureVmList(force), listMachines()]);
   const config = loadMachines();
   const pems = new Set(pemFolder().files);
   const result: FleetMachine[] = [];
@@ -124,7 +89,7 @@ async function build(): Promise<FleetInventory> {
   }
 
   // Azure VMs: attach to a configured machine by name, or add a new one.
-  for (const vm of azure.vms) {
+  for (const { user: _user, keys: _keys, ...vm } of azure.vms) {
     const index = config.findIndex((entry) => matchesConfig(entry, [vm.name], [vm.privateIp, vm.publicIp]));
     const existing = index >= 0 ? result[index] : result.find((item) => item.azure && flat(item.azure.name) === flat(vm.name));
     if (existing) {
@@ -133,7 +98,9 @@ async function build(): Promise<FleetInventory> {
       continue;
     }
     const guess = infer(vm.name);
-    result.push({ id: vm.name, sources: ["azure"], configured: false, ...guess, tags: [], pem: "", keyState: "not_mapped", azure: vm });
+    // A new VM needs no entry in the machine list: its key is found by the public key Azure put on it, or by its name.
+    const [pem = ""] = keysFor({ id: vm.name, pem: "", product: "", env: "", role: "", tags: [], host_hints: [vm.name] }, { ...vm, user: _user, keys: _keys });
+    result.push({ id: vm.name, sources: ["azure"], configured: false, ...guess, tags: [], pem, keyState: pem ? "on_disk" : "not_mapped", azure: vm });
   }
 
   // Tailnet peers: attach by configured address, alias or Azure name. Anything else is added, servers and devices alike.
@@ -189,9 +156,9 @@ async function build(): Promise<FleetInventory> {
 const TTL = 60 * 1000;
 const globalCache = globalThis as unknown as { __fleetInventory?: { at: number; value: FleetInventory }; __fleetInventoryRun?: Promise<FleetInventory> };
 
-function refresh() {
+function refresh(force = false) {
   if (!globalCache.__fleetInventoryRun) {
-    globalCache.__fleetInventoryRun = build()
+    globalCache.__fleetInventoryRun = build(force)
       .then((value) => {
         globalCache.__fleetInventory = { at: Date.now(), value };
         return value;
@@ -210,5 +177,5 @@ export async function fleetInventory(force = false): Promise<FleetInventory> {
     if (Date.now() - cached.at > TTL) void refresh();
     return cached.value;
   }
-  return refresh();
+  return refresh(force);
 }

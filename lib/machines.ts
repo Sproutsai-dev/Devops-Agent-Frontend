@@ -2,6 +2,8 @@ import { spawn } from "node:child_process";
 import { readFileSync, readdirSync } from "node:fs";
 import { resolve } from "node:path";
 import { Client } from "ssh2";
+import { sshStory } from "./live";
+import { forgetRoute, openMachine, sshPort } from "./server-address";
 import { tailscale } from "./tailscale-cli";
 
 export type Machine = {
@@ -105,10 +107,6 @@ export function readMachinePem(fileName: string) {
   }
 }
 
-function envValue(name: string) {
-  return (process.env[name] || "").trim();
-}
-
 type TailscalePeer = { HostName?: string; DNSName?: string; TailscaleIPs?: string[] };
 
 /** The Tailscale address. The .ts.net name needs MagicDNS, which this machine is not resolving. */
@@ -176,110 +174,6 @@ export async function fleetTailscaleHost(machine: Machine) {
   }
 }
 
-/** Password sign-in for the Windows nodes. The password is not written into the result. */
-function sshWithPassword(host: string, user: string, password: string, command: string) {
-  return new Promise<string>((resolve, reject) => {
-    const conn = new Client();
-    let out = "";
-    // Connecting until the handshake finishes. After that the command waits with no timer.
-    let phase: "connecting" | "running" = "connecting";
-    const fail = (err: Error) => {
-      conn.end();
-      reject(new Error(`${phase === "running" ? "CONNECTED" : "NOT_CONNECTED"} ${err.message}`));
-    };
-    conn
-      .on("keyboard-interactive", (_name, _instructions, _lang, prompts, finish) => {
-        finish(prompts.map(() => password));
-      })
-      .on("ready", () => {
-        phase = "running";
-        conn.exec(command, (err, stream) => {
-          if (err) {
-            fail(err);
-            return;
-          }
-          stream.on("data", (buf: Buffer) => {
-            out += buf.toString("utf8");
-          });
-          stream.stderr.on("data", (buf: Buffer) => {
-            out += buf.toString("utf8");
-          });
-          stream.on("close", () => {
-            conn.end();
-            resolve(out.trim());
-          });
-        });
-      })
-      .on("error", (err: Error) => {
-        fail(err);
-      })
-      .connect({
-        host,
-        port: 22,
-        username: user,
-        password,
-        tryKeyboard: true,
-        readyTimeout: 0,
-        hostVerifier: () => true,
-      });
-  });
-}
-
-/** Tailscale address for this machine. Empty when Tailscale is not signed in. */
-async function tailscaleHost(hints: string[]) {
-  if (!hints.length) return "";
-  try {
-    const { stdout } = await tailscale(["status", "--json"], 4000);
-    const data = JSON.parse(stdout) as { Self?: TailscalePeer; Peer?: Record<string, TailscalePeer> };
-    const peers = [data.Self, ...Object.values(data.Peer || {})].filter(Boolean) as TailscalePeer[];
-    // Longer hints win, so sprouts-prod-app-server is not replaced by a shorter name.
-    const ordered = [...hints].map((hint) => hint.toLowerCase()).sort((a, b) => b.length - a.length);
-    for (const hint of ordered) {
-      for (const peer of peers) {
-        const blob = `${peer.HostName || ""} ${peer.DNSName || ""}`.toLowerCase();
-        if (!blob.includes(hint)) continue;
-        return tailscaleAddress(peer);
-      }
-    }
-  } catch {
-    return "";
-  }
-  return "";
-}
-
-/** Address, key, and the SSH user for this machine. */
-export async function openMachine(machineId: string, prompt = "") {
-  const machine = loadMachines().find((item) => item.id === machineId) || selectMachine(prompt || machineId);
-  const user = machine.user || envValue("VM_SSH_USER") || envValue("VM_TEST_USER") || "azureuser";
-  const pem = machine.pem ? readMachinePem(machine.pem) : "";
-  const hostKey = "VM_HOST_" + machine.id.toUpperCase().replace(/-/g, "_");
-  // An address saved on the machine wins. Otherwise use Tailscale.
-  let host = machine.host || envValue(hostKey);
-  if (!host && machine.id === "sprouts-test-db") host = envValue("VM_TEST_HOST");
-  if (!host) host = await tailscaleHost(machine.host_hints || []);
-  if (machine.pem && !pem) {
-    return {
-      ok: false as const,
-      summary: `The key file ${machine.pem} is not in the creds folder, so ${machine.id} was not opened.`,
-      machine,
-      user,
-      host: "",
-      pem: "",
-    };
-  }
-  if (!host) {
-    return {
-      ok: false as const,
-      summary: `No Tailscale address is set for ${machine.id}, so the console could not sign in as ${user}.`,
-      machine,
-      user,
-      host: "",
-      pem,
-    };
-  }
-  return { ok: true as const, summary: "", machine, user, host, pem };
-}
-
 export type FleetHost = { id: string; label: string; user: string; address: string; online: boolean };
 
 /** Tailscale address for each catalog machine. SSH is not opened here. */
@@ -309,13 +203,19 @@ export async function machineDirectory(): Promise<FleetHost[]> {
   });
 }
 
-/** Run ssh and stop as soon as Tailscale asks for a browser check. The check link is not kept. */
-function sshCommand(args: string[]) {
+/** Run ssh and stop as soon as Tailscale asks for a browser check. The check link is not kept. `onOpen` is called once the server answers. */
+function sshCommand(args: string[], onOpen?: () => void, onOutput?: (text: string) => void) {
   return new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
     const child = spawn("ssh", args, { stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "";
     let stderr = "";
     let settled = false;
+    let answered = false;
+    // The ssh program does not say when it is signed in. The first output, or a clean end, is the proof.
+    const open = () => {
+      if (!answered) onOpen?.();
+      answered = true;
+    };
     const fail = (message: string, killed = false) => {
       if (settled) return;
       settled = true;
@@ -327,6 +227,8 @@ function sshCommand(args: string[]) {
     };
     child.stdout.on("data", (buf: Buffer) => {
       stdout += buf.toString("utf8");
+      open();
+      onOutput?.(buf.toString("utf8"));
     });
     child.stderr.on("data", (buf: Buffer) => {
       stderr += buf.toString("utf8");
@@ -342,6 +244,7 @@ function sshCommand(args: string[]) {
       if (settled) return;
       if (code === 0) {
         settled = true;
+        open();
         resolve({ stdout, stderr });
         return;
       }
@@ -388,21 +291,30 @@ export function writeCommandFromPrompt(prompt: string) {
   return isWriteSshCommand(command) ? command : "";
 }
 
+/** What the live terminal shows of a command, when the command itself is not readable (a packed script, a file in base64). */
+export type SshView = { command: string; output: boolean };
+
 /** Open a session. The command is not cut off. A handshake failure is reported before the command starts. */
 function sshSession(
+  where: string,
   host: string,
   user: string,
   pem: string,
   password: string,
   command: string,
   onStatus?: (line: string) => void,
+  view?: SshView,
 ) {
   return new Promise<string>((resolve, reject) => {
     const conn = new Client();
+    const story = sshStory(where);
+    // The live terminal never shows the sign-in password, also when a command prints it.
+    const show = (text: string) => (view && !view.output ? undefined : story.output(password ? text.split(password).join("(redacted)") : text));
     let out = "";
     let phase: "connecting" | "running" = "connecting";
     const fail = (err: Error) => {
       conn.end();
+      story.failed(err.message.split("\n")[0].slice(0, 160));
       // A dropped session still keeps every byte the command already printed.
       const error = new Error(`${phase === "running" ? "CONNECTED" : "NOT_CONNECTED"} ${err.message}`) as Error & { output?: string };
       error.output = out;
@@ -410,15 +322,19 @@ function sshSession(
     };
     const done = (value: string) => {
       conn.end();
+      story.closed();
       resolve(value);
     };
+    story.connecting();
     conn
       .on("keyboard-interactive", (_name, _instructions, _lang, prompts, finish) => {
         finish(prompts.map(() => password));
       })
       .on("ready", () => {
         phase = "running";
-        onStatus?.(command ? `Connected. Running ${command}.` : "Connected.");
+        story.connected();
+        if (command) story.command(view?.command ?? command);
+        onStatus?.(command ? `Connected. Running ${view?.command ?? command}.` : "Connected.");
         if (!command) {
           done("connected");
           return;
@@ -428,12 +344,12 @@ function sshSession(
             fail(err);
             return;
           }
-          stream.on("data", (buf: Buffer) => {
+          const took = (buf: Buffer) => {
             out += buf.toString("utf8");
-          });
-          stream.stderr.on("data", (buf: Buffer) => {
-            out += buf.toString("utf8");
-          });
+            show(buf.toString("utf8"));
+          };
+          stream.on("data", took);
+          stream.stderr.on("data", took);
           stream.on("close", () => done(out.trim()));
         });
       })
@@ -442,7 +358,7 @@ function sshSession(
       })
       .connect({
         host,
-        port: 22,
+        port: pem ? sshPort() : 22,
         username: user,
         password: password || undefined,
         privateKey: pem || undefined,
@@ -462,8 +378,10 @@ export async function signIn(
   preferredUser = "",
   permitWrite = false,
   onStatus?: (line: string) => void,
-) {
-  const opened = await openMachine(machineId, prompt);
+  again = false,
+  view?: SshView,
+): Promise<{ ok: boolean; summary: string; machine: Machine; user: string; host: string }> {
+  const opened = { ...(await openMachine(machineId, prompt)) };
   const where = opened.machine.id;
   const host = preferredHost || opened.host;
   // The Azure admin account, or the account named on this server's own deploy, wins over the default.
@@ -488,7 +406,7 @@ export async function signIn(
       return { ok: false as const, summary: `Reached the Tailscale address for ${where}, but the Windows sign-in password is not set.`, machine: opened.machine, user: opened.user, host };
     }
     try {
-      const stdout = await sshSession(host, opened.user, opened.pem, password, command, onStatus);
+      const stdout = await sshSession(where, host, opened.user, opened.pem, password, command, onStatus, view);
       // The Windows password is removed. The rest of the command log is stored whole.
       const shown = (password ? stdout.split(password).join("") : stdout).trim();
       const summary = command
@@ -502,10 +420,19 @@ export async function signIn(
       // Whatever reached this console is kept after the status line. Nothing already printed is dropped.
       const logged = (password ? captured.split(password).join("") : captured).trim();
       // NOT_CONNECTED means the handshake never finished, so the command was not sent.
-      const detail = /NOT_CONNECTED|ECONNREFUSED|ENOTFOUND|EHOSTUNREACH|timed out while waiting for handshake/i.test(text)
-        ? `Could not connect to ${where} at ${host}. The command did not start.`
-        : /authentication methods failed|permission denied|all configured authentication/i.test(text)
-          ? `Connected to ${where} at ${host}, but the sign-in was rejected for ${opened.user}. The command did not start.`
+      if (/^NOT_CONNECTED/.test(text)) {
+        forgetRoute(host);
+        // The address worked a few minutes ago and does not now. No command was sent, so look it up again, once.
+        const moved = again ? null : await openMachine(machineId, prompt);
+        if (moved?.ok) return signIn(machineId, prompt, moved.host, command, moved.user, permitWrite, onStatus, true, view);
+        if (moved) return { ok: false as const, summary: moved.summary, machine: moved.machine, user: moved.user, host };
+      }
+      const reason = text.replace(/^(NOT_)?CONNECTED /, "").split("\n")[0].slice(0, 160);
+      const how = `as ${opened.user}${opened.machine.pem ? ` with ${opened.machine.pem}` : ""}`;
+      const detail = /^NOT_CONNECTED/.test(text) && /authentication methods failed|permission denied|all configured authentication/i.test(text)
+        ? `Connected to ${where} at ${host}, but the sign-in was rejected for ${opened.user}${opened.machine.pem ? ` with ${opened.machine.pem}` : ""}. The command did not start.`
+        : /NOT_CONNECTED|ECONNREFUSED|ENOTFOUND|EHOSTUNREACH|timed out while waiting for handshake/i.test(text)
+          ? `Could not connect to ${where} at ${host} ${how}: ${reason}. The command did not start.`
           : /CONNECTED /i.test(text)
             ? `Connected to ${where} at ${host}. The command was running and then stopped.`
             : `Could not sign in to ${where} as ${opened.user}.`;
@@ -522,8 +449,14 @@ export async function signIn(
     args.push("-i", resolve(credsDir(), opened.machine.pem), "-o", "IdentitiesOnly=yes");
   }
   args.push(`${opened.user}@${host}`, command || "exit");
+  const story = sshStory(where);
+  story.connecting();
   try {
-    const { stdout } = await sshCommand(args);
+    const { stdout } = await sshCommand(args, () => {
+      story.connected();
+      if (command) story.command(view?.command ?? command);
+    }, command && (!view || view.output) ? story.output : undefined);
+    story.closed();
     // A command's whole printout is the result. A bare sign-in only needs the hostname.
     if (command) {
       const shown = stdout.trim();
@@ -557,6 +490,7 @@ export async function signIn(
         : /connection refused|could not resolve|no route|network is unreachable/i.test(text)
           ? `Could not connect to ${where} at ${host}. The command did not start.`
           : `Could not sign in to ${where} as ${opened.user}.`;
+    story.failed(detail);
     const remote = chunk(extra.stdout).replace(/https:\/\/login\.tailscale\.com\/\S+/g, "").trim();
     return { ok: false as const, summary: remote ? `${detail}\n${remote}` : detail, machine: opened.machine, user: opened.user, host };
   }

@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { toast } from "sonner";
 import { api } from "@/lib/core";
+import { sendTurn } from "@/lib/turn-client";
 import { MoreContextBox } from "@/components/chat/ask-card";
 
 export type ChoiceCardChoice = {
@@ -34,10 +35,7 @@ export function ChoiceCard({ chatId, choice, onAnswered }: { chatId: string; cho
 
   async function pick(optionId: string) {
     setBusy(optionId);
-    const res = await api(`chats/${encodeURIComponent(chatId)}/choices/${encodeURIComponent(choice.choice_id)}`, {
-      method: "POST",
-      body: JSON.stringify({ option_id: optionId }),
-    });
+    const res = await sendTurn(`chats/${encodeURIComponent(chatId)}/choices/${encodeURIComponent(choice.choice_id)}`, { option_id: optionId }, { chatId });
     setBusy("");
     if (!res.ok) {
       const body = await res.json().catch(() => ({}));

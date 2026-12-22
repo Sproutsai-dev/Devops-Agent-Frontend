@@ -1,3 +1,6 @@
+import { stepTitle } from "./labels";
+import { blocksToMarkdown, reportBlocks, type ReportBlock } from "./report-blocks";
+
 export type ServiceList = { where: string; noun: string; names: string[] };
 
 /** A container list, whether it was saved as a paragraph or as one name per line. */
@@ -28,6 +31,16 @@ export function stripRichMarker(text: string) {
     .replace(/^PDF report: \S+[ \t]*$/gm, "")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
+}
+
+/** The sentence above a plan was written when the plan was made. Once the run is over, it no longer waits or runs. */
+export function settledText(content: string, state: string) {
+  if (!["running", "aborting", "awaiting_approval", "awaiting_review", ""].includes(state))
+    content = content
+      .replace(/ and is running now\. Each step is shown live below, and the report follows when it is done\./, ".")
+      .replace(/^Checking (.+) in (\d+ steps?)\. Each step is shown live below, and the report follows when it is done\./, "Checked $1 in $2.");
+  if (["awaiting_approval", "awaiting_review", ""].includes(state)) return content;
+  return content.replace(/^Here's a draft plan for /, "The plan for ").replace(/ ?Nothing runs until (you approve|an admin approves) it\./, "");
 }
 
 /** Drop markdown marks so a report reads as sentences. */
@@ -117,11 +130,13 @@ export type ReportStep = {
   tool: string;
   status?: string;
   summary?: string;
+  args?: Record<string, string>;
 };
 
 export type Writeup = {
   lead: string;
-  steps: { title: string; detail: string }[];
+  /** `detail` is for reading as text. `blocks` keeps code apart from prose, for the page. */
+  steps: { title: string; detail: string; blocks: ReportBlock[] }[];
   conclusion: string;
   text: string;
 };
@@ -187,8 +202,16 @@ function gap(summary: string) {
   return text;
 }
 
+const SERVICE_READS = new Set(["logs.search", "prom.query", "grafana.query", "obs.service_health", "vm.status"]);
+
+/** The service this read was really sent for. The run's own label may name a different one. */
+function readTarget(step: ReportStep) {
+  const name = SERVICE_READS.has(step.tool) ? (step.args?.service || step.args?.container || "").trim() : "";
+  return name === "all" ? "" : name;
+}
+
 function explain(step: ReportStep, service: string): { title: string; detail: string } {
-  const name = service || "the service";
+  const name = readTarget(step) || service || "the service";
   const summary = stripRichMarker(step.summary || "");
   const down = failed(step);
   const why = gap(summary);
@@ -209,10 +232,10 @@ function explain(step: ReportStep, service: string): { title: string; detail: st
   }
   if (step.tool === "prom.query") {
     return {
-      title: `Look at request rate and errors for ${name}`,
+      title: `Read CPU, memory and network for ${name}`,
       detail: down
-        ? `This step asks Prometheus how many requests ${name} is handling and how many are failing. ${why} A slowdown would show up here as a drop in successful requests or a rise in errors, and we do not have that chart.`
-        : `Prometheus returned the request series for ${name}. ${summary}`,
+        ? `This step asks Prometheus for the CPU, memory and network of ${name} and its host. ${why}`
+        : summary || `Prometheus returned no reading for ${name}.`,
     };
   }
   if (step.tool === "obs.verify_release") {
@@ -272,7 +295,7 @@ function explain(step: ReportStep, service: string): { title: string; detail: st
   }
   if (step.tool === "vm.ssh") {
     return {
-      title: "Sign in to the machine you named",
+      title: stepTitle(step),
       detail: summary || why,
     };
   }
@@ -291,10 +314,10 @@ function explain(step: ReportStep, service: string): { title: string; detail: st
         : `The VM answered for ${name}. ${summary}`,
     };
   }
-  if (step.tool.startsWith("vm.")) {
+  if (step.tool.startsWith("vm.") || step.tool === "nginx.site") {
     return {
-      title: `Check the release machine for ${name}`,
-      detail: down ? why : summary || `The release machine check for ${name} completed.`,
+      title: stepTitle(step),
+      detail: down ? why : summary || "This step completed.",
     };
   }
   if (step.tool === "azure.cost_review") {
@@ -310,9 +333,35 @@ function explain(step: ReportStep, service: string): { title: string; detail: st
     };
   }
   return {
-    title: step.tool.replaceAll(".", " ").replaceAll("_", " "),
+    title: stepTitle(step),
     detail: down ? why : summary || "This step completed.",
   };
+}
+
+/** Tools that change something. A run with one of them is reported as work done, not as a check. */
+const CHANGES = /^(vm\.(edit_file|write_file|cron|certbot|run_script|clone|replay)|nginx\.site|az\.(call|cleanup)|aws\.(call|route53_record)|jenkins\.(create_job|delete_job|set_tag)|acr\.promote_gold)$/;
+
+const names = (list: string[]) => (list.length > 1 ? `${list.slice(0, -1).join(", ")} and ${list[list.length - 1]}` : list[0] || "");
+const fileNames = (steps: ReportStep[]) => names(steps.map((step) => (step.args?.path || "the file").split("/").pop() || "the file"));
+const planned = (step: ReportStep) => /^would\b/i.test(step.summary || "");
+
+function editLead(edits: ReportStep[]) {
+  const done = edits.filter((step) => !failed(step));
+  const machines = names([...new Set(edits.map((step) => step.args?.machine || "").filter(Boolean))]);
+  const where = machines ? ` on ${machines}` : "";
+  if (!done.length) return `${fileNames(edits)}${where} could not be updated.`;
+  if (done.every(planned)) return `The change of ${fileNames(done)}${where} is ready, but live writes are off, so nothing was written.`;
+  const left = edits.filter(failed);
+  return `Updated ${fileNames(done)}${where}.${left.length ? ` ${fileNames(left)} could not be updated.` : ""}`;
+}
+
+function editConclusion(edits: ReportStep[], all: ReportStep[]) {
+  const done = edits.filter((step) => !failed(step));
+  const skipped = all.filter((step) => step.status === "skipped");
+  const rest = skipped.length ? ` ${fileNames(skipped)} ${skipped.length === 1 ? "was" : "were"} not touched, because the step before failed.` : "";
+  if (!done.length) return `No file was changed.${rest}`;
+  if (done.every(planned)) return `Nothing was changed.${rest}`;
+  return `${done.length === 1 ? "The old version is" : "The old versions are"} kept next to the new ${done.length === 1 ? "one" : "ones"} as a backup. Only ${done.length === 1 ? "this file was" : "these files were"} changed, and nothing was run.${rest}`;
 }
 
 export function investigationWriteup(input: {
@@ -320,19 +369,33 @@ export function investigationWriteup(input: {
   prompt?: string;
   steps: ReportStep[];
 }): Writeup {
-  const service = input.service || "the service";
+  const targets = [...new Set(input.steps.filter((step) => step.status && step.status !== "skipped").map(readTarget).filter(Boolean))];
+  const service = targets.join(", ") || input.service || "the service";
   // Skipped steps never ran. They stay off the report so a failed deploy is not followed by a health claim.
   const recorded = input.steps.filter((step) => step.status && step.status !== "skipped");
-  const steps = recorded.map((step) => explain(step, service));
+  const steps = recorded.map((step) => {
+    const told = explain(step, input.service || service);
+    // The sentences written around a reading stay. A result that holds code or output is cut into blocks.
+    const own = reportBlocks(step);
+    const blocks: ReportBlock[] = own.some((block) => block.t !== "text") ? own : [{ t: "text", text: told.detail }];
+    return { title: told.title, blocks, detail: own.some((block) => block.t !== "text") ? blocksToMarkdown(own) : told.detail };
+  });
+  const edits = recorded.filter((step) => step.tool === "vm.edit_file");
+  const onlyEdits = edits.length > 0 && edits.length === recorded.length;
+  const changes = recorded.some((step) => CHANGES.test(step.tool));
   const failedCount = recorded.filter(failed).length;
   const deployFailed = recorded.find((step) => (step.tool === "jenkins.build" || step.tool === "plan.hold") && failed(step));
   const question = input.prompt?.trim();
-  const lead = question
-    ? `You asked: “${question}”.`
+  const lead = onlyEdits
+    ? editLead(edits)
+    : question
+    ? `You asked: “${question.length > 240 ? `${question.slice(0, 240).trimEnd()}…` : question}”.`
     : `Here is what happened for ${service}.`;
 
   let conclusion: string;
-  if (deployFailed?.tool === "plan.hold") {
+  if (onlyEdits) {
+    conclusion = editConclusion(edits, input.steps);
+  } else if (deployFailed?.tool === "plan.hold") {
     conclusion = deployFailed.summary || `We could not deploy ${service}. Nothing was queued.`;
   } else if (deployFailed) {
     conclusion = "The deploy did not finish.";
@@ -352,6 +415,13 @@ export function investigationWriteup(input: {
     conclusion = "Not every container you named was changed.";
   } else if (!recorded.length) {
     conclusion = `No checks were recorded for ${service}, so there is nothing to conclude yet.`;
+  } else if (changes) {
+    const dry = recorded.every((step) => /^(would|shadow)\b/i.test(step.summary || ""));
+    conclusion = failedCount
+      ? `${recorded.length - failedCount} of ${recorded.length} steps completed and ${failedCount} failed. The step that failed says why.`
+      : dry
+        ? "Live writes are off, so nothing was changed. Each step shows what it would do."
+        : `${recorded.length === 1 ? "The step" : `All ${recorded.length} steps`} completed.`;
   } else if (failedCount === recorded.length) {
     conclusion = `None of the ${recorded.length} checks could run. This does not mean ${service} is slow or down. It means the console could not reach the systems that would show health, logs, or request rate. Connect those systems in Settings, then ask the same question again. The next report will include the live readings instead of a missing connection.`;
   } else if (failedCount > 0) {
@@ -363,7 +433,8 @@ export function investigationWriteup(input: {
   const text = [
     lead,
     "",
-    ...steps.map((step, index) => `${index + 1}. ${step.title}\n${step.detail}`),
+    // A list number would pull the code after it into the list, so each step is a heading.
+    ...steps.map((step, index) => `### ${index + 1}. ${step.title}\n\n${step.detail}\n`),
     "",
     conclusion,
   ].join("\n");

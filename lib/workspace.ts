@@ -1,3 +1,4 @@
+import { withTurn } from "./live";
 import { randomBytes } from "node:crypto";
 import { consumerUseChip, machinePhrase } from "./labels";
 import { find, insert, patch, remove } from "./db";
@@ -299,7 +300,7 @@ export function promptFromAttachment(content: string, attachment?: AttachedFile)
 export async function startChatTurn(
   principal: Principal,
   content: string,
-  opts: { projectId?: string; chatId?: string; origin?: string; attachment?: AttachedFile } = {},
+  opts: { projectId?: string; chatId?: string; origin?: string; attachment?: AttachedFile; /** Made by the page, so it can follow this message while it is worked on. */ turnId?: string } = {},
 ) {
   const { startPrompt } = await import("./engine/runtime");
   const brief = promptFromAttachment(content, opts.attachment);
@@ -313,17 +314,18 @@ export async function startChatTurn(
   }
   // The question text stays the sentence. The file itself is stored on the message so the chat can open it.
   await addMessage(chat.id, "user", brief.shown, brief.file ? { file: brief.file } : undefined);
-  const packed = await startPrompt(brief.prompt, principal, opts.origin || "", chat.id, `${chat.id}:${Date.now()}`);
-  return finishChatTurn(principal, chat, brief.note || "", packed);
+  return withTurn({ id: opts.turnId, chat_id: chat.id, user_id: principal.userId }, async () => {
+    const packed = await startPrompt(brief.prompt, principal, opts.origin || "", chat.id, `${chat.id}:${Date.now()}`);
+    return finishChatTurn(principal, chat, brief.note || "", packed);
+  });
 }
 
 /** The person answered a choice card. The next decision becomes the next assistant message. */
-export async function answerChatChoice(principal: Principal, chatId: string, choiceId: string, optionId: string, origin = "") {
+export async function answerChatChoice(principal: Principal, chatId: string, choiceId: string, optionId: string, origin = "", turnId = "") {
   const found = await getChat(principal, chatId);
   if (!found) throw new Error("missing chat");
   const { answerChoice } = await import("./engine/runtime");
-  const packed = await answerChoice(principal, chatId, choiceId, optionId, origin);
-  return finishChatTurn(principal, found.chat, "", packed);
+  return withTurn({ id: turnId, chat_id: chatId, user_id: principal.userId }, async () => finishChatTurn(principal, found.chat, "", await answerChoice(principal, chatId, choiceId, optionId, origin)));
 }
 
 async function finishChatTurn(
@@ -342,13 +344,16 @@ async function finishChatTurn(
   const writeCommand = writeStep?.args?.command || "";
   const writeWhere = writeStep?.args?.machine || "";
   const deployJob = (run.plan?.steps || []).find((step) => step.tool === "jenkins.build")?.job || "";
+  const onServer = Boolean(run.services[0]) && consumerSteps.some((step) => step.args?.machine === run.services[0]);
+  const steps = `${consumerSteps.length} step${consumerSteps.length === 1 ? "" : "s"}`;
+  const changes = consumerSteps.some((step) => step.tier !== "T0");
   const conversational = (run.workflow === "reply" || run.workflow === "ssh" || run.workflow === "choice") && !writeCommand;
   const chips = conversational
     ? []
     : [
     `Company: SproutsAI`,
     `Title: ${run.workflow.replaceAll("_", " ")}`,
-    `Service: ${run.services.join(", ") || "not named"}`,
+    `${onServer ? "Server" : "Service"}: ${run.services.join(", ") || "not named"}`,
     run.workflow === "investigate"
       ? "Sources: only what the question asked for"
       : run.workflow === "container_control"
@@ -358,7 +363,7 @@ async function finishChatTurn(
       : run.gate
         ? `Gate: ${run.gate}`
         : `State: ${run.state}`,
-    run.plan ? `Pipeline: ${run.plan.steps.length} steps` : "",
+    run.plan ? `Plan: ${steps}` : "",
   ].filter(Boolean);
   const assistant = brief.note
     ? `${brief.note} ${
@@ -396,7 +401,9 @@ async function finishChatTurn(
       : run.workflow === "container_control"
         ? `Changing the containers you named on the ${machinePhrase(consumerMachine)}. Health, logs, and metrics are not part of this.`
       : run.state === "running"
-        ? `Checking ${run.services[0] || "the service"}. The trace below shows each source and the command it is running. The report appears when those checks finish.`
+        ? changes
+          ? `The plan has ${steps}${run.services[0] ? ` for ${run.services[0]}` : ""} and is running now. Each step is shown live below, and the report follows when it is done.`
+          : `Checking ${run.services[0] || "what you asked"} in ${steps}. Each step is shown live below, and the report follows when it is done.`
         : `I checked ${run.services[0] || "the service"}. The investigation report below walks through each step and what it found.`;
   await addMessage(chat.id, "assistant", assistant, {
     chips,

@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 
 export type CatalogService = {
@@ -9,6 +9,8 @@ export type CatalogService = {
   patchBuild: string;
   prodJobs: string[];
   acrRepo: string;
+  /** "owner/name" on GitHub, from `github_repo:`. */
+  githubRepo: string;
   fullRelease: boolean;
   /** Container names on the VM, from `containers:`. */
   containers: string[];
@@ -17,20 +19,24 @@ export type CatalogService = {
   lokiContainer: string;
 };
 
-let cached: CatalogService[] | null = null;
+let cached: { stamp: string; services: CatalogService[] } | null = null;
 
-/** Service names and Jenkins jobs from the shared registry. A missing file leaves the list empty. */
+/** Service names and Jenkins jobs from the shared registry. A missing file leaves the list empty. A saved change is read at once. */
 export function catalogServices(): CatalogService[] {
-  if (cached) return cached;
   const path =
     process.env.OPS_REGISTRY_PATH ||
     resolve(process.cwd(), "../Devops-Agent-Backend/config/services.yaml");
   try {
-    cached = parseServices(readFileSync(path, "utf8"));
+    const { mtimeMs, size } = statSync(path);
+    const stamp = `${path}:${mtimeMs}:${size}`;
+    if (cached?.stamp === stamp) return cached.services;
+    const services = parseServices(readFileSync(path, "utf8"));
+    // A file caught half-way through a save must not empty the list.
+    if (services.length || !cached) cached = { stamp, services };
+    return cached.services;
   } catch {
-    cached = [];
+    return cached?.services || [];
   }
-  return cached;
 }
 
 /** Longest alias in the question wins, so "enrichment service" beats a shorter overlap. */
@@ -249,6 +255,7 @@ function parseServices(text: string): CatalogService[] {
         patchBuild: "",
         prodJobs: [],
         acrRepo: "",
+        githubRepo: "",
         fullRelease: true,
         containers: [],
         lokiApp: "",
@@ -259,7 +266,8 @@ function parseServices(text: string): CatalogService[] {
       continue;
     }
     if (!current) continue;
-    const item = line.match(/^    - (.+)$/);
+    // A list may be indented under its key or level with it. YAML allows both.
+    const item = line.match(/^ {4,8}- (.+)$/);
     if (item && listKey === "prod") {
       current.prodJobs.push(unquote(item[1]));
       continue;
@@ -294,6 +302,7 @@ function parseServices(text: string): CatalogService[] {
     else if (key === "staging_deploy_job") current.stagingDeploy = value;
     else if (key === "patch_build_job") current.patchBuild = value;
     else if (key === "acr_repo") current.acrRepo = value;
+    else if (key === "github_repo") current.githubRepo = value;
     else if (key === "full_release") current.fullRelease = value !== "false";
     else if (key === "logs") listKey = "logs";
     else if (key === "containers") {

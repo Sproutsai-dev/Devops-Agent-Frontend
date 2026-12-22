@@ -48,10 +48,12 @@ export const STEP_LABELS: Record<string, string> = {
   "az.call": "Run an Azure CLI command",
   "az.cleanup": "Delete what the Azure step created",
   "vm.cron": "Change the cron job",
+  "vm.edit_file": "Back up the file and change it",
   "vm.write_file": "Write the file on the server",
   "vm.certbot": "Issue the TLS certificate",
   "dns.check": "Check the DNS name resolves",
   "https.check": "Check the site over HTTPS",
+  "jenkins.repos": "Find which repository each service is built from",
   "jenkins.read_config": "Read the Jenkins job's pipeline",
   "jenkins.delete_job": "Delete the Jenkins job",
   "jenkins.stop_build": "Stop the Jenkins build",
@@ -64,6 +66,44 @@ export function stepLabel(tool: string, args?: { find?: string }) {
     return find.length > 90 ? `${find.slice(0, 87)}…` : find;
   }
   return STEP_LABELS[tool] || tool.replaceAll(".", " · ").replaceAll("_", " ");
+}
+
+const list = (names: string[]) => (names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}` : names[0] || "");
+const fileName = (path = "") => path.split("/").filter(Boolean).pop() || "the file";
+
+/** One step in words, with its real target: the file, the server, the containers or the pipeline it is about. */
+export function stepTitle(step: { tool: string; job?: string; args?: Record<string, string> }) {
+  const a = step.args || {};
+  const on = a.machine ? ` on ${a.machine}` : "";
+  switch (step.tool) {
+    case "vm.edit_file":
+      return `Update ${fileName(a.path)}${on}`;
+    case "vm.write_file":
+      return `Write ${fileName(a.path)}${on}`;
+    case "vm.run_script":
+      return `Run ${[a.name || "the release script", a.tag].filter(Boolean).join(" ")}${on}`;
+    case "vm.ssh":
+      return a.command ? `Run ${a.command.length <= 48 && !a.command.includes("\n") ? a.command : "a command"}${on}` : `Sign in${a.machine ? ` to ${a.machine}` : ""}`;
+    case "vm.containers":
+      return `${{ start: "Start", restart: "Restart" }[a.action || ""] || "Stop"} ${list((a.targets || a.service || "the containers").split("||").map((name) => name.trim()).filter(Boolean))}${on}`;
+    case "vm.cron":
+      return `Set the cron job ${a.name || ""}`.trim() + on;
+    case "vm.certbot":
+      return `Issue the TLS certificate${a.domain ? ` for ${a.domain}` : ""}${on}`;
+    case "nginx.site":
+      return `Change the nginx site${a.domain ? ` ${a.domain}` : ""}${on}`;
+    case "jenkins.build":
+      return `Build and deploy ${step.job?.split("/").pop() || a.service || "the service"}`;
+    case "jenkins.set_tag":
+      return `Set the tag ${a.TAG || a.tag || ""} on ${step.job?.split("/").pop() || "the pipeline"}`.replace(/  +/g, " ");
+    case "acr.promote_gold":
+      return `Tag ${a.repo || "the image"}:${a.source_tag || "latest"} as GOLD`;
+    default: {
+      const label = stepLabel(step.tool, a);
+      const about = a.service && a.service !== "all" && !label.includes(a.service) ? ` for ${a.service}` : "";
+      return `${label}${about}${on && !label.includes(a.machine) ? on : ""}`;
+    }
+  }
 }
 
 const MACHINE_PHRASES: Record<string, string> = {
