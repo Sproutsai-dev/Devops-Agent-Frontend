@@ -15,6 +15,7 @@ import { TurnPanel } from "@/components/chat/live-panel";
 import { RichReportCard, parseRichReport } from "@/components/chat/rich-report";
 import { Markdown } from "@/components/chat/markdown";
 import { AssistantMark, suggestedPrompts } from "@/components/ui/page-kit";
+import { mayShowIdeas } from "@/lib/where-next";
 import { useLiveSuggestions } from "@/lib/use-suggestions";
 import { api } from "@/lib/core";
 import { sendTurn, useActiveTurn } from "@/lib/turn-client";
@@ -261,8 +262,12 @@ export default function ChatPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [params.id, watch]);
 
-  // A chat with one short exchange (a greeting) gets a hero with ideas instead of a lonely bubble.
-  const shortChat = messages.filter((item) => item.role === "user").length <= 1 && !Object.values(runs).some((item) => item.plan?.steps?.length);
+  // A greeting gets ideas instead of a lonely bubble. A question never does: ideas under it read like its answer options.
+  const ideas = suggestedPrompts(liveSuggestions);
+  const shortChat =
+    ideas.length > 0 &&
+    !Object.values(runs).some((item) => item.plan?.steps?.length || item.state.startsWith("awaiting")) &&
+    mayShowIdeas(messages.filter((item) => item.role === "user").map((item) => item.content || ""), Boolean(turnId || workingId || pendingLive));
   const [sendingHint, setSendingHint] = useState(false);
   async function askHere(prompt: string) {
     if (!chat) return;
@@ -358,7 +363,7 @@ export default function ChatPage() {
                     <p className="smallcaps">Where to next</p>
                     <h2 className="display mt-1 text-xl italic">Pick up one of these, or ask anything below.</h2>
                     <ol className="mt-3">
-                      {suggestedPrompts(liveSuggestions).map((item, index) => (
+                      {ideas.map((item, index) => (
                         <li key={item.title} className="border-b border-[var(--rule)]">
                           <button
                             type="button"

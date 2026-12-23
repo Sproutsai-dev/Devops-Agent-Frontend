@@ -7,7 +7,7 @@ import { AnswerFeedback } from "@/components/chat/answer-feedback";
 import { isMachineDump, parseApiFinding, settledText, stripRichMarker } from "@/lib/report-text";
 import { Markdown } from "@/components/chat/markdown";
 import { CodeBlock } from "@/components/chat/code-block";
-import { consumerUseChip, stepTitle } from "@/lib/labels";
+import { consumerUseChip, stepTitle, workflowTitle } from "@/lib/labels";
 import { sendTurn } from "@/lib/turn-client";
 
 type Run = {
@@ -23,7 +23,7 @@ type Run = {
     typed_target?: string;
     steps: { id: number; tool: string; tier: string; job?: string; status?: string; summary?: string; args?: Record<string, string> }[];
   };
-  choice?: { choice_id: string; kind: string; question: string; reason: string; options: { id: string; name: string; score: number; why: string }[] };
+  choice?: { choice_id: string; kind: string; question: string; reason: string; multi?: boolean; options: { id: string; name: string; score: number; why: string; checked?: boolean }[] };
   confidence?: string[];
   /** Nothing matched or the ask was too vague: the question put back to the person. */
   ask?: { question: string; suggestions?: string[] } | null;
@@ -128,7 +128,7 @@ export function AssistantCard({
       {!conversational && (
       <div className="mb-2 flex items-start justify-between gap-2">
         <div>
-          <h2 className="text-base font-semibold capitalize">{workflow.replaceAll("_", " ")}</h2>
+          <h2 className="text-base font-semibold capitalize">{workflowTitle(workflow, steps)}</h2>
           <p className="text-xs text-[var(--quiet)]">SproutsAI</p>
         </div>
         <span
@@ -171,9 +171,9 @@ export function AssistantCard({
       {run?.ask?.question && chatId ? <AskCard chatId={chatId} ask={run.ask} open={latest} onAnswered={onApproved} /> : null}
       {run?.next_order && chatId && latest ? (
         <div className="mt-3 border-l-2 border-[var(--signal)] py-1 pl-3 text-sm">
-          <p className="text-xs text-[var(--quiet)]">You also asked for a change. It is planned separately and waits for an admin&apos;s approval.</p>
+          <p className="text-xs text-[var(--quiet)]">You also asked for this. It is not started yet: it becomes its own plan when you click it.</p>
           <button type="button" className="ink-link mt-1 text-[13px] font-medium text-[var(--ink)]" onClick={() => void sendMoreContext(chatId, run.next_order || "").then(onApproved)}>
-            Plan this change: {run.next_order}
+            {run.next_order}
           </button>
         </div>
       ) : null}

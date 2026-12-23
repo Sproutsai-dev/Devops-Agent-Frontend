@@ -1170,6 +1170,7 @@ function workflowForDecision(decision: Decision, steps: Step[]) {
   if (decision.workflow && decision.kind === "delegate") return decision.workflow;
   const jobs = steps.filter((step) => step.tool === "jenkins.build").map((step) => step.job || "");
   if (decision.intent === "deploy") {
+    if (!jobs.length && steps.some((step) => step.tool === "jenkins.stop_build")) return "operation";
     if (jobs.some((job) => /prod/i.test(job) && !/cp-prod|candidate/i.test(job))) return "individual_prod_deploy";
     if (jobs.some((job) => /cp-prod|candidate/i.test(job))) return "candidate_platform";
     return "staging";
@@ -1429,7 +1430,8 @@ async function startPlannedRun(
     agent: decision.intent === "deploy" || decision.intent === "release" ? "release" : "operations",
     mode: max === "T0" ? "question" : "operation",
     state: needsAdmin ? "awaiting_approval" : "running",
-    services: [service || steps.find((step) => step.args?.machine)?.args?.machine || ""].filter(Boolean),
+    // A deploy of several services names all of them.
+    services: [...new Set([service || steps.find((step) => step.args?.machine)?.args?.machine || "", ...(decision.intent === "deploy" ? planned.filter((name) => name !== "production") : [])])].filter(Boolean),
     plan,
     gate: needsAdmin ? "admin" : undefined,
     scope,
@@ -1607,7 +1609,7 @@ async function performStep(run: Run, step: Step, onProgress?: (update: { summary
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
     try {
       // A shadow run (preview stage or live writes off) never reaches Jenkins, SSH, or Azure writes.
-      if (step.tool === "obs.verify_release" && run.release) {
+      if (step.tool === "obs.verify_release" && run.release && monitoredCheck(run, step)) {
         // The last step of a production release: two minutes of monitoring, and a rollback of what crashes.
         result = await monitorRelease(run, onProgress);
       } else if (step.tool.startsWith("aws.") && run.decision_id && run.plan) {
@@ -1664,7 +1666,7 @@ function recordStepFailure(run: Run, step: Step, message: string, output: string
     error_class,
     message: step.error.message,
     output: step.error.output,
-    service: run.services[0],
+    service: step.args?.service || run.services[0],
     machine: step.args?.machine,
     at: new Date().toISOString(),
   };
@@ -1707,11 +1709,28 @@ async function explainBuild(failure: BuildFailure): Promise<JenkinsDiagnosis> {
 }
 
 /** The failure layout every failed run uses. A failed Jenkins build shows the real error from its console. */
+/** The deploys whose Jenkins build failed, outside a monitored release (staging). */
+function failedDeploys(run: Run): ServiceOutcome[] {
+  return (run.plan?.steps || []).flatMap((step) => {
+    const found = step.diagnosis;
+    if (!found) return [];
+    return [{ ...found, service: step.args?.service || run.services[0] || found.job, job: step.job || found.job, tag: step.args?.TAG || step.args?.tag || "", state: "deploy_failed" as const, containers: [], jenkins: found }];
+  });
+}
+
 function failureReport(run: Run) {
   const failure = run.failure;
-  const jenkins = run.plan?.steps.find((step) => step.id === failure?.step_id)?.diagnosis;
-  if (jenkins) {
-    return releaseReport([{ service: run.services[0] || jenkins.job, job: jenkins.job, tag: "", state: "deploy_failed", containers: [], error: jenkins.error, cause: jenkins.cause, fix: jenkins.fix, excerpt: jenkins.excerpt, jenkins }], 0);
+  const broken = failedDeploys(run);
+  if (broken.length) {
+    const all = run.plan!.steps;
+    const deployed = all.filter((step) => step.tool === "jenkins.build" && step.status === "succeeded");
+    // A check that failed after a deploy is named too, so that "was deployed" is not read as "is healthy".
+    const checks = all.filter((step) => step.tool !== "jenkins.build" && step.status === "failed" && !step.diagnosis);
+    return [
+      releaseReport(broken, 0),
+      ...deployed.map((step) => `**${step.args?.service || step.job}** was deployed with ${step.job}.`),
+      ...checks.map((step) => `The check after it (${step.tool}${step.args?.service ? ` on ${step.args.service}` : ""}) failed: ${(step.summary || "no reason was given").split("\n")[0]}`),
+    ].join("\n\n");
   }
   const steps = run.plan?.steps || [];
   const done = steps.filter((step) => step.status === "succeeded").length;
@@ -1919,16 +1938,21 @@ const LOOP_WRITES = new Set([
   "obs.verify_release",
 ]);
 
-const SSH_READS = new Set(["ls", "df", "free", "uptime", "ps", "uname", "hostname", "whoami", "id", "date", "cat", "tail", "head", "grep", "journalctl", "du", "ss", "netstat", "lsof", "nproc", "vmstat", "iostat", "stat", "wc", "find", "dig", "nslookup", "lsblk", "nvidia-smi", "top"]);
-const SSH_TWO_WORD_READS = /^(docker (ps|logs|stats|inspect|images|top|port|version|info)|systemctl (status|is-active|is-enabled|list-units|show)|nginx -t|nginx -T|crontab -l|certbot certificates)\b/;
+const SSH_READS = new Set(["pgrep", "pidof", "mpstat", "last", "w", "who", "getent", "groups", "which", "file", "readlink", "sha256sum", "md5sum", "findmnt", "ls", "df", "free", "uptime", "ps", "uname", "hostname", "whoami", "id", "date", "cat", "tail", "head", "grep", "journalctl", "du", "ss", "netstat", "lsof", "nproc", "vmstat", "iostat", "stat", "wc", "find", "dig", "nslookup", "lsblk", "nvidia-smi", "top"]);
+const SSH_TWO_WORD_READS = /^(docker (ps|logs|stats|inspect|images|top|port|version|info|diff|history|system df|network (ls|inspect)|volume (ls|inspect)|image (ls|inspect|history)|container (ls|inspect)|compose (ps|ls|logs|images))|systemctl (status|is-active|is-enabled|is-failed|list-units|list-unit-files|list-timers|show|cat|--failed)|ip (-\S+ )*(a|addr|address|r|route|link)( show.*| list.*)?$|nginx -t|nginx -T|crontab -l|certbot certificates)\b/;
 const SSH_FILTERS = new Set(["grep", "head", "tail", "wc", "sort", "uniq", "awk", "cut"]);
 
 /** A read-only server command by the console's own allow-list (one command, optionally piped into read filters). */
-function isReadSshCommand(command: string) {
+export function isReadSshCommand(command: string): boolean {
+  // "free -m && uptime" is a read when each part of it is.
+  if (command.includes("&&")) return command.split("&&").every((part) => isReadSshCommand(part.trim()));
   const text = command.replace(/\s+2>&1(?=\s*(\||$))/g, "").trim().replace(/^sudo\s+/, "");
   if (!text || /[;&`<>\n]|\$\(|\|\|/.test(text)) return false;
   const [first, ...rest] = text.split("|").map((part) => part.trim());
   if (rest.some((part) => !SSH_FILTERS.has(part.split(/\s+/)[0]))) return false;
+  if (/^journalctl\b.*--(vacuum|rotate|flush)/.test(first) || /^hostname\s+[^-]/.test(first) || /^date\b.*(\s-s\b|\s--set)/.test(first)) return false;
+  if (/^find\b.*\s-(delete|exec|execdir|ok|okdir|fprint\w*|fls)\b/.test(first)) return false;
+  if (/^curl(\s+(-[sSfIivkL]+|--max-time\s+\d+|-m\s+\d+))*\s+(https?:\/\/)?(localhost|127\.0\.0\.1)(:\d+)?(\/\S*)?$/.test(first)) return true;
   if (/\bnvidia-smi\b.*(-r\b|--gpu-reset|-pl\b|--power-limit)/.test(first)) return false;
   return SSH_TWO_WORD_READS.test(first) || SSH_READS.has(first.split(/\s+/)[0]);
 }
@@ -2060,15 +2084,15 @@ export async function executeForBackend(step: Step) {
 }
 
 /** The person picked an option on a choice card. The old run closes; the next decision starts a new run. */
-export async function answerChoice(principal: Principal, chatId: string, choiceId: string, optionId: string, origin: string) {
+export async function answerChoice(principal: Principal, chatId: string, choiceId: string, optionIds: string[], origin: string) {
   const { choose } = await import("../decide");
   say("info", "Planning with your choice");
-  const decision = await followPlanning(principal, chatId, `choice:${choiceId}`, choose(principal, chatId, choiceId, optionId));
+  const decision = await followPlanning(principal, chatId, `choice:${choiceId}`, choose(principal, chatId, choiceId, optionIds));
   const previous = Object.values(globalStore.runs).find((run) => run.choice?.choice_id === choiceId);
   if (previous) {
-    const picked = previous.choice?.options.find((option) => option.id === optionId);
+    const picked = (previous.choice?.options || []).filter((option) => optionIds.includes(option.id)).map((option) => option.name);
     previous.state = "succeeded";
-    previous.report = `${previous.choice?.question} You chose ${picked?.name || optionId}.`;
+    previous.report = `${previous.choice?.question} You chose ${(picked.length ? picked : optionIds).join(", ")}.`;
     previous.choice = { ...previous.choice!, options: [] };
     emit(previous.run_id, "run.finished", { state: "succeeded" });
     await persistRun(previous.run_id);
@@ -2112,6 +2136,23 @@ function oneServiceOnly(run: Run, step: Step) {
   const jobs = releaseJobs(run).map((item) => item.job);
   // A failed patch image build is no deploy: every production pipeline after it needs that image.
   return jobs.length > 1 && jobs.includes(step.job);
+}
+
+/**
+ * Whether a staging deploy that failed is one of several separate services in the order. The others are still deployed.
+ * A refused step or paused writes concern the whole order and stop it.
+ */
+function separateDeploy(run: Run, step: Step) {
+  if (run.release || !RUNS_WITHOUT_ADMIN.has(run.workflow) || !step.job || !step.args?.service || !step.tool.startsWith("jenkins.") || run.abort || globalStore.killSwitch) return false;
+  if (/^(MISMATCH|Not run): ?/.test(step.summary || "")) return false;
+  return (run.plan?.steps || []).some((other) => other.tool === "jenkins.build" && other.job !== step.job && other.args?.service && other.args.service !== step.args!.service);
+}
+
+/** Whether this check is the monitoring of the production release, not the check of a staging service in the same order. */
+function monitoredCheck(run: Run, step: Step) {
+  const units = run.release?.units || [];
+  const builds = (run.plan?.steps || []).filter((item) => item.tool === "jenkins.build" && item.args?.service === step.args?.service);
+  return !builds.length || builds.some((item) => units.some((unit) => unit.job === item.job));
 }
 
 async function runSteps(run: Run, steps: Step[]) {
@@ -2171,10 +2212,11 @@ async function runSteps(run: Run, steps: Step[]) {
     if (step.tool === "jenkins.build") watchEarly(run, step);
     if (!ok) {
       failed += 1;
-      if (oneServiceOnly(run, step)) {
+      const separate = separateDeploy(run, step);
+      if (separate || oneServiceOnly(run, step)) {
         // A release of several services goes on: only the failed service's own later steps are left out.
         for (const later of steps) {
-          if (!later.status && later.job === step.job) {
+          if (!later.status && (later.job === step.job || (separate && later.args?.service === step.args?.service))) {
             later.status = "skipped";
             later.summary = "Not run, because an earlier step of this service failed.";
             leftOut.add(later);
@@ -2574,7 +2616,7 @@ async function carryOut(runId: string, resumed: boolean) {
   // The step that stopped the release, when it was not one of the deploys the report already covers.
   const stopped = run.plan.steps.find((step) => step.status === "failed" && step !== verify && !run.release?.units.some((unit) => unit.outcome?.state === "deploy_failed" && unit.job === step.job));
   // A failed build outside a monitored release (staging) is one failed service as well.
-  const alone: ServiceOutcome[] = !outcomes.length && run.state === "failed" && diagnosed?.diagnosis ? [{ ...diagnosed.diagnosis, service: run.services[0] || diagnosed.job || "", job: diagnosed.job || "", tag: diagnosed.args?.TAG || diagnosed.args?.tag || "", state: "deploy_failed", containers: [], jenkins: diagnosed.diagnosis }] : [];
+  const alone = !outcomes.length && run.state === "failed" ? failedDeploys(run) : [];
   const handed = handOffReport(await handToFixAgent(run, outcomes.length ? outcomes : alone));
   if (outcomes.length) {
     const why = stopped ? `\n\n### What stopped the release\n\n${stopped.tool}${stopped.job ? ` on ${stopped.job}` : ""}: ${(stopped.summary || "it failed").split("\n")[0]}` : "";
@@ -2604,7 +2646,7 @@ async function carryOut(runId: string, resumed: boolean) {
   try {
     const { saveTurnAnswer, storeReportByRun } = await import("../workspace");
     await storeReportByRun(runId, run.report || "");
-    const lead = outcomes.length ? releaseLead(outcomes) : diagnosed && run.state === "failed" ? `${run.services[0] || "The service"} was not deployed: ${diagnosed.diagnosis!.error}` : written.lead;
+    const lead = outcomes.length ? releaseLead(outcomes) : diagnosed && run.state === "failed" ? (alone.length ? alone : failedDeploys(run)).map((item) => `${item.service} was not deployed: ${item.error}`).join("\n\n") : written.lead;
     await saveTurnAnswer(runId, lead, run.report || "", run.state);
   } catch {
     // Chat row may not exist for legacy runs.

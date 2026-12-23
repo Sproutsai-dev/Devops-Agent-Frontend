@@ -19,7 +19,7 @@ import { matchContainer } from "../container-request";
 import { machinePhrase } from "../labels";
 import { isLive, lineReader, quietly, say, sshStory, stage } from "../live";
 import { redactSecrets } from "../redact";
-import { logEnvNamed, logWindowOrDefault } from "../log-window";
+import { logEnvNamed, logNeedles, logStageNamed, logWindowOrDefault } from "../log-window";
 import { classifyHealth, DOWN_AFTER_SEC } from "../health-classify";
 import { diagnoseJenkins, focusLog, type JenkinsDiagnosis } from "../error-cause";
 import { imageRepo, type ContainerState } from "../release-monitor";
@@ -913,7 +913,7 @@ export async function jenkinsPlanningBrief(prompt: string) {
   return [
     "Jenkins jobs. A jenkins.build job must be copied exactly from this list. Do not invent a path or a folder.",
     "A request that says dev deploy uses a job whose name contains Dev-Deploy. That is not a CP-Staging job and not a Prod job.",
-    "A request that says staging uses a job whose name contains Staging-Deploy or CP-Staging.",
+    "A request that says staging uses the software-stack pipeline, whose name contains Dev-Deploy. A candidate platform job (CP-Staging, or a Staging-Deploy outside software-stack) is used only when the request names candidate platform or CP.",
     jobs.join("\n").slice(0, 24000),
     scripts.length ? `Pipeline scripts for the jobs this question names:\n${scripts.join("\n\n").slice(0, 12000)}` : "",
   ]
@@ -1475,7 +1475,7 @@ async function followBuild(
     if (!number && queue) {
       const queued = await jenkinsRead(session, queue.endsWith("api/json") ? queue : `${queue.replace(/\/$/, "")}/api/json`);
       const item = queued?.ok ? ((await queued.json()) as { executable?: { number?: number }; cancelled?: boolean }) : null;
-      if (item?.cancelled) return { ok: false, summary: `${label} Jenkins cancelled the queued build.`, signature: "cancelled", number: 0, consoleText: "" };
+      if (item?.cancelled) return { ok: false, summary: `${label} Jenkins cancelled the queued build.`, signature: "cancelled", number: 0, consoleText: "", stopped: true };
       if (item?.executable?.number) number = item.executable.number;
       else report(`${label} Waiting in the Jenkins queue.`, 8);
     }
@@ -1512,14 +1512,15 @@ async function followBuild(
         await follow(number);
         buildLog.end();
         if (build.result === "SUCCESS") {
-          return { ok: true, summary: `Build ${number} completed successfully.`, signature: "SUCCESS", number, consoleText: "" };
+          return { ok: true, summary: `Build ${number} completed successfully.`, signature: "SUCCESS", number, consoleText: "", stopped: false };
         }
         if (build.result === "ABORTED" && stopSent) {
-          return { ok: false, summary: `Build ${number} was stopped by the abort (Jenkins: ABORTED).`, signature: "ABORTED", number, consoleText: "" };
+          return { ok: false, summary: `Build ${number} was stopped by the abort (Jenkins: ABORTED).`, signature: "ABORTED", number, consoleText: "", stopped: true };
         }
         const { tail: consoleText, log, diagnosis } = await failedConsole(session, path, number, stopKey || label, build.result);
         const reason = consoleText.split("\n").map((line) => line.trim()).filter(Boolean).reverse().find((line) => /error|failed|exception|failure|not found|already in use|allocated|no space|daemon/i.test(line)) || "The build stopped without a console line.";
         return {
+          stopped: build.result === "ABORTED",
           ok: false,
           summary: `Build ${number} stopped. ${reason.replace(/\s+/g, " ").slice(0, 240)}`,
           signature: reason.slice(0, 240),
@@ -1558,7 +1559,17 @@ async function buildAndFollow(
     lastBuild?: { number: number; result: string };
     property?: { parameterDefinitions?: JenkinsParameter[] }[];
   };
-  const parameters = jenkinsParameterBody(job, info.property, overrides);
+  let wanted = overrides;
+  if (overrides?.BRANCH && overrides.branch_asked === "yes") {
+    // The person named a branch. A pipeline that cannot take one would silently build another branch.
+    const names = (info.property || []).flatMap((property) => property.parameterDefinitions || []).map((parameter) => parameter.name || "").filter((name) => /branch/i.test(name));
+    const name = names.find((item) => /^(git_?)?branch(_?name)?$/i.test(item)) || (names.length === 1 ? names[0] : "");
+    if (!name) {
+      return { ok: false, summary: `${job} has ${names.length ? `several branch parameters (${names.join(", ")})` : "no branch parameter"}, so it cannot be told to build ${overrides.BRANCH}. Nothing was started.` };
+    }
+    wanted = { ...overrides, BRANCH: "", [`param.${name}`]: overrides.BRANCH };
+  }
+  const parameters = jenkinsParameterBody(job, info.property, wanted);
   const submitted = [...parameters.entries()].map(([name, value]) => `${name}=${value}`).join(", ");
   const label = submitted ? `${job} (${submitted})` : job;
   if (!live) {
@@ -1605,6 +1616,10 @@ async function buildAndFollow(
       return { ok: true, summary: notes.join(" ") };
     }
     notes.push(watched.summary);
+    if (watched.stopped) {
+      notes.push("Somebody stopped it, so it was not started again.");
+      return { ok: false, summary: notes.join(" ") };
+    }
     if (!repairable) {
       if (watched.signature && watched.signature === previous) {
         return { ok: false, summary: `${watched.summary} The same failure came back, so it was not queued again.` };
@@ -2206,6 +2221,98 @@ async function jenkinsFailureReport(session: JenkinsSession, prompt: string, num
   return summarizeJenkinsConsole(job, build, meta.result || "", await logRes.text());
 }
 
+/** What one named pipeline did: its latest build, or the build number asked for. This never posts a build. */
+async function jenkinsJobReport(job: string, number: string, question: string): Promise<{ ok: boolean; summary: string }> {
+  const session = await jenkinsSession();
+  if ("refusal" in session) return { ok: false, summary: session.refusal };
+  const located = await jenkinsLocate(session, job);
+  if ("error" in located) return { ok: false, summary: `${job} could not be read. ${located.error}` };
+  const read = async (which: string) => {
+    const res = await jenkinsRead(session, `${located.path}/${which}/api/json?tree=number,result,building,timestamp,duration`);
+    return res?.ok ? ((await res.json()) as { number: number; result?: string | null; building?: boolean; timestamp?: number; duration?: number }) : null;
+  };
+  const wanted = number.replace(/\D/g, "");
+  let build = await read(wanted || "lastBuild");
+  if (!build) return { ok: false, summary: wanted ? `${job} has no build ${wanted} to read. No build was started.` : `${job} has no build yet. No build was started.` };
+  const notes: string[] = [];
+  const aboutFailure = /\b(fail\w*|error\w*|broke\w*|why)\b/i.test(question);
+  if (!wanted && aboutFailure && !build.building && build.result === "SUCCESS") {
+    const failed = await read("lastFailedBuild");
+    if (!failed) return { ok: true, summary: `The latest build of ${job}, #${build.number}, finished SUCCESS, and Jenkins keeps no failed build of it. No build was started.` };
+    notes.push(`The latest build, #${build.number}, finished SUCCESS. The last one that failed is #${failed.number}:`);
+    build = failed;
+  }
+  const at = build.timestamp ? ` It started ${new Date(build.timestamp).toISOString().slice(0, 16).replace("T", " ")} UTC.` : "";
+  if (build.building) return { ok: true, summary: `${job} build #${build.number} is still running.${at} No new build was started.` };
+  if (build.result === "SUCCESS") {
+    const minutes = build.duration ? ` and took ${Math.max(1, Math.round(build.duration / 60000))} min` : "";
+    return { ok: true, summary: `${job} build #${build.number} finished SUCCESS${minutes}.${at} No new build was started.` };
+  }
+  const log = await jenkinsRead(session, `${located.path}/${build.number}/consoleText`);
+  if (!log?.ok) return { ok: false, summary: `${job} build #${build.number} finished ${build.result || "without a result"}, but Jenkins did not return its console, so the reason is not known. No build was started.` };
+  return { ok: true, summary: [...notes, summarizeJenkinsConsole(job, String(build.number), build.result || "", await log.text())].join("\n") };
+}
+
+/**
+ * Stop the running build of a pipeline, or take it out of the queue. With several pipelines (staging and production of
+ * one service) only the one that runs is stopped; when more than one runs, nothing is stopped and the person is told.
+ */
+export async function jenkinsStopRunning(jobs: string[], live: boolean, onProgress?: (update: BuildUpdate) => void): Promise<{ ok: boolean; summary: string }> {
+  const session = await jenkinsSession();
+  if ("refusal" in session) return { ok: false, summary: session.refusal };
+  const found: { job: string; path: string; running: number[]; queued: number }[] = [];
+  const idle: string[] = [];
+  for (const job of [...new Set(jobs.filter(Boolean))]) {
+    const located = await jenkinsLocate(session, job);
+    if ("error" in located) return { ok: false, summary: `${job} could not be read. ${located.error} Nothing was stopped.` };
+    const res = await jenkinsRead(session, `${located.path}/api/json?tree=builds[number,building,result],queueItem[id]`);
+    if (!res?.ok) return { ok: false, summary: `The builds of ${job} could not be read, so nothing was stopped.` };
+    const body = (await res.json()) as { builds?: { number: number; building?: boolean; result?: string | null }[]; queueItem?: { id?: number } | null };
+    const running = (body.builds || []).filter((build) => build.building).map((build) => build.number);
+    const queued = Number(body.queueItem?.id || 0);
+    if (running.length || queued) found.push({ job, path: located.path, running, queued });
+    else idle.push(`${job}${body.builds?.[0] ? ` (last build #${body.builds[0].number}, ${body.builds[0].result || "no result"})` : ""}`);
+  }
+  if (!found.length) return { ok: true, summary: `No build is running, so nothing was stopped: ${idle.join(", ")}.` };
+  const named = (item: (typeof found)[number]) => `${item.job} ${item.running.length ? `build ${item.running.map((n) => `#${n}`).join(", ")}` : "(waiting in the queue)"}`;
+  if (found.length > 1) return { ok: false, summary: `More than one pipeline is running: ${found.map(named).join(" and ")}. Nothing was stopped. Say which environment to stop.` };
+  const target = found[0];
+  if (!live) return { ok: true, summary: `Would stop ${named(target)}. Live writes are off, so nothing was stopped.` };
+  const headers: Record<string, string> = { authorization: basicAuth(session.user, session.secret) };
+  const crumbRes = await jenkinsRead(session, "crumbIssuer/api/json");
+  if (crumbRes?.ok) {
+    const crumb = (await crumbRes.json()) as { crumb: string; crumbRequestField: string };
+    headers[crumb.crumbRequestField] = crumb.crumb;
+  }
+  const post = (path: string) => fetch(`${session.url}/${path}`, { method: "POST", headers, redirect: "manual", signal: AbortSignal.timeout(15000) }).catch(() => null);
+  const refused: string[] = [];
+  if (target.queued) {
+    const res = await post(`queue/cancelItem?id=${target.queued}`);
+    if (!res || res.status >= 400) refused.push("the queued build");
+  }
+  for (const number of target.running) {
+    const res = await post(`${target.path}/${number}/stop`);
+    if (!res || res.status >= 400) refused.push(`build #${number}`);
+  }
+  if (refused.length) return { ok: false, summary: `Jenkins refused to stop ${refused.join(" and ")} of ${target.job}. Check that the Jenkins account may cancel builds.` };
+  if (!target.running.length) return { ok: true, summary: `Took the queued build of ${target.job} out of the Jenkins queue. It never started.` };
+  onProgress?.({ summary: `Asked Jenkins to stop ${named(target)}.`, percent: 60 });
+  // A stop counts only once Jenkins says that the build ended.
+  const ended: string[] = [];
+  for (const number of target.running) {
+    let state = "";
+    for (let tries = 0; tries < 20 && !state; tries += 1) {
+      const res = await jenkinsRead(session, `${target.path}/${number}/api/json?tree=building,result`);
+      const build = res?.ok ? ((await res.json()) as { building?: boolean; result?: string | null }) : null;
+      if (build && !build.building) state = build.result || "stopped";
+      else await sleep(3000);
+    }
+    if (!state) return { ok: false, summary: `Jenkins accepted the stop, but ${target.job} build #${number} was still running a minute later. Look at it in Jenkins.` };
+    ended.push(`#${number} (${state})`);
+  }
+  return { ok: true, summary: `Stopped ${target.job} build ${ended.join(", ")}. What it had already deployed is not rolled back.` };
+}
+
 /** Jenkins reads. This never posts a build. */
 async function jenkinsReadOnly(prompt: string) {
   const session = await jenkinsSession();
@@ -2288,7 +2395,10 @@ export async function executeStep(
       return { ok: sent.ok, summary: `${sent.detail}${output}`.trim() };
     }
     if (step.tool === "jenkins.query") {
-      const asked = [step.args?.prompt, step.args?.service, step.args?.build ? `build ${step.args.build}` : ""].filter(Boolean).join(" ");
+      const planned = (step.job || step.args?.job || "").trim();
+      // A planned job is read exactly. Guessing another one from the words would answer about the wrong pipeline.
+      if (planned) return jenkinsJobReport(planned, step.args?.build || "", step.args?.question || step.args?.prompt || "");
+      const asked = [step.args?.prompt || step.args?.question, step.args?.service, step.args?.build ? `build ${step.args.build}` : ""].filter(Boolean).join(" ");
       return { ok: true, summary: await jenkinsReadOnly(asked) };
     }
     if (step.tool === "acr.name") {
@@ -2351,6 +2461,9 @@ export async function executeStep(
       return deleteJenkinsJob(step.args?.name || "", liveWrites && write);
     }
     if (step.tool === "jenkins.stop_build") {
+      if (step.args?.running === "yes") {
+        return jenkinsStopRunning([step.args?.job || step.job || "", ...(step.args?.also || "").split("||")], liveWrites && write, onProgress);
+      }
       // Undo of a build during an abort: the follow loop stops it once Jenkins has started it.
       requestJenkinsStop(step.args?.job || "");
       return { ok: true, summary: `Asked Jenkins to stop the build of ${step.args?.job || "the job"}.` };
@@ -2395,6 +2508,7 @@ export async function executeStep(
         datasourceUid: step.args?.datasource_uid || "",
         // The same container name can log from test and prod. The environment the question names is the only one read.
         env: logEnvNamed(step.args?.question || ""),
+        stage: logStageNamed(step.args?.question || ""),
       });
       const span = window.label;
       if (!found.lines.length) {
@@ -2484,7 +2598,7 @@ export async function executeStep(
       // Inventory, cost, prices and host usage over the window, joined into savings with a PDF. Read-only.
       const { azureCostReview } = await import("../azure/cost-review");
       const days = Number(step.args?.days || 90);
-      const review = await azureCostReview({ days: Number.isFinite(days) ? days : 90, group: step.args?.group || "", pdf: step.args?.pdf !== "no" });
+      const review = await azureCostReview({ days: Number.isFinite(days) ? days : 90, from: step.args?.from || "", to: step.args?.to || "", group: step.args?.group || "", pdf: step.args?.pdf !== "no", onProgress });
       return { ok: review.ok, summary: review.summary };
     }
     if (step.tool === "cost.query") {
@@ -2501,11 +2615,15 @@ export async function executeStep(
       const gh = await envOrVault("GITHUB_TOKEN");
       if (!gh) throw new Error("GitHub is not connected");
       if (!liveWrites && write) return { ok: true, summary: `Shadow: skipped ${step.tool}` };
-      return { ok: true, summary: `${step.tool} authorized` };
+      return { ok: false, summary: `The console has no way to run ${step.tool}, so nothing was done on GitHub.` };
     }
     if (step.tool === "vm.containers") {
       // Only the containers named in the prompt. docker stop/start/restart, never a remove.
-      const action = step.args?.action === "start" || step.args?.action === "restart" ? step.args.action : "stop";
+      const action = step.args?.action || "";
+      if (!["start", "stop", "restart"].includes(action)) {
+        return { ok: false, summary: `The step does not say start, stop or restart${action ? ` (it says ${action})` : ""}, so nothing was changed.` };
+      }
+      if (!step.args?.machine) return { ok: false, summary: "The step does not name a server, so nothing was changed." };
       const queries = (step.args?.targets || "").split("||").map((item) => item.trim()).filter(Boolean);
       const opened = await openMachine(step.args?.machine || "", step.args?.service || "");
       // The same address SSH uses. A Tailscale miss must not send this to a different host.
@@ -2627,7 +2745,7 @@ export async function executeStep(
       const opened = await openMachine(step.args?.machine || "", step.args?.service || "");
       if (!opened.ok) throw new Error(opened.summary);
       if (!liveWrites && write) return { ok: true, summary: `Would run on ${opened.machine.id} as ${opened.user}. The key file is ${opened.machine.pem}.` };
-      return { ok: true, summary: `Signed in to ${opened.machine.id} as ${opened.user}.` };
+      return { ok: false, summary: `Signed in to ${opened.machine.id} as ${opened.user}. The console does not know the step ${step.tool}, so nothing was run.` };
     }
     if (step.tool === "report.answer") {
       // A follow-up answered from figures already in the chat. Nothing is read or run.
@@ -2637,7 +2755,8 @@ export async function executeStep(
     if (step.tool === "report.render") {
       return { ok: true, summary: "Report rendered from live query results" };
     }
-    return { ok: true, summary: `${step.tool} completed` };
+    // A step nothing above handles did not run. Reporting it as done would be made up.
+    return { ok: false, summary: `The console does not know the step ${step.tool}, so it did not run.` };
   } catch (err) {
     return { ok: false, summary: err instanceof Error ? err.message : "step failed" };
   }
@@ -2763,7 +2882,7 @@ export function commandFor(step: { tool: string; job?: string; args?: Record<str
       const query = step.args?.query ? ` matching ${step.args.query}` : "";
       const find = step.args?.find ? `. Identify: ${step.args.find}` : "";
       const span = logWindowOrDefault(logTimeText(step.args)).label;
-      const env = logEnvNamed(step.args?.question || "");
+      const env = logEnvNamed(step.args?.question || "") || logStageNamed(step.args?.question || "");
       return `grafana logs for ${service}${env ? ` on ${env}` : ""}${query} during ${span}${find}`;
     }
     case "prom.query":
@@ -2771,7 +2890,7 @@ export function commandFor(step: { tool: string; job?: string; args?: Record<str
     case "grafana.query":
       return `grafana metrics query container cpu, memory, network, and host cpu, memory, disk for ${service}`;
     case "azure.cost_review":
-      return `azure inventory, VM sizes, disks, public IPs, storage, Cost Management actual cost by resource, retail prices, and host CPU and memory (p95 over ${step.args?.days || 90} days) from Grafana`;
+      return `azure read every resource${step.args?.group ? ` in ${step.args.group}` : ""}, its Azure Monitor usage (CPU, memory, disk, traffic, storage, calls) and its Cost Management cost per day ${step.args?.from && step.args?.to ? `from ${step.args.from} to ${step.args.to}` : `over the last ${step.args?.days || 90} days`}, then list prices. Reads only.`;
     case "azure.health":
       return step.args?.group
         ? `azure GET resources and resource health for resource group ${step.args.group}`
@@ -2927,11 +3046,6 @@ function containerCandidates(asked: string, known: string[]) {
   return known.filter((item) => item.toLowerCase().includes(token)).slice(0, 6);
 }
 
-/** A short literal for a Loki line filter. Braces and pipes cannot change the query. */
-function logNeedle(query: string) {
-  return query.replace(/["\\]/g, "").replace(/[{}|`]/g, " ").replace(/\s+/g, " ").trim().slice(0, 80);
-}
-
 type LogLine = { ts: string; text: string; source: string };
 type LogStream = { data?: { result?: { stream?: { container?: string; service_name?: string }; values?: string[][] }[] } };
 
@@ -2981,7 +3095,7 @@ function countApis(lines: string[]) {
 }
 
 /** Recent lines from the Grafana logs datasource. A named clock range keeps every line in that range. */
-type LokiLabels = { app?: string; container?: string; datasourceUid?: string; env?: string };
+type LokiLabels = { app?: string; container?: string; datasourceUid?: string; env?: string; stage?: string };
 
 /** A label value safe inside a Loki selector string. */
 function labelValue(value: string) {
@@ -3016,10 +3130,12 @@ async function searchGrafanaLogs(
   }
   // Loki keeps the environment (sprouts-prod, sprouts-test, metantz) in service_name.
   const env = labelValue(labels.env || "");
-  if (env) base = base.replace(/}$/, `, service_name="${env}"}`);
+  // "on production" names no server: everything but the test server is read, and the answer lists the servers it read.
+  const only = env ? `="${env}"` : labels.stage === "production" ? `!="sprouts-test"` : labels.stage === "test" ? `="sprouts-test"` : "";
+  if (only) base = base.replace(/}$/, `, service_name${only}}`);
   const uid = labels.datasourceUid || "";
-  const needle = logNeedle(query);
-  const filter = needle ? ` |~ "(?i)${needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}"` : "";
+  const needles = logNeedles(query);
+  const filter = needles.length ? ` |~ "(?i)(${needles.map((text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\\\$&")).join("|")})"` : "";
   const selector = base + filter;
   let endNs = String(BigInt(window.end) * 1_000_000n);
   const startNs = String(BigInt(window.start) * 1_000_000n);
@@ -3050,7 +3166,7 @@ async function searchGrafanaLogs(
     endNs = (BigInt(rows[rows.length - 1].ts) - 1n).toString();
     olderCut = page === 4;
   }
-  return { containers, env, sources: [...sources], lines, older, olderCut, reached, query: needle, truncated };
+  return { containers, env: env || labels.stage || "", sources: [...sources], lines, older, olderCut, reached, query: needles.join(" or "), truncated };
 }
 
 const READ_CHARS = 14000;

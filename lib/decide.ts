@@ -17,7 +17,7 @@ export type DecisionStep = {
   confidence?: number;
 };
 
-export type ChoiceOption = { id: string; name: string; score: number; why: string; extra?: Record<string, unknown> };
+export type ChoiceOption = { id: string; name: string; score: number; why: string; extra?: Record<string, unknown>; /** Ticked when the card opens. */ checked?: boolean };
 
 export type Choice = {
   choice_id: string;
@@ -25,6 +25,8 @@ export type Choice = {
   question: string;
   reason: string;
   options: ChoiceOption[];
+  /** The person may pick several options and submit them together. */
+  multi?: boolean;
 };
 
 export type Resolution = {
@@ -175,8 +177,8 @@ export async function planningProgress(principal: Principal, chatId: string, key
   }
 }
 
-export function choose(principal: Principal, chatId: string, choiceId: string, optionId: string) {
-  return call<Decision>(principal, `internal/chats/${encodeURIComponent(chatId)}/choices/${encodeURIComponent(choiceId)}`, post({ option_id: optionId }));
+export function choose(principal: Principal, chatId: string, choiceId: string, optionIds: string[]) {
+  return call<Decision>(principal, `internal/chats/${encodeURIComponent(chatId)}/choices/${encodeURIComponent(choiceId)}`, post({ option_id: optionIds[0] || "", option_ids: optionIds }));
 }
 
 export function cancelChoice(principal: Principal, chatId: string, choiceId: string) {
@@ -498,11 +500,11 @@ export function classifyError(tool: string, summary: string): { system: FailureR
     ? "timeout"
     : /401|403|unauthori[sz]ed|forbidden|permission denied|access denied/.test(text)
       ? "auth"
-      : /404|not found|no such|does not exist/.test(text)
+      : /\b404\b|not found|no such|does not exist|can't cd to/.test(text)
         ? "not_found"
         : /not set|not configured|not connected|is missing|no credentials/.test(text)
           ? "config"
-        : /5\d\d|bad gateway|unavailable|connection refused|econnrefused|did not answer/.test(text)
+        : /\b5\d\d\b|bad gateway|unavailable|connection refused|econnrefused|did not answer/.test(text)
           ? "unreachable"
           : /exited|unhealthy|crash|oom|restarting/.test(text)
             ? "unhealthy"

@@ -113,13 +113,19 @@ function jobKind(prompt: string) {
 }
 
 function wantsCandidatePlatform(prompt: string) {
-  return /\b(cp|candidate platform)\b/i.test(prompt) || /cp-prod/i.test(prompt);
+  // Misspellings such as "candiadte platfrom" count as well.
+  return /\bcp\b|\bcand[a-z]{3,8}[ _-]*plat[a-z]{2,6}\b/i.test(prompt) && !/\bsoftware[ _-]*stack\b/i.test(prompt);
 }
 
 function jobFits(job: string, kind: { wantsDev: boolean; wantsStaging: boolean; wantsProd: boolean }, prompt: string) {
   const name = job.toLowerCase();
   if (kind.wantsDev) return /dev-deploy/.test(name) && !/prod|patch|gold|preprod|cp-staging/.test(name);
-  if (kind.wantsStaging) return /staging-deploy|cp-staging/.test(name) && !/prod|patch|gold|preprod/.test(name);
+  if (kind.wantsStaging) {
+    // Staging is the software-stack view, where the pipelines end in Dev-Deploy. Candidate platform only when it is named.
+    if (/prod|patch|gold|preprod/.test(name)) return false;
+    if (wantsCandidatePlatform(prompt)) return /staging-deploy/.test(name);
+    return /dev-deploy|staging-deploy/.test(name) && !/cp-staging|^candidate-platform\//.test(name);
+  }
   // A production deploy stays in the production folder. CP-Prod is only for a candidate-platform question.
   if (kind.wantsProd) {
     if (!/prod/.test(name) || /patch|gold|preprod/.test(name)) return false;
@@ -155,7 +161,7 @@ export function pickJobForQuestion(prompt: string, jobs: string[], proposed = ""
     if (leafCompact && asked.includes(leafCompact)) score += 50;
     if (catalog?.prodJobs.some((item) => item.toLowerCase() === name)) score += 40;
     if (kind.wantsDev && /dev-deploy/.test(name)) score += 15;
-    if (kind.wantsStaging && /staging-deploy|cp-staging/.test(name)) score += 15;
+    if (kind.wantsStaging) score += /dev-deploy/.test(name) ? 15 : 10;
     if (score > bestScore) {
       best = job;
       bestScore = score;

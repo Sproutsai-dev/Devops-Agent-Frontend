@@ -29,7 +29,7 @@ globalThis.fetch = async (input) => {
   return json({ data: { result: [{ stream: { container: NAME, service_name: "sprouts-prod" }, values: [[String(Date.now() * 1e6), "ERROR The read operation timed out"]] }] } });
 };
 
-const { logWindow, logWindowOrDefault, logEnvNamed, dockerSince } = await import("../lib/log-window.ts");
+const { logWindow, logWindowOrDefault, logEnvNamed, logStageNamed, logNeedles, dockerSince } = await import("../lib/log-window.ts");
 const now = new Date("2026-12-22T11:00:00Z"); // 4:30 PM IST
 const minutes = (text) => { const w = logWindow(text, now); return w && (w.end - w.start) / 60000; };
 for (const [text, expected] of [
@@ -83,6 +83,19 @@ assert.equal(logEnvNamed("on sprouts-prod-db"), "");
 assert.equal(logEnvNamed("compare sprouts-prod and sprouts-test"), "");
 assert.equal(logEnvNamed("logs for metantz-consumer"), "");
 
+for (const [text, expected] of [
+  ["show errors in sproutsbackend on production today", "production"],
+  ["logs of sproutsbackend in prod", "production"],
+  ["logs of sproutsbackend on staging", "test"],
+  ["sproutsbackend test server logs", "test"],
+  ["logs of qwen36-prod", ""],
+  ["did the test fail, show logs", ""],
+  ["compare logs in prod and on staging", ""],
+]) assert.equal(logStageNamed(text), expected, text);
+assert.deepEqual(logNeedles("error OR crash OR out of memory"), ["error", "crash", "out of memory"]);
+assert.deepEqual(logNeedles("error|timeout"), ["error", "timeout"]);
+assert.deepEqual(logNeedles('" } {'), []);
+
 const { executeStep } = await import("../lib/connectors/live.ts");
 const args = { service: NAME, container: NAME, question: QUESTION };
 const logs = await executeStep({ tool: "logs.search", tier: "T0", args }, false);
@@ -97,6 +110,9 @@ for (const [words, expected] of [["in the last 5 hours", 300], ["", 30]]) {
   assert.equal(Math.round((sent.end - sent.start) / 60000), expected);
   assert.ok(read.ok);
 }
+// "on production" leaves the test server out; several texts are alternatives; a dot is a plain dot inside the LogQL string.
+await executeStep({ tool: "logs.search", tier: "T0", args: { service: NAME, container: NAME, question: `errors in ${NAME} on production today`, query: "error OR db.timeout" } }, false);
+assert.equal(asked.at(-1).query, `{container="${NAME}", service_name!="sprouts-test"} |~ "(?i)(error|db\\\\.timeout)"`);
 
 const health = await executeStep({ tool: "obs.service_health", tier: "T0", args }, false);
 assert.match(health.summary, new RegExp(`^Health endpoint: ${NAME} matches ${NAME} and is degraded\\. Reason: 2\\.0 errors/min`));

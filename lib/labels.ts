@@ -106,6 +106,13 @@ export function stepTitle(step: { tool: string; job?: string; args?: Record<stri
   }
 }
 
+/** The kind of work a plan is, as its title. Staging and dev share one workflow; the pipelines it runs say which it is. */
+export function workflowTitle(workflow: string, steps: { tool: string; job?: string }[] = []) {
+  const jobs = steps.filter((step) => step.tool === "jenkins.build").map((step) => step.job || "");
+  if (workflow === "staging" && jobs.length && jobs.every((job) => /dev-deploy/i.test(job))) return "dev deploy";
+  return workflow.replaceAll("_", " ");
+}
+
 const MACHINE_PHRASES: Record<string, string> = {
   "sprouts-test-app": "sprouts test app server",
   "sprouts-prod-app": "sprouts prod app server",

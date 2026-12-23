@@ -37,7 +37,7 @@ await check("prod deploy without a tag asks which tag", async () => {
 
 await check("answering the tag choice plans the production job only", async () => {
   const open = Object.values(globalStore.runs).find((run) => run.chat_id === chat("chat-a") && run.choice);
-  const packed = await answerChoice(admin, chat("chat-a"), open.choice.choice_id, "o1", "");
+  const packed = await answerChoice(admin, chat("chat-a"), open.choice.choice_id, ["o1"], "");
   // Every write waits for an admin's approval, an admin's own too (DECIDE_ADMIN_WRITES_NEED_APPROVAL=off runs it at once).
   assert.ok(["awaiting_approval", "running", "succeeded", "failed"].includes(packed.run.state), packed.run.state);
   const jobs = packed.run.plan.steps.map((s) => s.job).filter(Boolean);
@@ -68,6 +68,21 @@ await check("an admin's staging deploy waits for approval like any write, then r
     const done = await approve(packed.run.run_id, admin, packed.run.plan.hash, "");
     assert.ok(done.run.state !== "awaiting_approval", done.run.state);
   }
+});
+
+await check("both named pipelines are planned, and the plan names both services", async () => {
+  const packed = await startPrompt("deploy both sprouts frontend and sprouts backend staging pipelines", admin, "", chat("chat-h"), `t8-${tag}`);
+  const jobs = packed.run.plan.steps.filter((step) => step.tool === "jenkins.build").map((step) => step.job);
+  assert.deepEqual(jobs, ["software-stack-pipelines/SproutsFrontend-Dev-Deploy", "software-stack-pipelines/SproutsBackend-Dev-Deploy"]);
+  assert.deepEqual(packed.run.services, ["sprouts-frontend", "sptsbackend"]);
+});
+
+await check("several options of one card are submitted together", async () => {
+  const asked = await startPrompt("restart sprouts backend containers on sprouts-prod-app", admin, "", chat("chat-i"), `t9-${tag}`);
+  assert.equal(asked.run.choice?.multi, true);
+  const two = asked.run.choice.options.filter((option) => !option.name.startsWith("All ")).map((option) => option.id);
+  const packed = await answerChoice(admin, chat("chat-i"), asked.run.choice.choice_id, two, "");
+  assert.equal(packed.run.plan.steps[0].args.targets, "sproutsbackend||sproutsbackend-consumers");
 });
 
 await check("a failed step records what failed, where, and why", async () => {

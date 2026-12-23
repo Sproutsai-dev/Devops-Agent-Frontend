@@ -213,6 +213,27 @@ async function release(question, who = member) {
 }
 const ASSESS = "NLP-prod/Assessment-Service-Prod-Deploy";
 
+await check("two staging deploys: the first one fails in its own Jenkins script, the second is still deployed", async () => {
+  const front = "software-stack-pipelines/SproutsFrontend-Dev-Deploy";
+  deploy = (job) => (job === front ? "[SproutsFrontend-Dev-Deploy] $ /bin/sh -xe /tmp/jenkins16981201836062213510.sh\n+ cd /home/devopsuser\n/tmp/jenkins16981201836062213510.sh: 2: cd: can't cd to /home/devopsuser\nBuild step 'Execute shell' marked build as failure\nFinished: FAILURE" : "");
+  const question = "deploy both sprouts frontend and sprouts backend staging pipelines";
+  const decision = await decide(admin, `two-${zero}-${n}`, question, `two-${zero}-${n}`);
+  const packed = await rt.runFromDecision(decision, question, admin, "");
+  const run = await ended(packed.run.run_id);
+  for (let i = 0; i < 200 && !run.report; i += 1) await new Promise((done) => real.timeout(done, 50));
+  assert.deepEqual(builds.map((row) => row.split(":")[0]), ["SproutsFrontend-Dev-Deploy", "SproutsBackend-Dev-Deploy"]);
+  const status = Object.fromEntries(run.plan.steps.map((step) => [`${step.tool} ${step.args.service}`, step.status]));
+  assert.equal(status["jenkins.build sprouts-frontend"], "failed");
+  assert.equal(status["obs.verify_release sprouts-frontend"], "skipped");
+  assert.equal(status["jenkins.build sptsbackend"], "succeeded");
+  assert.notEqual(status["obs.verify_release sptsbackend"], "skipped");
+  assert.equal(run.state, "failed");
+  const failed = run.plan.steps.find((step) => step.job === front);
+  assert.equal(failed.error.class, "not_found", "the number in the script's name is not an HTTP 5xx");
+  assert.match(run.report, /\*\*sprouts-frontend\*\* was not deployed[\s\S]*can't cd to \/home\/devopsuser/);
+  assert.match(run.report, /\*\*sptsbackend\*\* was deployed with software-stack-pipelines\/SproutsBackend-Dev-Deploy/);
+});
+
 await check("single-service full release, stable", async () => {
   put(ASSESS, "GOLD");
   const run = await release("do a full release for assessment service");

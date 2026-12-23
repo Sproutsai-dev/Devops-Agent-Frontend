@@ -39,6 +39,7 @@ const RULES: { match: RegExp; cause: string; fix: string }[] = [
   { match: /authentication failed|access denied for user|password authentication failed|NOAUTH|invalid credentials/i, cause: "A database or service refused the sign-in.", fix: "Check the credential in the service's environment." },
   { match: /relation \S+ does not exist|no such table|unknown column|migration/i, cause: "The database schema does not match the code.", fix: "Run the missing migration, or release a version that matches the schema." },
   { match: /WorkflowScript|groovy\.lang|org\.codehaus\.groovy|MissingPropertyException|NoSuchMethodError: No such DSL method/i, cause: "The Jenkins pipeline script has an error.", fix: "Fix the pipeline script in Jenkins." },
+  { match: /can't cd to |\bcd: .*(?:no such file|not a directory|permission denied)/i, cause: "The pipeline's own shell script enters a folder that the Jenkins machine running it does not have, or may not open.", fix: "Correct that folder in the Jenkins job's shell step, or create it on that machine for the Jenkins user." },
   { match: /command not found|executable file not found|no such file or directory|ENOENT/i, cause: "A command or file the step needs is not there.", fix: "Check the path or install the command named in the log." },
   { match: /tests? failed|failing tests|assertionerror/i, cause: "Tests failed.", fix: "Fix the failing tests named in the log." },
 ];

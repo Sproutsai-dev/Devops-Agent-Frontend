@@ -5,7 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { CodeBlock, DiffBlock } from "@/components/chat/code-block";
 import { changeCount } from "@/lib/diff-count";
-import { stepLabel, stepTitle } from "@/lib/labels";
+import { stepLabel, stepTitle, workflowTitle } from "@/lib/labels";
 import { useMe } from "@/lib/me-context";
 import { toast } from "sonner";
 import { Check, Loader2, OctagonX, RotateCcw, ShieldAlert } from "lucide-react";
@@ -165,7 +165,7 @@ export function PlanCard({
     <div className="border-y border-[var(--ink)] py-4">
       <div className="mb-3 flex items-center justify-between">
         <div>
-          <p className="display text-lg capitalize">The plan: {run.workflow.replaceAll("_", " ")}</p>
+          <p className="display text-lg capitalize">The plan: {workflowTitle(run.workflow, plan.steps)}</p>
           <p className="text-xs text-[var(--quiet)]">
             {plan.steps.length} step{plan.steps.length === 1 ? "" : "s"}
             {changes.length ? ` · ${changes.length} change${changes.length === 1 ? "" : "s"}, each shown with how an abort undoes it` : ""}

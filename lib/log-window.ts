@@ -162,3 +162,16 @@ export function logEnvNamed(text: string) {
   if (/(?<![a-z0-9-])metantz(?![a-z0-9-])/i.test(text)) found.add("metantz");
   return found.size === 1 ? [...found][0] : "";
 }
+
+/** "on production" or "on staging" without a server name. Production is every server but the test one (metantz is production too). */
+export function logStageNamed(text: string): "production" | "test" | "" {
+  const prod = /(?<![\w-])(?:prod|production)(?![\w-])/i.test(text);
+  const test = /(?<![\w-])(?:on|in|from|for)\s+(?:the\s+)?(?:test|staging|stage|dev)(?![\w-])|(?<![\w-])(?:test|staging|stage|dev)\s+(?:servers?|env|environment|vms?|logs?)(?![\w-])/i.test(text);
+  return prod === test ? "" : prod ? "production" : "test";
+}
+
+/** The texts a log filter looks for: "error OR crash" and "error|crash" are two texts, not one phrase. */
+export function logNeedles(query: string) {
+  const clean = query.slice(0, 400).replace(/["'\\`{}]/g, " ").split(/\s+OR\s+|\|/i).map((part) => part.replace(/\s+/g, " ").trim().slice(0, 80));
+  return [...new Set(clean.filter(Boolean))].slice(0, 12);
+}

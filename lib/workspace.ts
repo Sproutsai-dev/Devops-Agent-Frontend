@@ -1,6 +1,6 @@
 import { withTurn } from "./live";
 import { randomBytes } from "node:crypto";
-import { consumerUseChip, machinePhrase } from "./labels";
+import { consumerUseChip, machinePhrase, workflowTitle } from "./labels";
 import { find, insert, patch, remove } from "./db";
 import type { Principal } from "./engine/runtime";
 
@@ -321,11 +321,11 @@ export async function startChatTurn(
 }
 
 /** The person answered a choice card. The next decision becomes the next assistant message. */
-export async function answerChatChoice(principal: Principal, chatId: string, choiceId: string, optionId: string, origin = "", turnId = "") {
+export async function answerChatChoice(principal: Principal, chatId: string, choiceId: string, optionIds: string[], origin = "", turnId = "") {
   const found = await getChat(principal, chatId);
   if (!found) throw new Error("missing chat");
   const { answerChoice } = await import("./engine/runtime");
-  return withTurn({ id: turnId, chat_id: chatId, user_id: principal.userId }, async () => finishChatTurn(principal, found.chat, "", await answerChoice(principal, chatId, choiceId, optionId, origin)));
+  return withTurn({ id: turnId, chat_id: chatId, user_id: principal.userId }, async () => finishChatTurn(principal, found.chat, "", await answerChoice(principal, chatId, choiceId, optionIds, origin)));
 }
 
 async function finishChatTurn(
@@ -343,7 +343,9 @@ async function finishChatTurn(
   const writeStep = consumerSteps.find((step) => step.tool === "vm.ssh" && step.tier === "T1");
   const writeCommand = writeStep?.args?.command || "";
   const writeWhere = writeStep?.args?.machine || "";
-  const deployJob = (run.plan?.steps || []).find((step) => step.tool === "jenkins.build")?.job || "";
+  const deploys = (run.plan?.steps || []).filter((step) => step.tool === "jenkins.build" && step.job);
+  const deployJob = deploys[0]?.job || "";
+  const deploying = deploys.map((step) => `${step.args?.service || run.services[0] || "the service"} with ${step.job!.split("/").pop()}`);
   const onServer = Boolean(run.services[0]) && consumerSteps.some((step) => step.args?.machine === run.services[0]);
   const steps = `${consumerSteps.length} step${consumerSteps.length === 1 ? "" : "s"}`;
   const changes = consumerSteps.some((step) => step.tier !== "T0");
@@ -352,8 +354,8 @@ async function finishChatTurn(
     ? []
     : [
     `Company: SproutsAI`,
-    `Title: ${run.workflow.replaceAll("_", " ")}`,
-    `${onServer ? "Server" : "Service"}: ${run.services.join(", ") || "not named"}`,
+    `Title: ${workflowTitle(run.workflow, run.plan?.steps)}`,
+    `${onServer ? "Server" : run.services.length > 1 ? "Services" : "Service"}: ${run.services.join(", ") || "not named"}`,
     run.workflow === "investigate"
       ? "Sources: only what the question asked for"
       : run.workflow === "container_control"
@@ -381,7 +383,7 @@ async function finishChatTurn(
       ? run.plan.steps.find((step) => step.tool === "plan.hold")?.args?.message ||
         "That staging deploy did not start."
       : deployJob && run.state !== "awaiting_approval"
-      ? `Deploying ${run.services[0] || "the service"} with ${deployJob.split("/").pop()}.`
+      ? `Deploying ${deploying.length > 1 ? `${deploying.slice(0, -1).join(", ")} and ${deploying.at(-1)}` : deploying[0]}.`
       : run.workflow === "consumer_create"
       ? usesContainer
         ? `A new consumer on the ${machinePhrase(consumerMachine)} uses the container already running there. Logs are not part of this plan.`

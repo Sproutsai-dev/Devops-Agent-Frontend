@@ -364,18 +364,13 @@ export function dayBucket(iso?: string | null): "Today" | "Yesterday" | "Earlier
   return "Earlier";
 }
 
-export const SUGGESTED_PROMPTS = [
-  { icon: DollarSign, title: "Azure cost review", prompt: "Review our Azure cost and VM CPU and memory over the last 90 days and recommend savings" },
-  { icon: Cloud, title: "Azure inventory", prompt: "List all the Azure resources and services in our subscription" },
-];
-
-/** The fixed Azure chips plus questions about services running now (from /api/v1/suggestions). No fixed service names. */
+/** Questions about services running now (from /api/v1/suggestions). Nothing fixed: a fixed idea is unrelated to most chats. */
 export function suggestedPrompts(live: { kind: string; service: string; host: string; prompt: string }[]) {
-  const extra = live.map((item) =>
+  const ideas = live.map((item) =>
     item.kind === "slow"
       ? { icon: Activity, title: `Is ${item.service} slow?`, prompt: item.prompt }
       : { icon: FileSearch, title: "Recent errors", prompt: item.prompt },
   );
-  return [...SUGGESTED_PROMPTS, ...extra].slice(0, 4);
+  return ideas.slice(0, 4);
 }
 

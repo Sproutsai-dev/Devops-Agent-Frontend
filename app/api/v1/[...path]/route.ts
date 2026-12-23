@@ -437,7 +437,7 @@ async function handle(request: Request, ctx: { params: Promise<{ path: string[] 
       }
       const body = await request.json().catch(() => ({}));
       return Response.json(
-        await answerChatChoice(principal, decodeURIComponent(choiceMatch[1]), decodeURIComponent(choiceMatch[2]), String(body.option_id || ""), publicOrigin(request), String(body.turn || "")),
+        await answerChatChoice(principal, decodeURIComponent(choiceMatch[1]), decodeURIComponent(choiceMatch[2]), (Array.isArray(body.option_ids) ? body.option_ids : [body.option_id]).filter(Boolean).map(String), publicOrigin(request), String(body.turn || "")),
       );
     } catch (err) {
       const status = (err as { status?: number }).status;

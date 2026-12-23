@@ -58,5 +58,9 @@ export function matchContainer(query: string, names: string[]) {
   if (hits.length > 1 && segments(hits[0]).length === segments(hits[1]).length) {
     return { name: "", options: hits.slice(0, 5) };
   }
-  return { name: hits[0], options: [] as string[] };
+  // "profile enrichment agent consumer" is profile-enrichment-agent-consumer-1: compose only adds a number.
+  // "redis" is not redis-exporter: a longer name is offered, never changed in its place.
+  const extra = segments(hits[0]).filter((part) => !want.includes(part));
+  if (extra.every((part) => /^\d+$/.test(part))) return { name: hits[0], options: [] as string[] };
+  return { name: "", options: hits.slice(0, 5) };
 }

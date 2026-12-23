@@ -6,7 +6,8 @@ import { stripRichMarker } from "@/lib/report-text";
 
 // ---------------------------------------------------------------- data
 
-export type CostFinding = { area: string; target: string; action: string; evidence: string; monthly: number | null };
+export type CostFinding = { area: string; target: string; action: string; evidence: string; monthly: number | null; upTo?: number | null; when?: "now" | "reservation" };
+export type CostResource = { name: string; type: string; group: string; cost: number | null; next: number | null; usage: string[]; note: string };
 export type CostVm = {
   name: string;
   size: string;
@@ -20,9 +21,15 @@ export type CostVm = {
   monthly: number | null;
   reserved: boolean;
   grafanaHost?: string | null;
+  netIn?: number | null;
+  netOut?: number | null;
 };
 export type CostReview = {
   days: number;
+  /** "the last 30 days" or "1 to 30 November 2026". Reports made before periods were read do not have it. */
+  label?: string;
+  /** False when the period ended before yesterday: its rate is not today's. */
+  current?: boolean;
   metricDays: number | null;
   resources: number;
   vms: number;
@@ -36,6 +43,20 @@ export type CostReview = {
   vmRows: CostVm[];
   findings: CostFinding[];
   notes: string[];
+  // Reports made before Azure Monitor usage was read do not have these.
+  scope?: string;
+  from?: string;
+  to?: string;
+  estimate?: { next30: number; low: number; high: number; weeks?: number; from: string; to: string } | null;
+  billed?: { total: number; reservations: number } | null;
+  savingNow?: number | null;
+  savingLater?: number | null;
+  /** The most that could be saved on top, depending on what is kept. Not in totalSaving. */
+  possible?: number | null;
+  weeks?: { from: string; cost: number }[];
+  detail?: CostResource[];
+  gone?: { name: string; type: string; cost: number; lastDay: string }[];
+  missing?: string[];
 };
 export type AzureInventory = {
   total: number;
@@ -104,7 +125,7 @@ function recoverCostReview(text: string): CostReview | null {
   const evidenceStart =
     /\s(?=Over \d+ days|Pay-as-you-go |Power state is|Deallocated\.|CPU p95 |\S+ \d+ GB, attached|\S+ IP \S* ?is not attached|\S+ replication on|\S+ \S+, access tier)/;
   const findings: CostFinding[] = section("Recommendations (largest saving first):")
-    .map((line) => line.match(/^\d+\. \[([^\]]+)\] ([^:]+): (.+?) Saving: (?:[A-Z]{3} ([\d,.]+)\/mo|not priced)\.$/))
+    .map((line) => line.match(/^\d+\. \[([^\]]+)\] ([^:]+): (.+?) Saving: (?:[A-Z]{3} ([\d,.]+)\/mo|up to [A-Z]{3} ([\d,.]+)\/mo|not priced)\.$/))
     .filter((m): m is RegExpMatchArray => Boolean(m))
     .map((m) => {
       const split = m[3].search(evidenceStart);
@@ -114,6 +135,7 @@ function recoverCostReview(text: string): CostReview | null {
         action: split > 0 ? m[3].slice(0, split).trim() : m[3],
         evidence: split > 0 ? m[3].slice(split).trim() : "",
         monthly: num(m[4]),
+        upTo: num(m[5]),
       };
     });
   const notes: string[] = [];
@@ -328,27 +350,91 @@ export function PdfDownload({ path, compact = false }: { path: string; compact?:
 
 // ---------------------------------------------------------------- cost review
 
+const fmtBytes = (value: number | null | undefined) => {
+  if (value == null) return "n/a";
+  const units = ["B", "KB", "MB", "GB", "TB", "PB"];
+  const at = value > 0 ? Math.min(units.length - 1, Math.floor(Math.log(value) / Math.log(1024))) : 0;
+  const n = value / 1024 ** at;
+  return `${n.toFixed(at && n < 100 ? 1 : 0)} ${units[at]}`;
+};
+
+/** Every resource with its usage and cost, one fold per type. */
+function ResourceUsage({ rows, currency }: { rows: CostResource[]; currency: string }) {
+  const estimated = rows.some((row) => row.next != null);
+  const types = [...new Set(rows.map((row) => row.type))];
+  return (
+    <section className={SECTION}>
+      <SectionTitle right={<span className={`text-xs ${MUTED}`}>{estimated ? "window cost, and the next 30 days" : "window cost"}</span>}>Every resource</SectionTitle>
+      {types.map((type) => {
+        const items = rows.filter((row) => row.type === type);
+        const known = items.filter((row) => row.cost != null);
+        const cost = known.reduce((sum, row) => sum + (row.cost ?? 0), 0);
+        return (
+          <details key={type} className="border-b border-[var(--rule)]">
+            <summary className="flex cursor-pointer items-baseline gap-2 py-2 hover:text-[var(--signal)]">
+              <span className="font-medium">{type}</span>
+              <span className={`figure text-[14px] ${MUTED}`}>{items.length}</span>
+              <span className="figure ml-auto">{known.length ? fmtMoney(cost, currency) : "n/a"}</span>
+            </summary>
+            <ul className="mb-2 border-l border-[var(--rule)] pl-4">
+              {items.map((row, i) => (
+                <li key={`${row.group}/${row.name}/${i}`} className="py-1.5">
+                  <div className="flex items-baseline justify-between gap-3">
+                    <span className="min-w-0 truncate" title={`${row.name} in ${row.group}`}>{row.name}</span>
+                    <span className="figure shrink-0 text-[14px]">
+                      {fmtMoney(row.cost, currency)}
+                      {estimated ? <span className={`ml-2 text-xs ${MUTED}`}>{fmtMoney(row.next, currency)}</span> : null}
+                    </span>
+                  </div>
+                  <p className={`text-xs leading-5 ${MUTED}`}>{[...row.usage, row.note].filter(Boolean).join(" · ")}</p>
+                </li>
+              ))}
+            </ul>
+          </details>
+        );
+      })}
+    </section>
+  );
+}
+
 export function CostReviewCard({ data, question }: { data: CostReview; question?: string }) {
   const c = data.currency || "USD";
   const services = [...(data.services || [])].filter((s) => s.cost != null).sort((a, b) => (b.cost ?? 0) - (a.cost ?? 0));
   const serviceTotal = services.reduce((sum, s) => sum + (s.cost ?? 0), 0) || 1;
   const topService = services[0]?.cost ?? 1;
-  const findings = [...(data.findings || [])].sort((a, b) => (b.monthly ?? -1) - (a.monthly ?? -1));
+  const findings = [...(data.findings || [])].sort((a, b) => (b.monthly ?? -1) - (a.monthly ?? -1) || (b.upTo ?? -1) - (a.upTo ?? -1));
+  const label = data.label || `the last ${data.days} days`;
+  const past = data.current === false;
   const shortMetrics = data.metricDays != null && data.metricDays < data.days * 0.9;
   return (
     <article className={CARD}>
       <Header
         eyebrow="Azure cost review"
-        title={`Last ${data.days} days · whole subscription`}
+        title={`${label.replace(/^the last/, "Last")} · ${data.scope || "whole subscription"}`}
         subtitle={question ? `You asked: “${question}”` : undefined}
         action={data.pdf ? <PdfDownload path={data.pdf} /> : undefined}
       />
       <div className="grid grid-cols-2 gap-y-4 border-t border-[var(--rule)] py-4 sm:grid-cols-4 sm:divide-x sm:divide-[var(--rule)] [&>*]:sm:pl-4 [&>*:first-child]:sm:pl-0">
-        <Kpi label="Monthly cost" value={fmtMoney(data.monthlyCost, c, 0)} hint={data.windowCost != null ? `${fmtMoney(data.windowCost, c, 0)} over ${data.days} days` : "cost not available"} />
-        <Kpi label="Est. savings / mo" value={fmtMoney(data.totalSaving, c, 0)} hint={`${findings.length} recommendation${findings.length === 1 ? "" : "s"}`} tone="good" />
-        <Kpi label="Savings" value={data.savingPct != null ? `${Math.round(data.savingPct)}%` : "n/a"} hint="of the monthly bill" />
+        <Kpi label={past ? "Average a month" : "Monthly cost"} value={fmtMoney(data.monthlyCost, c, 0)} hint={data.windowCost != null ? `${fmtMoney(data.windowCost, c, 0)} for ${label}` : "cost not available"} />
+        <Kpi label="Est. savings / mo" value={fmtMoney(data.totalSaving, c, 0)} hint={data.savingLater ? `${fmtMoney(data.savingNow, c, 0)} now, ${fmtMoney(data.savingLater, c, 0)} when reservations change` : data.possible && !data.totalSaving ? `up to ${fmtMoney(data.possible, c, 0)} more to decide on` : `${findings.length} recommendation${findings.length === 1 ? "" : "s"}`} tone="good" />
+        {data.estimate ? (
+          <Kpi label="Next 30 days" value={fmtMoney(data.estimate.next30, c, 0)} hint={data.estimate.weeks != null && data.estimate.weeks < 2 ? "from the daily average" : `${fmtMoney(data.estimate.low, c, 0)} to ${fmtMoney(data.estimate.high, c, 0)}`} />
+        ) : (
+          <Kpi label="Savings" value={data.savingPct != null ? `${Math.round(data.savingPct)}%` : "n/a"} hint="of the monthly bill" />
+        )}
         <Kpi label="Resources" value={String(data.resources)} hint={`${data.vms} VM${data.vms === 1 ? "" : "s"}`} />
       </div>
+
+      {data.missing?.length ? (
+        <section className={SECTION}>
+          <SectionTitle>Missing or incomplete</SectionTitle>
+          <ul className="space-y-1 text-[13px] leading-5">
+            {data.missing.map((note) => (
+              <li key={note} className="border-l-2 border-[var(--warn)] pl-3">{note}</li>
+            ))}
+          </ul>
+        </section>
+      ) : null}
 
       {findings.length ? (
         <section className={SECTION}>
@@ -371,7 +457,7 @@ export function CostReviewCard({ data, question }: { data: CostReview; question?
                       −{fmtMoney(f.monthly, c)}/mo
                     </Badge>
                   ) : (
-                    <Badge className={MUTED}>not priced</Badge>
+                    <Badge className={MUTED}>{f.upTo != null ? `up to ${fmtMoney(f.upTo, c)}/mo` : "not priced"}</Badge>
                   )}
                 </div>
               </li>
@@ -382,7 +468,7 @@ export function CostReviewCard({ data, question }: { data: CostReview; question?
 
       {services.length ? (
         <section className={SECTION}>
-          <SectionTitle right={<span className={`text-xs ${MUTED}`}>{data.days}-day total</span>}>Cost by service</SectionTitle>
+          <SectionTitle right={<span className={`text-xs ${MUTED}`}>{data.days === 1 ? label : `${data.days}-day total`}</span>}>Cost by service</SectionTitle>
           <ul className="space-y-2">
             {services.map((s) => (
               <li key={s.name} className="grid grid-cols-[8.5rem_1fr_auto] items-center gap-3">
@@ -403,6 +489,26 @@ export function CostReviewCard({ data, question }: { data: CostReview; question?
         </section>
       ) : null}
 
+      {data.weeks?.length ? (
+        <section className={SECTION}>
+          <SectionTitle right={<span className={`text-xs ${MUTED}`}>{data.from} to {data.to}</span>}>Cost by week</SectionTitle>
+          <div className="flex h-24 items-end gap-1">
+            {data.weeks.map((week) => (
+              <div
+                key={week.from}
+                className="flex-1 bg-[var(--ink)]"
+                title={`Week from ${week.from}: ${fmtMoney(week.cost, c)}`}
+                style={{ height: `${Math.max(1, (week.cost / Math.max(...data.weeks!.map((w) => w.cost), 0.01)) * 100)}%` }}
+              />
+            ))}
+          </div>
+          <div className={`mt-1 flex justify-between text-xs ${MUTED}`}>
+            <span>{data.weeks[0].from}: {fmtMoney(data.weeks[0].cost, c)}</span>
+            <span>{data.weeks[data.weeks.length - 1].from}: {fmtMoney(data.weeks[data.weeks.length - 1].cost, c)}</span>
+          </div>
+        </section>
+      ) : null}
+
       {data.vmRows?.length ? (
         <section className={SECTION}>
           <SectionTitle
@@ -410,7 +516,7 @@ export function CostReviewCard({ data, question }: { data: CostReview; question?
               shortMetrics ? (
                 <Badge
                   className="text-[var(--warn)]"
-                  title={`Grafana holds about ${data.metricDays} days of host metrics, so sizing uses those days, not the full ${data.days}.`}
+                  title={`Usage could be read for ${data.metricDays} of the ${data.days} days, so sizing uses only those.`}
                 >
                   ⚠ {data.metricDays} of {data.days} days of metrics
                 </Badge>
@@ -426,7 +532,7 @@ export function CostReviewCard({ data, question }: { data: CostReview; question?
                   <th className="px-1 pb-2 font-medium">VM</th>
                   <th className="px-1 pb-2 font-medium">CPU p95</th>
                   <th className="px-1 pb-2 font-medium">Memory p95</th>
-                  <th className="px-1 pb-2 text-right font-medium">Cost / mo</th>
+                  <th className="px-1 pb-2 text-right font-medium">{data.detail ? "Cost / mo with disks" : "Cost / mo"}</th>
                 </tr>
               </thead>
               <tbody>
@@ -440,6 +546,7 @@ export function CostReviewCard({ data, question }: { data: CostReview; question?
                       <div className={`text-xs ${MUTED}`}>
                         {vm.size} · {vm.state || "unknown"}
                         {vm.days != null ? ` · ${vm.days}d data` : ""}
+                        {vm.netOut != null ? ` · ${fmtBytes(vm.netIn)} in, ${fmtBytes(vm.netOut)} out` : ""}
                       </div>
                     </td>
                     <td className="px-1 py-2">
@@ -454,6 +561,22 @@ export function CostReviewCard({ data, question }: { data: CostReview; question?
               </tbody>
             </table>
           </div>
+        </section>
+      ) : null}
+
+      {data.detail?.length ? <ResourceUsage rows={data.detail} currency={c} /> : null}
+
+      {data.gone?.length ? (
+        <section className={SECTION}>
+          <SectionTitle>Billed in the window, no longer listed</SectionTitle>
+          <ul className="text-[13px]">
+            {data.gone.map((item, i) => (
+              <li key={`${item.name}-${i}`} className="flex justify-between gap-3 py-0.5">
+                <span className="min-w-0 truncate" title={item.name}>{item.type} {item.name}</span>
+                <span className={`shrink-0 ${MUTED}`}>{fmtMoney(item.cost, c)}, last charged {item.lastDay}</span>
+              </li>
+            ))}
+          </ul>
         </section>
       ) : null}
 

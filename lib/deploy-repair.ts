@@ -148,8 +148,9 @@ export function classifyDeployFailure(consoleText: string, script: string): Depl
     return { kind: "vm", action: "create-network", name: network[1], port: "", signature: `net:${network[1]}`, detail };
   }
 
-  // The remote shell failed while talking to Docker. Only this pipeline's containers are removed.
-  if (/error response from daemon|script returned exit code/i.test(text) && serviceContainers(script).length && /docker/i.test(text)) {
+  // Docker says that an old container of this pipeline is in the way. Only that removes them: a missing image, a failed
+  // build or a crash of the application is not fixed by removing what runs now.
+  if (/error response from daemon:[^\n]*(conflict|already in use|already exists in network|marked for removal|removal of container|cannot remove)/i.test(text) && serviceContainers(script).length) {
     return { kind: "vm", action: "clear-containers", name: "", port: "", signature: "docker-remote", detail };
   }
   return null;
