@@ -52,7 +52,7 @@ await check("a container is failed only when it stays bad", () => {
   assert.equal(judgeContainer(up(), samples(task, task, task), false, 0).state, "failing");
 });
 
-await check("the version to go back to is never GOLD, latest or the failing image", () => {
+await check("the version to go back to is the one before, also when that is GOLD, and never the failing image", () => {
   const images = [
     { digest: d("c"), tags: ["GOLD", "latest", "0.01.29.01"], created: "2026-12-20T10:00:00Z" },
     { digest: d("b"), tags: ["release-0.01.28", "0.01.28.03"], created: "2026-12-15T10:00:00Z" },
@@ -60,11 +60,13 @@ await check("the version to go back to is never GOLD, latest or the failing imag
     { digest: d("a"), tags: ["0.01.27.01"], created: "2026-12-10T10:00:00Z" },
   ];
   assert.equal(pickPreviousVersion({ images, gold: d("c"), failing: [d("c")], beforeDigest: d("b") }).tag, "release-0.01.28");
-  // What ran before is what GOLD points to now (a patch release over GOLD): an older version is used.
+  // What ran before is what GOLD points to now (a patch release over a stable GOLD): it goes back to that GOLD.
   const patch = [{ digest: d("e"), tags: ["0.01.29.02"], created: "2026-12-21T10:00:00Z" }, ...images];
-  assert.equal(pickPreviousVersion({ images: patch, gold: d("c"), failing: [d("e")], beforeDigest: d("c") }).tag, "release-0.01.28");
-  // GOLD that could not be read by name is still seen on the image itself.
-  assert.equal(pickPreviousVersion({ images: patch, gold: "", failing: [d("e")], beforeDigest: d("c") }).digest, d("b"));
+  assert.equal(pickPreviousVersion({ images: patch, gold: d("c"), failing: [d("e")], beforeDigest: d("c") }).tag, "0.01.29.01");
+  assert.equal(pickPreviousVersion({ images: patch, gold: d("c"), failing: [d("e")], beforeDigest: d("c") }).gold, true);
+  // GOLD that could not be read by name is still seen on the image itself. A GOLD that fails too is never used.
+  assert.equal(pickPreviousVersion({ images: patch, gold: "", failing: [d("e")], beforeDigest: d("c") }).gold, true);
+  assert.equal(pickPreviousVersion({ images: patch, gold: d("c"), failing: [d("e"), d("c")], beforeDigest: d("c") }).tag, "release-0.01.28");
   // The image that ran before has no fixed tag left: the newest earlier version, not the commit-tagged one.
   assert.equal(pickPreviousVersion({ images, gold: d("c"), failing: [d("c")], beforeDigest: d("f") }).tag, "release-0.01.28");
   assert.match(pickPreviousVersion({ images: images.slice(0, 1), gold: d("c"), failing: [d("c")] }).reason, /no earlier version/);
@@ -208,17 +210,21 @@ await check("a GOLD release crashes: it goes back to the earlier version, the ot
   assert.match(releaseLead(outcomes), /with problems: 1 service running successfully, 1 rolled back/);
 });
 
-await check("the image that ran before is the present GOLD: an older version is used instead", async () => {
+await check("the image that ran before is the present GOLD and stable: the service goes back to it", async () => {
   const list = [{ digest: d("e"), tags: ["0.01.29.02"], created: "2026-12-21T10:00:00Z" }, ...images];
-  const w = world({ tags: { ...tags, "0.01.29.02": d("e") }, images: list, logs: {}, rebuild: (x, _j, args) => void x.start("api", d("b"), args.TAG) });
+  const w = world({ tags: { ...tags, "0.01.29.02": d("e") }, images: list, logs: {}, rebuild: (x, _j, args) => void x.start("api", x.tags[args.TAG], args.TAG) });
   w.start("api", d("c"), "GOLD");
   const units = [{ ...job("api"), tag: "0.01.29.02", args: { TAG: "0.01.29.02" } }];
   const watch = await prepareWatch(w.io, units);
   w.start("api", d("e"), "0.01.29.02", crash);
   const [outcome] = await runWatch(w.io, watch, ok(units));
   assert.equal(outcome.state, "rolled_back");
-  assert.equal(outcome.previous.tag, "0.01.28.03");
+  // GOLD has no version tag here, so its image gets a fixed one. GOLD itself is not moved.
+  assert.equal(outcome.previous.digest, d("c"));
+  assert.equal(outcome.previous.tag, `rollback-${"c".repeat(12)}`);
+  assert.equal(w.tags.GOLD, d("c"));
   assert.equal(outcome.gold, false);
+  assert.match(releaseReport([outcome], 120), /It is the present GOLD image, which was not the one crashing/);
 });
 
 await check("no safe version, or a refused rollback: nothing changes and the report says why", async () => {

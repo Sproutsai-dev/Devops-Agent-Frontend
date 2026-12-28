@@ -276,15 +276,75 @@ await check("the image GOLD pointed to has no other tag: it is deployed by a tag
   assert.match(run.report, /### Fixing agent[\s\S]*dummy call[\s\S]*sproutsai-engg\/assessment-service/);
 });
 
-await check("patch release over GOLD crashes: the running version is the present GOLD, so an older one is used", async () => {
+await check("patch release over a stable GOLD crashes: it goes back to that GOLD image", async () => {
   // Only GOLD and latest point to what runs now, besides its own version tag.
   put(ASSESS, "GOLD");
   deploy = (job, tag) => void (job === ASSESS && put(job, tag, digestOf(tag) === d("e") ? CRASH : {}));
   const run = await release("patch release for assessment service 0.01.29.01");
   assert.equal(run.state, "failed", run.report);
-  assert.match(run.report, /previous version with tag \*\*0\.01\.27\.09\*\*/);
-  assert.equal(builds.at(-1), "Assessment-Service-Prod-Deploy:0.01.27.09");
-  await teamMail(/0\.01\.27\.09/);
+  assert.match(run.release_notice, /the image that ran before this release, also when that is GOLD/);
+  assert.match(run.report, /previous version with tag \*\*0\.01\.28\.03\*\*[\s\S]*It is the present GOLD image/);
+  assert.equal(builds.at(-1), "Assessment-Service-Prod-Deploy:0.01.28.03");
+  assert.equal((await gate(run.run_id)).rollbacks[0].is_gold, true);
+  await teamMail(/0\.01\.28\.03/);
+});
+
+const THREE = ["sprouts-frontend", "sptsbackend", "agentic-analytics"].map((name) => catalogServices().find((service) => service.name === name));
+/** A patch build puts its image in the registry. */
+const patched = (tag) => {
+  const acr = read("acr.json");
+  acr.tags[tag] = d("e");
+  write("acr.json", acr);
+};
+
+await check("a patch release names three services: all are built and deployed, one crash goes back to GOLD, one failed build stops nobody else", async () => {
+  const [front, back, agentic] = THREE;
+  for (const service of THREE) put(service.prodJobs[0], "GOLD");
+  deploy = (job, tag) => {
+    if (job === agentic.patchBuild) return "[Pipeline] { (Build)\nnpm ERR! missing script: build\nERROR: script returned exit code 1\nFinished: FAILURE";
+    if (/Patch/.test(job)) return patched(tag);
+    return void put(job, tag, job === back.prodJobs[0] && digestOf(tag) === d("e") ? CRASH : {});
+  };
+  const run = await release("deploy patch release for sprouts frontend,sprouts backend,agenticanalytics service");
+  assert.deepEqual(run.services, THREE.map((service) => service.name));
+  assert.deepEqual(run.plan.steps.map((step) => [step.tool, step.job || step.args.service]), [
+    ...THREE.flatMap((service) => [["jenkins.build", service.patchBuild], ["jenkins.set_tag", service.prodJobs[0]], ["jenkins.build", service.prodJobs[0]]]),
+    ["obs.verify_release", "production"],
+  ]);
+  assert.ok(run.plan.steps.slice(0, -1).every((step) => step.args.TAG === "0.01.29.02"));
+  assert.deepEqual(run.release.units.map((unit) => unit.outcome.state), ["running", "rolled_back", "deploy_failed"], run.report);
+  assert.equal(run.release.units[1].outcome.previous.tag, "0.01.28.03");
+  assert.ok(!builds.some((build) => build.startsWith(leafOf(agentic.prodJobs[0]))), builds.join());
+  assert.match(jobs.get(front.prodJobs[0]).script, /defaultValue: '0\.01\.29\.02'/);
+  assert.match(run.report, /\*\*agentic-analytics\*\* was not deployed\. Patch Release\/PatchRelease-Agentic-Analytics-Build build #\d+ failed.*missing script: build/);
+  assert.doesNotMatch(run.report, /What stopped the release/);
+  await teamMail(/sptsbackend was crashing[\s\S]*agentic-analytics was not deployed/);
+});
+
+await check("the last of three patch builds is fine when the first fails; and an unknown or unpatchable service is named, not dropped", async () => {
+  for (const service of THREE) put(service.prodJobs[0], "GOLD");
+  deploy = (job, tag) => (job === THREE[0].patchBuild ? "ERROR: script returned exit code 1\nFinished: FAILURE" : /Patch/.test(job) ? patched(tag) : void put(job, tag));
+  const run = await release("patch release for sprouts frontend, sprouts backend and agentic analytics");
+  assert.deepEqual(run.release.units.map((unit) => unit.outcome.state), ["deploy_failed", "running", "running"], run.report);
+  builds.length = 0;
+  const said = async (question) => (await rt.runFromDecision(await decide(admin, `no-${n}-${question}`, question, `t-${question}`), question, admin, "")).run;
+  const unknown = await said("patch release for sprouts frontend, foo thing and sprouts backend");
+  assert.equal(unknown.state, "awaiting_input");
+  assert.match(unknown.report, /No service is called 'foo thing', so nothing was started/);
+  assert.deepEqual(unknown.ask.suggestions, ["patch release for sprouts-frontend and sptsbackend"]);
+  const linkedin = await said("patch release for sprouts frontend and linkedin parser");
+  assert.match(linkedin.report, /No patch pipeline is registered for linkedin-parser[\s\S]*None of the 2 services was started/);
+  assert.deepEqual(builds, []);
+});
+
+await check("a full release names two services: both become GOLD and are deployed; the one that crashes goes back to the version before GOLD", async () => {
+  const two = [ASSESS, THREE[0].prodJobs[0]];
+  for (const job of two) put(job, "0.01.28.03");
+  deploy = (job, tag) => void put(job, tag, job === ASSESS && digestOf(tag) === d("c") ? CRASH : {});
+  const run = await release("do a full release for assessment service and sprouts frontend");
+  assert.equal(run.plan.steps.filter((step) => step.tool === "acr.promote_gold").length, 2);
+  assert.deepEqual(run.release.units.map((unit) => [unit.job, unit.outcome.state, unit.outcome.previous?.tag]), [[ASSESS, "rolled_back", "0.01.28.03"], [two[1], "running", undefined]], run.report);
+  assert.match(run.report, /GOLD still points to the crashing image/);
 });
 
 await check("Jenkins fails to deploy: the real error from the console, and the old version keeps running", async () => {

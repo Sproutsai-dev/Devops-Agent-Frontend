@@ -80,7 +80,7 @@ export type Unit = {
   /** The kinds of error it already logged in the 30 minutes before this release. */
   errorsBefore?: string[];
   /** Set just before a rollback starts, so a restart of the console carries on with it. */
-  rollback?: PreviousVersion & { gold: boolean };
+  rollback?: PreviousVersion & { /** The failing image is what GOLD points to. */ gold: boolean; /** The version gone back to is. */ isGold?: boolean };
   failedBefore?: boolean;
   found?: { error: string; cause: string; fix: string; excerpt: string; log?: string; containers: { name: string; note: string }[] };
   outcome?: ServiceOutcome;
@@ -276,12 +276,12 @@ async function readCause(io: Io, watch: ReleaseWatch, unit: Unit, verdict: UnitV
   return { ...best, containers: bad.map(({ name, note }) => ({ name, note })) };
 }
 
-/** A version of every image this job deploys that is neither GOLD nor the failing one. */
+/** A version of every image this job deploys that is not the failing one. It may be the present GOLD. */
 async function chooseVersion(io: Io, unit: Unit, running: ContainerState[], built: boolean, broken: string[]) {
   const fromContainers = running.map((state) => imageRepo(state.image)).filter((repo) => repo && !/^sha256$/.test(repo));
   const repos = unit.repos.length ? unit.repos : [...new Set(fromContainers)];
   if (!repos.length) return { reason: "the service registry names no image repository for it, so no earlier version could be looked up" };
-  let first: (PreviousVersion & { repo: string; gold: string; failing: string[] }) | null = null;
+  let first: (Omit<PreviousVersion, "gold"> & { repo: string; gold: string; failing: string[] }) | null = null;
   const images: { repo: string; digest: string; add: boolean }[] = [];
   for (const repo of repos) {
     const own = (state: ContainerState) => imageRepo(state.image).toLowerCase() === repo.toLowerCase();
@@ -295,7 +295,7 @@ async function chooseVersion(io: Io, unit: Unit, running: ContainerState[], buil
     const failing = [...new Set([deployed, ...seen, ...broken].filter(Boolean))];
     // A job that deploys two images takes one tag for both, so the tag has to lead to an earlier version in each repository.
     const there: string = first ? await io.digest(repo, first.tag).catch(() => "") : "";
-    if (there && there !== gold && !failing.includes(there)) {
+    if (there && !failing.includes(there)) {
       images.push({ repo, digest: there, add: false });
       continue;
     }
@@ -336,14 +336,14 @@ async function rollBack(io: Io, watch: ReleaseWatch, unit: Unit, verdict: UnitVe
       const tagged = await io.tagImage(image.repo, image.digest, pick.tag).catch((err): BuildResult => ({ ok: false, summary: err instanceof Error ? err.message : "the tag was not added" }));
       if (!tagged.ok) return { ...base, previous: { tag: pick.tag, digest: pick.digest, how: pick.how }, detail: `its previous image has no tag, and adding one failed (${tagged.summary.replace(/\.$/, "")})` };
     }
-    // Tags can move. Both are read once more right before anything changes.
-    const [now, gold] = await Promise.all([io.digest(pick.repo, pick.tag).catch(() => ""), io.digest(pick.repo, "GOLD").catch(() => "")]);
-    if (now !== pick.digest || now === gold || !isFixedTag(pick.tag)) return { ...base, detail: `tag ${pick.tag} no longer points to the version that was checked` };
-    unit.rollback = { tag: pick.tag, digest: pick.digest, how: pick.how, create: pick.create, gold: pick.goldFails };
+    // A tag can move. It is read once more right before anything changes.
+    const now = await io.digest(pick.repo, pick.tag).catch(() => "");
+    if (now !== pick.digest || !isFixedTag(pick.tag)) return { ...base, detail: `tag ${pick.tag} no longer points to the version that was checked` };
+    unit.rollback = { tag: pick.tag, digest: pick.digest, how: pick.how, create: pick.create, isGold: pick.gold === pick.digest, gold: pick.goldFails };
   }
   const back = unit.rollback;
   base.failedBefore = unit.failedBefore;
-  base.previous = { tag: back.tag, digest: back.digest, how: back.how, create: back.create };
+  base.previous = { tag: back.tag, digest: back.digest, how: back.how, create: back.create, ...(back.isGold ? { gold: true } : {}) };
   base.gold = back.gold;
   watch.rolling = `Rolling ${label(unit)} back to ${back.tag}.`;
   await io.save(watch.note, 90);

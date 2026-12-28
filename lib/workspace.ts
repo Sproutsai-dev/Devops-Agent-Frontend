@@ -404,7 +404,7 @@ async function finishChatTurn(
         ? `Changing the containers you named on the ${machinePhrase(consumerMachine)}. Health, logs, and metrics are not part of this.`
       : run.state === "running"
         ? changes
-          ? `The plan has ${steps}${run.services[0] ? ` for ${run.services[0]}` : ""} and is running now. Each step is shown live below, and the report follows when it is done.`
+          ? `The plan has ${steps}${run.services[0] ? ` for ${run.services.join(", ")}` : ""} and is running now. Each step is shown live below, and the report follows when it is done.`
           : `Checking ${run.services[0] || "what you asked"} in ${steps}. Each step is shown live below, and the report follows when it is done.`
         : `I checked ${run.services[0] || "the service"}. The investigation report below walks through each step and what it found.`;
   await addMessage(chat.id, "assistant", assistant, {

@@ -86,6 +86,8 @@ export type PreviousVersion = {
   tag: string;
   digest: string;
   how: string;
+  /** This version is the image GOLD points to: a stable GOLD is a good way back. */
+  gold?: boolean;
   /** The image has no fixed tag of its own. This tag is added to its digest first, so the pipeline can deploy it. */
   create?: boolean;
 };
@@ -119,19 +121,20 @@ export function imageRepo(image: string) {
  * 1. The image that ran before the release.
  * 2. Else the image GOLD pointed to before this release moved it, found again in the registry by its digest.
  * 3. Else the newest version-tagged image pushed before the failing one.
- * The image GOLD points to now, and the failing image, are never chosen, whatever other tags they carry.
+ * The previous version may be the present GOLD image: a patch that crashes over a stable GOLD goes back to that GOLD.
+ * Only a failing image is never chosen, whatever tags it carries. When GOLD itself is what fails, the version before it is used.
  */
 export function pickPreviousVersion(input: { images: RegistryImage[]; gold: string; failing: string[]; beforeDigest?: string; previousGold?: string }): PreviousVersion | { reason: string } {
-  const golds = new Set([input.gold, ...input.images.filter((image) => image.tags.some((tag) => /^gold$/i.test(tag))).map((image) => image.digest)].filter(Boolean));
+  const isGold = (image: RegistryImage) => (input.gold ? image.digest === input.gold : image.tags.some((tag) => /^gold$/i.test(tag)));
   const failing = new Set(input.failing.filter(Boolean));
-  const safe = (digest: string) => !golds.has(digest) && !failing.has(digest);
+  const safe = (digest: string) => !failing.has(digest);
   for (const [digest, how] of [
     [input.beforeDigest, "the version that ran before this release"],
     [input.previousGold, "the version GOLD pointed to before this release"],
   ]) {
     const image = digest && safe(digest) ? input.images.find((item) => item.digest === digest) : undefined;
     const tag = image ? versionTag(image.tags) || image.tags.find(isFixedTag) || "" : "";
-    if (image) return tag ? { tag, digest: image.digest, how: how! } : { tag: rollbackTag(image.digest), digest: image.digest, how: how!, create: true };
+    if (image) return { tag: tag || rollbackTag(image.digest), digest: image.digest, how: how!, ...(isGold(image) ? { gold: true } : {}), ...(tag ? {} : { create: true }) };
   }
   if (!failing.size) return { reason: "the image that is failing could not be identified, so no other version could be proven safe" };
   const failed = input.images.filter((image) => failing.has(image.digest)).map((image) => Date.parse(image.created) || 0);
@@ -139,8 +142,8 @@ export function pickPreviousVersion(input: { images: RegistryImage[]; gold: stri
   const older = input.images
     .filter((image) => safe(image.digest) && versionTag(image.tags) && (Date.parse(image.created) || 0) < limit)
     .sort((a, b) => (Date.parse(b.created) || 0) - (Date.parse(a.created) || 0))[0];
-  if (older) return { tag: versionTag(older.tags), digest: older.digest, how: "the newest earlier version in the registry that is not GOLD" };
-  return { reason: "the registry has no earlier version with a fixed tag that is different from the present GOLD image" };
+  if (older) return { tag: versionTag(older.tags), digest: older.digest, how: "the newest earlier version in the registry", ...(isGold(older) ? { gold: true } : {}) };
+  return { reason: "the registry has no earlier version with a fixed tag" };
 }
 
 // Report ---------------------------------------------------------------------------------------------------------
@@ -234,7 +237,7 @@ export function releaseProblems(outcomes: ServiceOutcome[]) {
         rolled_back: `${item.service} was crashing due to: ${error}. It was rolled back to tag ${item.previous?.tag}.`,
         rollback_failed: `${item.service} is DOWN or failing due to: ${error}. The rollback${item.previous ? ` to tag ${item.previous.tag}` : ""} did not succeed: ${item.detail || "no reason was recorded"}.`,
         failing: `${item.service} is DOWN or failing due to: ${error}. It was not rolled back: ${item.detail || "no reason was recorded"}.`,
-        deploy_failed: `${item.service} was not deployed. ${item.job} ${item.jenkins ? "failed" : "was not built,"} due to: ${error}. ${item.detail || ""}`.trim(),
+        deploy_failed: `${item.service} was not deployed. ${item.jenkins?.job || item.job} ${item.jenkins ? "failed" : "was not built,"} due to: ${error}. ${item.detail || ""}`.trim(),
       }[item.state as "rolled_back" | "rollback_failed" | "failing" | "deploy_failed"];
       return [line, item.cause ? `  Cause: ${item.cause}` : "", item.fix ? `  Suggested fix: ${item.fix}` : ""].filter(Boolean).join("\n");
     });
@@ -257,7 +260,7 @@ export function releaseReport(outcomes: ServiceOutcome[], seconds: number) {
     lines.push("", "### Rolled back");
     for (const item of back) {
       lines.push("", `This service - **${item.service}** is crashing due to the error ${inline(item.error || "unknown error")}, so we have rolled back to the previous version with tag **${item.previous?.tag}**.`, "");
-      lines.push(`- Rolled back to: ${item.previous?.how} (${item.previous?.digest.slice(0, 19)}…).${item.previous?.create ? " That image had no version tag of its own, so this tag was added to it." : ""} ${item.detail || ""}`.trim());
+      lines.push(`- Rolled back to: ${item.previous?.how} (${item.previous?.digest.slice(0, 19)}…).${item.previous?.gold ? " It is the present GOLD image, which was not the one crashing." : ""}${item.previous?.create ? " That image had no version tag of its own, so this tag was added to it." : ""} ${item.detail || ""}`.trim());
       if (item.gold) lines.push(`- GOLD still points to the crashing image. ${item.job} is now set to TAG=${item.previous?.tag}, so do not deploy GOLD for this service until a fixed image is released.`);
       lines.push(...evidence(item));
     }
@@ -275,7 +278,7 @@ export function releaseReport(outcomes: ServiceOutcome[], seconds: number) {
     lines.push("", "### Could not be deployed");
     for (const item of failed) {
       const jenkins = item.jenkins;
-      lines.push("", `**${item.service}** was not deployed. ${jenkins ? `${item.job}${jenkins.build ? ` build #${jenkins.build}` : ""} failed${jenkins.stage ? ` in the stage **${jenkins.stage}**` : ""}` : `${item.job} was not built,`} due to the error ${inline(item.error || "unknown error")}.`, "");
+      lines.push("", `**${item.service}** was not deployed. ${jenkins ? `${jenkins.job || item.job}${jenkins.build ? ` build #${jenkins.build}` : ""} failed${jenkins.stage ? ` in the stage **${jenkins.stage}**` : ""}` : `${item.job} was not built,`} due to the error ${inline(item.error || "unknown error")}.`, "");
       if (item.detail) lines.push(`- ${item.detail}`);
       lines.push(...evidence(item));
       if (jenkins?.url) lines.push("", `[Open the Jenkins console](${jenkins.url})`);

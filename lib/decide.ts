@@ -52,7 +52,7 @@ export type Decision = {
   needs_approval: boolean;
   choice: Choice | null;
   reply: string;
-  constraints: Record<string, unknown> & { allowed_tools?: string[]; allowed_jobs?: string[]; machine?: string; writes?: boolean; service?: string; steps?: DecisionStep[] };
+  constraints: Record<string, unknown> & { allowed_tools?: string[]; allowed_jobs?: string[]; machine?: string; writes?: boolean; service?: string; /** Every service of a release that names several, and the tag asked for each. */ services?: string[]; tags?: Record<string, string>; steps?: DecisionStep[] };
   workflow: string;
   resolutions: Resolution[];
   slots: Record<string, unknown>;

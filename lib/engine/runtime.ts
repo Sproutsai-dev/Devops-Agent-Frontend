@@ -15,7 +15,7 @@ import { isWriteSshCommand } from "../machines";
 import { isLive, say, stage, turnSoFar, withSink, type LiveLine } from "../live";
 import { stepTitle } from "../labels";
 import { fence } from "../report-blocks";
-import { catalogServices, matchCatalog, pickStagingJob } from "../service-catalog";
+import { catalogServices, matchCatalog, pickStagingJob, type CatalogService } from "../service-catalog";
 import { defaultLlmSettings, llmComplete, type LlmSettings } from "../llm/hosted";
 import { containerQueries } from "../container-request";
 import { jenkinsDeployWorkflow, userSentence } from "../intent";
@@ -541,8 +541,57 @@ function withStandardParams(steps: Step[]): Step[] {
   return steps.map((step) => (step.tool === "jenkins.build" ? { ...step, args: { ...params, ...(step.args || {}) } } : step));
 }
 
-export async function releaseParameterSteps(workflow: string, fullPrompt: string): Promise<Step[]> {
-  return withStandardParams(await releaseSteps(workflow, fullPrompt));
+/** `asked` names every service of a release of several, as the backend resolved them, with the tag asked for each. */
+export async function releaseParameterSteps(workflow: string, fullPrompt: string, asked: { services?: string[]; tags?: Record<string, string> } = {}): Promise<Step[]> {
+  const several = (asked.services?.length || 0) > 1 && (workflow === "patch_release" || workflow === "single_service_release");
+  return withStandardParams(several ? await severalReleaseSteps(workflow, userSentence(fullPrompt), asked.services!, asked.tags || {}) : await releaseSteps(workflow, fullPrompt));
+}
+
+type Draft = Omit<Step, "id">[] | { hold: string };
+
+/** Why a release of several services was not started, and how to release the others. */
+function partOfRelease(reasons: string[], total: number) {
+  const why = [...new Set(reasons)].join("\n");
+  // The same problem for all of them (no patch branch, no registry) is not solved by leaving one out.
+  if (reasons.length === total) return why;
+  return `${why}\nNone of the ${total} services was started, so that none is left out unnoticed. Ask again without ${reasons.length === 1 ? "that service" : "those services"} to release the rest.`;
+}
+
+/**
+ * One release of several named services: each service's own steps, one after the other, then one monitoring step for all.
+ * When one of them cannot be planned, nothing is queued and it is named, so a smaller release never looks like the whole.
+ */
+async function severalReleaseSteps(workflow: string, prompt: string, names: string[], tags: Record<string, string>): Promise<Step[]> {
+  const catalog = catalogServices();
+  const services = names.flatMap((name) => catalog.find((service) => service.name === name) || []);
+  const lost = names.filter((name) => !services.some((service) => service.name === name));
+  if (lost.length) return [holdStep(`${lost.join(", ")} ${lost.length === 1 ? "is" : "are"} not in the service registry, so nothing was queued.`)];
+  const chosen: Record<string, string> = { ...tags };
+  if (workflow === "patch_release") {
+    const read = await Promise.all(services.map((service) => patchTag(service, prompt, tags[service.name] || "")));
+    const failed = read.flatMap((item) => ("hold" in item ? [item.hold] : []));
+    if (failed.length) return [holdStep(partOfRelease(failed, services.length))];
+    read.forEach((item, index) => {
+      if ("tag" in item) chosen[services[index].name] = item.tag;
+    });
+    // Two services deployed by one pipeline go out with one tag, so both images are built with the same one.
+    for (const service of services) {
+      const group = services.filter((other) => other === service || other.prodJobs.some((job) => service.prodJobs.includes(job)));
+      if (group.length < 2) continue;
+      const own = [...new Set(group.map((item) => tags[item.name]).filter(Boolean))];
+      if (own.length > 1) return [holdStep(`${group.map((item) => item.name).join(" and ")} are deployed by one pipeline with one tag, but you asked for ${own.join(" and ")}. Nothing was queued.`)];
+      const tag = own[0] || group.map((item) => chosen[item.name]).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))[0];
+      for (const item of group) chosen[item.name] = tag;
+    }
+  }
+  const drafts: Draft[] = await Promise.all(services.map((service) => (workflow === "patch_release" ? patchSteps(service, chosen[service.name]) : goldSteps(service, prompt, tags[service.name] || ""))));
+  const failed = drafts.flatMap((draft) => ("hold" in draft ? [draft.hold] : []));
+  if (failed.length) return [holdStep(partOfRelease(failed, services.length))];
+  const steps = drafts.flatMap((draft) => ("hold" in draft ? [] : draft));
+  // A pipeline that deploys two of these services runs once, after both of their images are ready.
+  const last = new Map(steps.map((step, index) => [`${step.tool} ${step.job}`, index]));
+  const once = steps.filter((step, index) => !step.job || last.get(`${step.tool} ${step.job}`) === index);
+  return numberReleaseSteps([...once, { tool: "obs.verify_release", tier: "T1", args: { service: "production" } }]);
 }
 
 const NO_IMAGE = { digest: "", tags: [] as string[], created: "", updated: "" };
@@ -557,22 +606,29 @@ const NO_IMAGE = { digest: "", tags: [] as string[], created: "", updated: "" };
  */
 async function singleServiceReleaseSteps(prompt: string): Promise<Step[]> {
   const catalog = matchCatalog(prompt);
-  if (!catalog?.prodJobs.length) return [holdStep("No production pipeline is registered for that service, so nothing was queued.")];
-  if (!catalog.acrRepo) return [holdStep(`${catalog.name} has no image repository in the service registry, so no image was chosen and nothing was queued.`)];
+  if (!catalog) return [holdStep("No production pipeline is registered for that service, so nothing was queued.")];
+  const draft = await goldSteps(catalog, prompt, prompt.match(/\b(\d+\.\d+\.\d+\.\d+)\b/)?.[1] || "");
+  if ("hold" in draft) return [holdStep(draft.hold)];
+  return numberReleaseSteps([...draft, { tool: "obs.verify_release", tier: "T1", args: { service: catalog.name } }]);
+}
+
+/** The steps above for one service, without the monitoring at the end. */
+async function goldSteps(catalog: CatalogService, prompt: string, explicitTag: string): Promise<Draft> {
+  if (!catalog.prodJobs.length) return { hold: `No production pipeline is registered for ${catalog.name}, so nothing was queued.` };
+  if (!catalog.acrRepo) return { hold: `${catalog.name} has no image repository in the service registry, so no image was chosen and nothing was queued.` };
   const repo = catalog.acrRepo;
-  const explicitTag = prompt.match(/\b(\d+\.\d+\.\d+\.\d+)\b/)?.[1] || "";
-  const namedRelease = explicitTag ? "" : prompt.match(/\b(\d+\.\d+\.\d+)\b/)?.[1] || "";
+  const namedRelease = explicitTag ? "" : prompt.match(/\b(\d+\.\d+\.\d+)\b(?!\.\d)/)?.[1] || "";
   const namedTag = explicitTag || (namedRelease ? `release-${namedRelease}` : "");
   const policy = imagePolicy();
   const askedLatestTag = /(:latest\b|\blatest tag\b|\btagged latest\b)/i.test(prompt);
   if (!namedTag && policy === "named") {
-    return [holdStep(`The image setting in Settings is "a tag named in the request": say which tag ${catalog.name} should release, for example 0.01.29.01. Nothing was queued.`)];
+    return { hold: `The image setting in Settings is "a tag named in the request": say which tag ${catalog.name} should release, for example 0.01.29.01. Nothing was queued.` };
   }
   let images: Awaited<ReturnType<typeof acrImages>> = [];
   try {
     images = await acrImages(repo, 10);
   } catch (err) {
-    if (!namedTag) return [holdStep(`The images of ${repo} were not read (${err instanceof Error ? err.message : "the registry did not answer"}), so nothing was queued.`)];
+    if (!namedTag) return { hold: `The images of ${repo} were not read (${err instanceof Error ? err.message : "the registry did not answer"}), so nothing was queued.` };
   }
   const gold = await acrTagInfo(repo, "GOLD").catch(() => ({ digest: "", updated: "" }));
   let chosen = NO_IMAGE;
@@ -580,14 +636,14 @@ async function singleServiceReleaseSteps(prompt: string): Promise<Step[]> {
   if (namedTag || askedLatestTag || policy === "latest") {
     const tag = namedTag || "latest";
     const info = await acrTagInfo(repo, tag).catch(() => ({ digest: "", updated: "" }));
-    if (!info.digest) return [holdStep(`${repo}:${tag} was not found in the registry, so nothing was queued.`)];
+    if (!info.digest) return { hold: `${repo}:${tag} was not found in the registry, so nothing was queued.` };
     chosen = images.find((image) => image.digest === info.digest) || { digest: info.digest, tags: [tag], created: info.updated, updated: info.updated };
     how = namedTag ? `the tag named in the request (${tag})` : "the image tagged latest";
   } else {
     chosen = images[0] || NO_IMAGE;
     how = "the newest image pushed for the service";
   }
-  if (!chosen.digest) return [holdStep(`No tagged image of ${repo} is in the registry, so nothing was queued.`)];
+  if (!chosen.digest) return { hold: `No tagged image of ${repo} is in the registry, so nothing was queued.` };
   const sourceTag = namedTag || (askedLatestTag || policy === "latest" ? "latest" : imageLabel(chosen));
   // The previous GOLD does not decide anything: the chosen image becomes GOLD. It is kept only for undo.
   const others = images
@@ -619,8 +675,35 @@ async function singleServiceReleaseSteps(prompt: string): Promise<Step[]> {
     // Just before the build, GOLD must point to the digest promoted in step 1.
     steps.push({ tool: "jenkins.build", tier: "T1", job, args: { ...passed, repo, expect_digest: chosen.digest } });
   }
-  steps.push({ tool: "obs.verify_release", tier: "T1", args: { service: catalog.name } });
-  return numberReleaseSteps(steps);
+  return steps;
+}
+
+/** The image tag of one service's patch: the one asked for, else the next free one of the release. */
+async function patchTag(service: CatalogService, prompt: string, explicit: string): Promise<{ tag: string } | { hold: string }> {
+  const branch = patchReleaseBranch();
+  const fromBranch = branch.match(/^release\/(\d+\.\d+\.\d+)$/)?.[1] || "";
+  const release = explicit || prompt.match(/\b(\d+\.\d+\.\d+)\b(?!\.\d)/)?.[1] || fromBranch;
+  if (!service.patchBuild) return { hold: `No patch pipeline is registered for ${service.name}, so nothing was queued.` };
+  if (!branch || !release) return { hold: "Set the patch release branch in Settings before a patch release. Nothing was queued." };
+  if (explicit) return { tag: explicit };
+  if (!service.acrRepo) return { hold: `${service.name} has no image repository, so the patch tag was not chosen and nothing was queued.` };
+  try {
+    return { tag: nextPatchTag(await acrTagNames(service.acrRepo), release) };
+  } catch (err) {
+    return { hold: `The next image tag for ${service.name} was not read (${err instanceof Error ? err.message : "the registry did not answer"}), so nothing was queued.` };
+  }
+}
+
+/** Build one service's patch image, then set its tag on each of its production pipelines and deploy it. */
+function patchSteps(service: CatalogService, tag: string): Omit<Step, "id">[] {
+  const passed = { service: service.name, TAG: tag, BRANCH: patchReleaseBranch() };
+  return [
+    { tool: "jenkins.build", tier: "T1", job: service.patchBuild, args: passed },
+    ...service.prodJobs.flatMap((job): Omit<Step, "id">[] => [
+      { tool: "jenkins.set_tag", tier: "T1", job, args: { ...passed, tag } },
+      { tool: "jenkins.build", tier: "T1", job, args: passed },
+    ]),
+  ];
 }
 
 /** Patch releases pass the patch TAG. A full production release runs the release scripts first. Nothing here starts Jenkins; approval still has to allow it. */
@@ -629,30 +712,10 @@ async function releaseSteps(workflow: string, fullPrompt: string): Promise<Step[
   const prompt = userSentence(fullPrompt);
   if (workflow === "patch_release") {
     const catalog = matchCatalog(prompt);
-    const branch = patchReleaseBranch();
-    const fromBranch = branch.match(/^release\/(\d+\.\d+\.\d+)$/)?.[1] || "";
-    const release = prompt.match(/\b(\d+\.\d+\.\d+)\b/)?.[1] || fromBranch;
-    if (!catalog?.patchBuild) return [holdStep("No patch pipeline is registered for that service, so nothing was queued.")];
-    if (!branch || !release) return [holdStep("Set the patch release branch in Settings before a patch release. Nothing was queued.")];
-    const explicit = prompt.match(/\b(\d+\.\d+\.\d+\.\d+)\b/)?.[1] || "";
-    let tag = explicit;
-    if (!tag) {
-      if (!catalog.acrRepo) return [holdStep(`${catalog.name} has no image repository, so the patch tag was not chosen and nothing was queued.`)];
-      try {
-        tag = nextPatchTag(await acrTagNames(catalog.acrRepo), release);
-      } catch (err) {
-        const reason = err instanceof Error ? err.message : "the registry did not answer";
-        return [holdStep(`The next image tag for ${catalog.name} was not read (${reason}), so nothing was queued.`)];
-      }
-    }
-    const passed = { service: catalog.name, TAG: tag, BRANCH: branch };
-    const steps: Omit<Step, "id">[] = [{ tool: "jenkins.build", tier: "T1", job: catalog.patchBuild, args: passed }];
-    for (const job of catalog.prodJobs) {
-      steps.push({ tool: "jenkins.set_tag", tier: "T1", job, args: { ...passed, tag } });
-      steps.push({ tool: "jenkins.build", tier: "T1", job, args: passed });
-    }
-    steps.push({ tool: "obs.verify_release", tier: "T1", args: { service: catalog.name } });
-    return numberReleaseSteps(steps);
+    if (!catalog) return [holdStep("No patch pipeline is registered for that service, so nothing was queued.")];
+    const chosen = await patchTag(catalog, prompt, prompt.match(/\b(\d+\.\d+\.\d+\.\d+)\b/)?.[1] || "");
+    if ("hold" in chosen) return [holdStep(chosen.hold)];
+    return numberReleaseSteps([...patchSteps(catalog, chosen.tag), { tool: "obs.verify_release", tier: "T1", args: { service: catalog.name } }]);
   }
   if (workflow === "single_service_release") return singleServiceReleaseSteps(prompt);
   // One named service deployed to prod without a GOLD promotion. A full production release is the branch below this.
@@ -1226,7 +1289,7 @@ export async function runFromDecision(decision: Decision, prompt: string, princi
     for (let attempt = 1; attempt <= PLAN_ATTEMPTS; attempt += 1) {
       if (attempt > 1) say("info", `Writing the plan again (${attempt} of ${PLAN_ATTEMPTS})`);
       if (RELEASE_WORKFLOWS.has(decision.workflow)) {
-        drafted = await releaseParameterSteps(decision.workflow, prompt);
+        drafted = await releaseParameterSteps(decision.workflow, prompt, { services: decision.constraints?.services, tags: decision.constraints?.tags });
       } else if (decision.workflow === "file_edit") {
         drafted = await fileEditSteps((decision.constraints?.steps || []).map(asStep), prompt);
       } else {
@@ -1430,8 +1493,8 @@ async function startPlannedRun(
     agent: decision.intent === "deploy" || decision.intent === "release" ? "release" : "operations",
     mode: max === "T0" ? "question" : "operation",
     state: needsAdmin ? "awaiting_approval" : "running",
-    // A deploy of several services names all of them.
-    services: [...new Set([service || steps.find((step) => step.args?.machine)?.args?.machine || "", ...(decision.intent === "deploy" ? planned.filter((name) => name !== "production") : [])])].filter(Boolean),
+    // A deploy or release of several services names all of them.
+    services: [...new Set([service || steps.find((step) => step.args?.machine)?.args?.machine || "", ...(decision.intent === "deploy" || (decision.constraints?.services?.length || 0) > 1 ? planned.filter((name) => name !== "production") : [])])].filter(Boolean),
     plan,
     gate: needsAdmin ? "admin" : undefined,
     scope,
@@ -1440,7 +1503,7 @@ async function startPlannedRun(
   };
   // Said before anything runs, also when an admin's own release starts without a separate approval step.
   if (MONITORED.has(workflow) && releaseJobs(run).length) {
-    run.release_notice = `After the deploy, every deployed container is monitored for ${Math.round(watchSeconds() / 60)} minutes. A service that crashes is rolled back on its own to its previous version, never to the present GOLD image. ${needsAdmin ? "Approving" : "Starting"} this release approves that rollback.`;
+    run.release_notice = `After the deploy, every deployed container is monitored for ${Math.round(watchSeconds() / 60)} minutes. A service that crashes is rolled back on its own to its previous version: the image that ran before this release, also when that is GOLD. Only when the crashing image is GOLD itself does it go to the version before it. ${needsAdmin ? "Approving" : "Starting"} this release approves that rollback.`;
   }
   globalStore.runs[run_id] = run;
   emit(run_id, "run.created", { workflow });
@@ -1491,7 +1554,7 @@ async function requestAdminApproval(run: Run, principal: Principal, origin: stri
   const jobs = plan.steps.map((step) => step.job).filter(Boolean) as string[];
   const related: RelatedWork = {
     workflow: run.workflow,
-    service: run.services[0] || "",
+    service: run.services.join(", "),
     requester: principal.name || principal.email,
     jobs,
     plan_hash: plan.hash,
@@ -1999,6 +2062,8 @@ export async function agentEvent(event: Record<string, string>) {
 async function prepareRollback(run: Run) {
   const builds = (run.plan?.steps || []).filter((step) => step.tool === "jenkins.build" && step.job && step.args?.repo && step.args?.service);
   if (!builds.length || !["single_service_release", "individual_prod_deploy", "patch_release"].includes(run.workflow)) return;
+  // One tag cannot undo several services. The monitoring rolls each of them back to its own version.
+  if (new Set(builds.map((step) => step.args!.service)).size > 1) return;
   const first = builds[0];
   const service = first.args!.service;
   const repo = first.args!.repo;
@@ -2131,11 +2196,19 @@ function stepAllowed(run: Run, step: Step) {
  * A changed plan, paused writes, or a backend that does not answer concern the whole release and stop it.
  */
 function oneServiceOnly(run: Run, step: Step) {
-  if (!run.release || !step.job || !step.tool.startsWith("jenkins.") || run.abort || globalStore.killSwitch || !globalStore.liveWrites) return false;
+  if (!run.release || !/^jenkins\.|^acr\.promote_gold$/.test(step.tool) || run.abort || globalStore.killSwitch || !globalStore.liveWrites) return false;
   if (/^MISMATCH:|^Not run: (?!\S+:\S+ (?:moved to|points to) )/.test(step.summary || "")) return false;
   const jobs = releaseJobs(run).map((item) => item.job);
-  // A failed patch image build is no deploy: every production pipeline after it needs that image.
-  return jobs.length > 1 && jobs.includes(step.job);
+  const own = deployJobsOf(step);
+  return jobs.some((job) => own.includes(job)) && jobs.some((job) => !own.includes(job));
+}
+
+/** The production pipelines that depend on a release step: its own, or those that deploy the image it builds or tags. */
+function deployJobsOf(step: Step): string[] {
+  const catalog = catalogServices();
+  if (step.job && catalog.some((service) => service.prodJobs.includes(step.job!))) return [step.job];
+  const owners = catalog.filter((service) => (step.tool === "acr.promote_gold" ? service.name === step.args?.service : Boolean(step.job) && service.patchBuild === step.job));
+  return owners.flatMap((service) => service.prodJobs);
 }
 
 /**
@@ -2215,8 +2288,9 @@ async function runSteps(run: Run, steps: Step[]) {
       const separate = separateDeploy(run, step);
       if (separate || oneServiceOnly(run, step)) {
         // A release of several services goes on: only the failed service's own later steps are left out.
+        const own = separate ? [] : deployJobsOf(step);
         for (const later of steps) {
-          if (!later.status && (later.job === step.job || (separate && later.args?.service === step.args?.service))) {
+          if (!later.status && (later.job === step.job || own.includes(later.job || "") || (separate && later.args?.service === step.args?.service))) {
             later.status = "skipped";
             later.summary = "Not run, because an earlier step of this service failed.";
             leftOut.add(later);
@@ -2373,8 +2447,8 @@ function showEarly(run: Run) {
 
 /** What each deploy build of this release came to. */
 function buildStatus(run: Run, step: Step): BuildStatus {
-  // The step before the build can fail too (the tag was not saved). That service then failed to deploy, with that reason.
-  const cause = step.status === "succeeded" || step.status === "failed" ? step : run.plan?.steps.find((item) => item.status === "failed" && item.job === step.job);
+  // A step before the build can fail too (its image was not built, the tag was not saved). That service then failed to deploy, with that reason.
+  const cause = step.status === "succeeded" || step.status === "failed" ? step : run.plan?.steps.find((item) => item.status === "failed" && (item.job === step.job || deployJobsOf(item).includes(step.job || "")));
   return { status: cause ? (cause.status as "succeeded" | "failed") : "not_started", diagnosis: cause?.diagnosis, summary: cause?.summary, unknown: cause?.summary === INTERRUPTED };
 }
 
@@ -2614,7 +2688,7 @@ async function carryOut(runId: string, resumed: boolean) {
   const outcomes = run.release?.phase === "done" ? releaseOutcomes(run) : [];
   const diagnosed = run.plan.steps.find((step) => step.diagnosis);
   // The step that stopped the release, when it was not one of the deploys the report already covers.
-  const stopped = run.plan.steps.find((step) => step.status === "failed" && step !== verify && !run.release?.units.some((unit) => unit.outcome?.state === "deploy_failed" && unit.job === step.job));
+  const stopped = run.plan.steps.find((step) => step.status === "failed" && step !== verify && !run.release?.units.some((unit) => unit.outcome?.state === "deploy_failed" && deployJobsOf(step).includes(unit.job)));
   // A failed build outside a monitored release (staging) is one failed service as well.
   const alone = !outcomes.length && run.state === "failed" ? failedDeploys(run) : [];
   const handed = handOffReport(await handToFixAgent(run, outcomes.length ? outcomes : alone));
@@ -2627,14 +2701,14 @@ async function carryOut(runId: string, resumed: boolean) {
   if (run.release) {
     // Everyone is told about a failed service, not only an admin. The approval itself still goes to the admins.
     const problems = releaseProblems(outcomes);
-    if (!outcomes.length && run.state === "failed") problems.push(`${run.services[0] || "The release"} was not deployed: ${run.failure?.message || "a step failed"}`);
+    if (!outcomes.length && run.state === "failed") problems.push(`${run.services.join(", ") || "The release"} was not deployed: ${run.failure?.message || "a step failed"}`);
     if (problems.length) {
       void import("../mail").then((mod) => mod.notifyTeamOfRelease({ run_id: runId, workflow: run.workflow, problems, running: outcomes.filter((item) => item.state === "running").map((item) => item.service) })).catch(() => undefined);
     }
   }
   emit(runId, "run.finished", { state: run.state });
   const { noticeCopy } = await import("../notice-templates");
-  const service = run.services[0] || "the service";
+  const service = (run.release ? run.services.join(", ") : run.services[0]) || "the service";
   const workflow = run.workflow.replaceAll("_", " ");
   const investigating = /investigat|why |slow|error|health/i.test(run.prompt) || run.workflow === "investigation";
   const copy = investigating
