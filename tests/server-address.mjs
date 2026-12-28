@@ -37,7 +37,7 @@ const serve = (address, port) => new Promise((done, fail) => {
       ctx.accept();
     }).on("ready", () => {
       seen.push(address);
-      client.on("session", (accept) => accept().on("exec", (take, _no, info) => { commands.push(`${address} ${info.command}`); const s = take(); s.write("done\n"); s.exit(0); s.end(); }));
+      client.on("session", (accept) => accept().on("exec", (take, _no, info) => { commands.push(`${address} ${info.command}`); const s = take(); s.write("done\n"); s.exit(Number(info.command.match(/exit (\d+)$/)?.[1] ?? 0)); s.end(); }));
     }).on("error", () => {});
   });
   server.on("error", fail).listen(port, address, () => done(server));
@@ -120,6 +120,32 @@ const step = { id: 1, tool: "vm.ssh", tier: "T0", args: { machine: "sprouts-test
 assert.ok((await executeStep(step)).ok);
 assert.deepEqual(commands, ["127.0.0.2 uptime"]);
 ok("an address that stopped working is looked up again at once, and the command runs only once");
+
+// A command that ends with an error: a change did not happen; a read still answered.
+const run = (tier, command) => executeStep({ id: 1, tool: "vm.ssh", tier, args: { machine: "sprouts-test-db", command } }, true);
+let ended = await run("T1", "docker restart api; exit 1");
+assert.deepEqual([ended.ok, /ended with exit code 1\.\ndone/.test(ended.summary)], [false, true], ended.summary);
+ended = await run("T1", "docker restart api");
+assert.deepEqual([ended.ok, /The command finished\./.test(ended.summary)], [true, true], ended.summary);
+ended = await run("T0", "grep x y; exit 1");
+assert.deepEqual([ended.ok, /exit code 1/.test(ended.summary)], [true, true], ended.summary);
+assert.equal((await run("T0", "nope; exit 127")).ok, false);
+ok("a change that ended with an error is not reported as done, over a saved key");
+
+// The same over Tailscale SSH, where the ssh program carries the exit code. 255 is ssh's own failure.
+writeFileSync(at("ssh"), `#!/bin/sh\nfor last; do :; done\necho "ran $last"\necho "why" >&2\nexit "\${last##* }"\n`);
+chmodSync(at("ssh"), 0o755);
+const { loadMachines } = await import("../lib/machines.ts");
+const keyless = loadMachines().find((item) => !item.pem && item.role !== "windows");
+if (keyless) {
+  world({ peers: [peer(keyless.id, "127.0.0.2")] });
+  for (const [code, good, says] of [[0, true, /command finished/], [1, true, /ended with exit code 1\.\nran .*\nwhy/], [255, false, /Could not sign in/]]) {
+    got = await signIn(keyless.id, "", "127.0.0.2", `exit ${code}`, "", true);
+    assert.equal(got.ok, good, got.summary);
+    assert.match(got.summary, says);
+  }
+  ok("over Tailscale SSH the command's own exit code is not mistaken for a failed sign-in");
+}
 console.log(`\n${n} passed`);
 tail.close();
 process.exit(0);

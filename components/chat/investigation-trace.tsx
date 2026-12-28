@@ -32,7 +32,7 @@ function titleFor(run: Run, running: boolean) {
   if (run.workflow === "staging" || run.release) return "Deploying";
   if (run.workflow === "container_control") return "Changing containers";
   if (run.workflow === "file_edit") return "Updating files";
-  if (run.workflow === "fix") return "Finding and fixing the failure";
+  if (run.workflow === "fix") return "The agents are working on it";
   return "Running the plan";
 }
 

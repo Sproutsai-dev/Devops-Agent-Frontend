@@ -69,6 +69,39 @@ export type Decision = {
   /** Parts of a plan below the review threshold: the person reviews them before anyone can approve. */
   review?: ReviewItem[];
   review_threshold?: number;
+  peer_review?: PeerReview;
+};
+
+/** What the review agent said about a plan that changes something, before any person saw it. */
+export type PeerReview = {
+  status?: "reviewed" | "unavailable";
+  verdict?: "approve" | "revise" | "reject" | "";
+  confidence?: number;
+  concerns?: { step: number | null; problem: string }[];
+  summary?: string;
+  /** Claude planned again after the first objection; this is the verdict on the new plan. */
+  replanned?: boolean;
+};
+
+export type AgentName = "orchestrator" | "research" | "build" | "review" | "person";
+
+/** One line of the agent team's work, in order. */
+export type TeamLine = {
+  at: number;
+  round: number;
+  agent: AgentName;
+  kind: "assign" | "report" | "change" | "approve" | "revise" | "reject" | "stop" | "fail";
+  text: string;
+  /** An assignment: who works next, and on what. */
+  to?: "research" | "build" | "review";
+  tasks?: string[];
+  /** A research report: the question it answers. */
+  question?: string;
+  confidence?: number;
+  reads?: { what: string; ok: boolean }[];
+  concerns?: string[];
+  /** The build agent's change, exactly as it would run. */
+  step?: string;
 };
 
 export type ReviewItem = { step: number | null; tool: string; confidence: number; reason: string };
@@ -102,6 +135,9 @@ export type Remediation = {
   stop_reason: string;
   pending_steps?: (DecisionStep & { confidence?: number; unsure?: string; why?: string })[];
   review?: { items?: ReviewItem[]; threshold?: number };
+  /** The agent team: what each agent did, and the orchestrator's task list. Empty when one agent works alone. */
+  team?: TeamLine[];
+  plan?: { agent: "research" | "build" | "review"; task: string; status: "todo" | "doing" | "done" | "dropped" }[];
   checks?: LoopCheck[];
   watch?: { service?: string; baseline?: number | null; samples?: { errors: number | null; healthy: boolean | null }[]; verdict?: { regressed: boolean; verified: boolean; reason: string }; rollback_reason?: string };
   rollback?: DecisionStep[];
@@ -193,6 +229,7 @@ export function submitSteps(principal: Principal, decisionId: string, steps: Dec
     steps?: DecisionStep[];
     status?: string;
     review?: ReviewItem[];
+    peer_review?: PeerReview;
     confidence?: number;
   }>(
     principal,

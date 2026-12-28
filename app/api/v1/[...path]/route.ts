@@ -140,6 +140,13 @@ function destinationFor<E extends { id: string; kind: string; title: string; det
   return { ...event, href: event.href || "/inbox" };
 }
 
+/** Over HTTPS the session cookie is sent over HTTPS only. A plain http address (this machine, the tailnet) keeps working. */
+function secureCookie(request: Request) {
+  const origin = request.headers.get("origin") || "";
+  const proto = (request.headers.get("x-forwarded-proto") || "").split(",")[0].trim();
+  return origin.startsWith("https://") || proto === "https" ? "; Secure" : "";
+}
+
 /** Prefer the browser Origin (public app URL). Never use Host — proxies rewrite it. */
 function publicOrigin(request: Request) {
   const origin = request.headers.get("origin") || "";
@@ -267,7 +274,7 @@ async function handle(request: Request, ctx: { params: Promise<{ path: string[] 
     if (!opened) return jsonError("Username or password is wrong.", 401);
     const { SESSION_SECONDS } = await import("../../../../lib/jwt");
     // One week, matching the exp claim inside the JWT.
-    const cookie = `ops-session=${encodeURIComponent(opened.token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${SESSION_SECONDS}`;
+    const cookie = `ops-session=${encodeURIComponent(opened.token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${SESSION_SECONDS}${secureCookie(request)}`;
     return Response.json(
       { operator: opened.operator },
       { headers: { "cache-control": "private, no-store", "set-cookie": cookie } },

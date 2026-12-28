@@ -8,7 +8,7 @@ import { changeCount } from "@/lib/diff-count";
 import { stepLabel, stepTitle, workflowTitle } from "@/lib/labels";
 import { useMe } from "@/lib/me-context";
 import { toast } from "sonner";
-import { Check, Loader2, OctagonX, RotateCcw, ShieldAlert } from "lucide-react";
+import { Check, Loader2, OctagonX, RotateCcw, ShieldAlert, UserCheck } from "lucide-react";
 
 const TIER: Record<string, string> = {
   T0: "text-[var(--quiet)]",
@@ -104,6 +104,7 @@ export function PlanCard({
     gate?: string;
     requested_by?: string;
     review?: { items: ReviewItem[]; threshold: number; confidence: number } | null;
+    peer_review?: { status?: string; verdict?: string; confidence?: number; summary?: string; replanned?: boolean };
     abort?: { state: string; detail: string; by_name: string } | null;
     plan?: { hash: string; max_tier: string; typed_target?: string; steps: PlanStep[] };
     rollback?: { steps: PlanStep[]; summary: string; unavailable?: string } | null;
@@ -187,6 +188,19 @@ export function PlanCard({
             ))}
           </ul>
         </div>
+      )}
+
+      {run.peer_review?.status && (
+        <p className={`mb-3 flex items-start gap-1.5 border-l-2 px-3 py-1.5 text-xs ${run.peer_review.verdict === "approve" ? "border-[var(--ok)]" : "border-[var(--warn)]"}`}>
+          <UserCheck className={`mt-0.5 h-3.5 w-3.5 shrink-0 ${run.peer_review.verdict === "approve" ? "text-[var(--ok)]" : "text-[var(--warn)]"}`} />
+          <span>
+            <span className="font-medium">
+              {run.peer_review.verdict === "approve" ? "The review agent agrees" : run.peer_review.status === "reviewed" ? "The review agent objects" : "Not checked by the review agent"}
+              {run.peer_review.status === "reviewed" ? ` (${run.peer_review.confidence}% sure)` : ""}
+            </span>
+            {run.peer_review.replanned ? ", after the plan was changed once" : ""}. {run.peer_review.summary}
+          </span>
+        </p>
       )}
 
       {(waiting || reviewing) && irreversible.length > 0 && (

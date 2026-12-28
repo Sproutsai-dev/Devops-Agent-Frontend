@@ -376,7 +376,9 @@ async function finishChatTurn(
     : run.workflow === "choice"
       ? run.report || "Which one do you mean?"
     : run.workflow === "fix"
-      ? "Investigating the last failure. Each round, what it found, and each command it ran appear below."
+      ? run.remediation?.title?.startsWith("Goal:")
+        ? "The agent team is working toward this goal. The orchestrator assigns research, build and review; every change waits for an admin."
+        : "Investigating the last failure. Each round, what it found, and each command it ran appear below."
     : run.workflow === "reply"
       ? run.report || "I need a little more to answer that. Tell me the service, server or time you mean."
     : run.plan?.steps.find((step) => step.tool === "plan.hold")

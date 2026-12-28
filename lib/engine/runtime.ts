@@ -55,8 +55,11 @@ import {
   type Decision,
   type DecisionStep,
   type FailureRecord,
+  type TeamLine,
 } from "../decide";
 import { applyStandards, getStandards, imagePolicy, patchReleaseBranch, secondAdminForProd, standardParamArgs, type Standards } from "../standards";
+import { isReadSshCommand } from "../ssh-reads";
+export { isReadSshCommand };
 export type Role = "admin" | "member";
 export type Principal = {
   userId: string;
@@ -136,6 +139,8 @@ export type Run = {
   watch_baseline?: number;
   /** A plan below the review threshold: the uncertain parts the person reviews before anyone can approve. */
   review?: { items: ReviewItem[]; threshold: number; confidence: number } | null;
+  /** The review agent's verdict on this plan. */
+  peer_review?: import("../decide").PeerReview;
   /** An abort: who asked, where it is, and what it cleaned up. Kept so it continues after a restart. */
   abort?: {
     by: string;
@@ -1247,7 +1252,7 @@ function workflowForDecision(decision: Decision, steps: Step[]) {
 /** Turn a backend decision into a run: a choice card, a reply, a fix loop, or a plan that runs. */
 export async function runFromDecision(decision: Decision, prompt: string, principal: Principal, origin: string): Promise<ReturnType<typeof pack>> {
   const lines = confidenceLines(decision);
-  const common: Partial<Run> = { decision_id: decision.id, chat_id: decision.chat_id, confidence: lines };
+  const common: Partial<Run> = { decision_id: decision.id, chat_id: decision.chat_id, confidence: lines, peer_review: decision.peer_review };
   if (decision.kind === "choice" && decision.choice) {
     const choice = decision.choice;
     const text = [choice.question, choice.reason].filter(Boolean).join(" ");
@@ -1331,6 +1336,7 @@ export async function runFromDecision(decision: Decision, prompt: string, princi
     }
     steps = (checked.steps || []).map(asStep);
     planHash = checked.plan_hash;
+    common.peer_review = checked.peer_review;
     if (checked.status === "needs_review") {
       decision = { ...decision, status: "needs_review", review: checked.review || [], confidence: checked.confidence ?? decision.confidence };
     }
@@ -1408,7 +1414,8 @@ export async function reviewRun(runId: string, principal: Principal, action: "co
     // A change the agent loop proposed: the review goes to the loop, which then waits for an admin's approval.
     const remediation = await reviewLoop(principal, run.remediation_id, action, note);
     run.remediation = remediation;
-    run.state = action === "confirm" ? "running" : "failed";
+    // Sent back with a note, the team plans again. Without a team the loop ends, and the follower shows that.
+    run.state = "running";
     emit(runId, action === "confirm" ? "review.confirmed" : "review.changed", { by: principal.name || principal.userId, note });
     void followRemediation(runId, principal);
     await persistRun(runId);
@@ -1426,6 +1433,7 @@ export async function reviewRun(runId: string, principal: Principal, action: "co
       scope: run.scope,
       modelNote: run.modelNote,
       review: run.review,
+      peer_review: run.peer_review,
     }, runId);
   }
   await reviewDecision(principal, run.decision_id, "change", note).catch(() => undefined);
@@ -1881,6 +1889,15 @@ const LOOP_DONE: Record<string, string> = {
   aborted: "aborted",
 };
 
+const AGENT_NAMES: Record<TeamLine["agent"], string> = { orchestrator: "Orchestrator", research: "Research agent", build: "Build agent", review: "Review agent", person: "A person" };
+
+/** One line of the team's work for the live terminal. */
+function teamLine(line: TeamLine) {
+  const said = [line.text, line.step].filter(Boolean).join(": ");
+  const given = line.to && line.tasks?.length ? ` -> ${AGENT_NAMES[line.to]}: ${line.tasks.join(" | ")}` : "";
+  return `${AGENT_NAMES[line.agent] || line.agent}: ${said}${given}`;
+}
+
 const following = new Set<string>();
 
 async function followRemediation(runId: string, principal: Principal) {
@@ -1895,7 +1912,8 @@ async function followRemediation(runId: string, principal: Principal) {
 
 async function followLoop(runId: string, principal: Principal) {
   const started = Date.now();
-  let notified: "" | "review" | "approval" = "";
+  // What people were last asked about. Every change of the loop asks again.
+  let notified = "";
   // The loop runs in the backend. Each round and each step it finished is told once.
   const told = new Set<string>();
   const once = (key: string, kind: LiveLine["kind"], text: string, stepId?: number) => {
@@ -1913,8 +1931,14 @@ async function followLoop(runId: string, principal: Principal) {
       continue;
     }
     run.remediation = remediation;
+    const waits = remediation.status === "awaiting_approval" || remediation.status === "needs_review";
+    // What waits for a person is part of the plan shown, so the approval card shows exactly what will run.
+    const pending: Step[] = waits
+      ? (remediation.pending_steps || []).map((step, index) => ({ id: remediation.round * 10 + 6 + index, tool: step.tool, tier: step.tier as Step["tier"], job: step.job, args: step.args, confidence: step.confidence, command: commandFor(step as Step) }))
+      : [];
+    const asked = waits ? `${remediation.status}:${remediation.round}:${JSON.stringify(pending.map((step) => [step.tool, step.job, step.args]))}` : "";
     run.plan = {
-      steps: remediation.rounds.flatMap((round) =>
+      steps: [...remediation.rounds.flatMap((round) =>
         round.results.map((item, index) => ({
           id: round.round * 10 + index + 1,
           tool: item.tool,
@@ -1924,10 +1948,13 @@ async function followLoop(runId: string, principal: Principal) {
           status: item.ok ? "succeeded" : "failed",
           summary: item.summary || item.error?.message || "",
         })),
-      ),
+      ), ...pending],
       max_tier: "T1",
       hash: "",
     };
+    (remediation.team || []).forEach((line) => {
+      once(`t${line.at}`, line.kind === "fail" || line.kind === "reject" ? "fail" : line.kind === "approve" || line.kind === "report" ? "ok" : "info", teamLine(line));
+    });
     for (const round of remediation.rounds) {
       once(`r${round.round}`, "info", `Round ${round.round}: ${round.cause || "looking for the cause"}`);
       round.results.forEach((item, index) => {
@@ -1942,16 +1969,16 @@ async function followLoop(runId: string, principal: Principal) {
       // Below the review threshold: the person who asked (or an admin) reviews before any admin can approve.
       run.state = "awaiting_review";
       run.review = { items: remediation.review?.items || [], threshold: remediation.review?.threshold || 90, confidence: Math.min(...(remediation.review?.items || []).map((item) => item.confidence), 100) };
-      if (notified !== "review") {
-        notified = "review";
+      if (notified !== asked) {
+        notified = asked;
         notify("A change needs your review", run.report, runId, relatedFromRun(run), { audience: run.requested_by === "agent" ? "admin" : "everyone", kind: "awaiting_input", href: "/inbox" });
         emit(runId, "review.requested", { items: run.review.items });
       }
     } else if (remediation.status === "awaiting_approval") {
       run.state = "awaiting_approval";
       run.gate = "admin";
-      if (notified !== "approval") {
-        notified = "approval";
+      if (notified !== asked) {
+        notified = asked;
         globalStore.approvals[runId] = [{ status: "pending", plan_hash: "", gate: "admin" }];
         notify(remediation.mode === "watch" ? "Errors rose after a deploy: approve the rollback" : "Fix steps need approval", run.report, runId, relatedFromRun(run), { audience: "admin" });
         emit(runId, "approval.requested", { gate: "admin", steps: remediation.pending_steps });
@@ -2000,25 +2027,6 @@ const LOOP_WRITES = new Set([
   "az.cleanup",
   "obs.verify_release",
 ]);
-
-const SSH_READS = new Set(["pgrep", "pidof", "mpstat", "last", "w", "who", "getent", "groups", "which", "file", "readlink", "sha256sum", "md5sum", "findmnt", "ls", "df", "free", "uptime", "ps", "uname", "hostname", "whoami", "id", "date", "cat", "tail", "head", "grep", "journalctl", "du", "ss", "netstat", "lsof", "nproc", "vmstat", "iostat", "stat", "wc", "find", "dig", "nslookup", "lsblk", "nvidia-smi", "top"]);
-const SSH_TWO_WORD_READS = /^(docker (ps|logs|stats|inspect|images|top|port|version|info|diff|history|system df|network (ls|inspect)|volume (ls|inspect)|image (ls|inspect|history)|container (ls|inspect)|compose (ps|ls|logs|images))|systemctl (status|is-active|is-enabled|is-failed|list-units|list-unit-files|list-timers|show|cat|--failed)|ip (-\S+ )*(a|addr|address|r|route|link)( show.*| list.*)?$|nginx -t|nginx -T|crontab -l|certbot certificates)\b/;
-const SSH_FILTERS = new Set(["grep", "head", "tail", "wc", "sort", "uniq", "awk", "cut"]);
-
-/** A read-only server command by the console's own allow-list (one command, optionally piped into read filters). */
-export function isReadSshCommand(command: string): boolean {
-  // "free -m && uptime" is a read when each part of it is.
-  if (command.includes("&&")) return command.split("&&").every((part) => isReadSshCommand(part.trim()));
-  const text = command.replace(/\s+2>&1(?=\s*(\||$))/g, "").trim().replace(/^sudo\s+/, "");
-  if (!text || /[;&`<>\n]|\$\(|\|\|/.test(text)) return false;
-  const [first, ...rest] = text.split("|").map((part) => part.trim());
-  if (rest.some((part) => !SSH_FILTERS.has(part.split(/\s+/)[0]))) return false;
-  if (/^journalctl\b.*--(vacuum|rotate|flush)/.test(first) || /^hostname\s+[^-]/.test(first) || /^date\b.*(\s-s\b|\s--set)/.test(first)) return false;
-  if (/^find\b.*\s-(delete|exec|execdir|ok|okdir|fprint\w*|fls)\b/.test(first)) return false;
-  if (/^curl(\s+(-[sSfIivkL]+|--max-time\s+\d+|-m\s+\d+))*\s+(https?:\/\/)?(localhost|127\.0\.0\.1)(:\d+)?(\/\S*)?$/.test(first)) return true;
-  if (/\bnvidia-smi\b.*(-r\b|--gpu-reset|-pl\b|--power-limit)/.test(first)) return false;
-  return SSH_TWO_WORD_READS.test(first) || SSH_READS.has(first.split(/\s+/)[0]);
-}
 
 /** Whether a step the backend sent is a read by the console's own rules too (a vm.ssh command is classified here again). */
 export function isReadStep(tool: string, args: Record<string, string>) {
@@ -2598,9 +2606,14 @@ async function carryOut(runId: string, resumed: boolean) {
   if (deploy && globalStore.liveWrites && !run.shadow) {
     say("info", "Counting the errors before the deploy, to compare after it");
     // The error count before the deploy is the baseline the watch compares the new release against.
-    const reading = await errorRate(deploy.args!.service, 10).catch(() => null);
-    const counted = reading?.ok ? reading.summary.match(/error_lines=(\d+)/) : null;
-    if (counted) run.watch_baseline = Number(counted[1]);
+    // A busy service's ten minutes stop at the log limit, so the last minute is counted too and the higher rate is used.
+    const readings = await Promise.all([10, 1].map(async (minutes) => {
+      const reading = await errorRate(deploy.args!.service, minutes).catch(() => null);
+      if (!reading?.ok || /\btotal_lines=0\b/.test(reading.summary)) return [];
+      return [(Number(reading.summary.match(/error_lines=(\d+)/)?.[1] ?? 0) * 10) / minutes];
+    }));
+    // Errors in ten minutes. The backend brings it to the length of one of its samples.
+    if (readings.flat().length) run.watch_baseline = Math.max(...readings.flat());
   }
   if (!resumed && MONITORED.has(run.workflow) && globalStore.liveWrites && !run.shadow) {
     // What runs now, before anything is replaced. A service that crashes goes back to this.

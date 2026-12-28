@@ -762,7 +762,7 @@ export async function azureResourceHealth(group = "") {
 }
 
 /** SSH for a task. The remote command runs until it exits. There is no time limit. */
-function sshExec(host: string, username: string, privateKey: string, command: string, timeoutMs = 0) {
+function sshExec(host: string, username: string, privateKey: string, command: string, timeoutMs = 0, onExit?: (code: number | null) => void) {
   const key = privateKey.includes("\\n") ? privateKey.replace(/\\n/g, "\n") : privateKey;
   return new Promise<string>((resolve, reject) => {
     const conn = new Client();
@@ -798,7 +798,12 @@ function sshExec(host: string, username: string, privateKey: string, command: st
           };
           stream.on("data", took);
           stream.stderr.on("data", took);
+          let code: number | null = null;
+          stream.on("exit", (value: number | null) => {
+            code = value ?? null;
+          });
           stream.on("close", () => {
+            onExit?.(code);
             clearTimeout(timer);
             conn.end();
             story.closed();
@@ -816,6 +821,8 @@ function sshExec(host: string, username: string, privateKey: string, command: st
         username,
         privateKey: key,
         readyTimeout: 0,
+        keepaliveInterval: 30_000,
+        keepaliveCountMax: 4,
         // Pin the host only when the operator set a fingerprint. An empty value does not invent one.
         ...(process.env.VM_KNOWN_HOST_FINGERPRINT?.trim()
           ? {
@@ -2624,7 +2631,7 @@ export async function executeStep(
         return { ok: false, summary: `The step does not say start, stop or restart${action ? ` (it says ${action})` : ""}, so nothing was changed.` };
       }
       if (!step.args?.machine) return { ok: false, summary: "The step does not name a server, so nothing was changed." };
-      const queries = (step.args?.targets || "").split("||").map((item) => item.trim()).filter(Boolean);
+      const queries = (step.args?.targets || "").split(/\|\||,/).map((item) => item.trim()).filter(Boolean);
       const opened = await openMachine(step.args?.machine || "", step.args?.service || "");
       // The same address SSH uses. A Tailscale miss must not send this to a different host.
       const located = await addressForMachine(step.args?.machine || opened.machine.id, step.args?.resourceGroup || "");
@@ -2707,7 +2714,11 @@ export async function executeStep(
         : { ok: false as const, summary: located.source };
       if (opened.ok) {
         const fromAzure = ["Azure", "Tailscale", "saved"].includes(located.source) ? "" : ` ${located.source}.`;
-        return { ok: true, summary: redactSecrets(`${opened.summary}${fromAzure}`.trim()) };
+        const code = "code" in opened ? opened.code : 0;
+        // A change that ended with an error did not happen. A read may end with 1 (a grep without a match), but not
+        // because the program is missing or may not run.
+        const failed = write ? code !== 0 : code === null || code === 126 || code === 127;
+        return { ok: !failed, summary: redactSecrets(`${opened.summary}${fromAzure}`.trim()) };
       }
       if (located.name && located.group && command && isAllowedSshCommand(command)) {
         say("info", `Asking Azure to run it on ${located.name} instead`);
@@ -2738,7 +2749,11 @@ export async function executeStep(
       if (!liveWrites || !write) {
         return { ok: true, summary: `Would run the Jenkins command on ${opened.machine.id} as ${opened.user}.` };
       }
-      const output = await sshExec(opened.host, opened.user, opened.pem, command);
+      let code: number | null = null;
+      const output = await sshExec(opened.host, opened.user, opened.pem, command, 0, (value) => {
+        code = value;
+      });
+      if (code !== 0) return { ok: false, summary: `The Jenkins command on ${opened.machine.id} failed${code === null ? "" : ` with exit code ${code}`}. ${output}` };
       return { ok: true, summary: `Ran the Jenkins command on ${opened.machine.id}. ${output}` };
     }
     if (step.tool.startsWith("vm.")) {
@@ -2907,7 +2922,7 @@ export function commandFor(step: { tool: string; job?: string; args?: Record<str
       return `ssh status: systemctl is-active ${service}; docker ps --filter name=${service}; journalctl -u ${service} -n 15`;
     case "vm.containers": {
       const action = step.args?.action || "stop";
-      const targets = (step.args?.targets || service).split("||").join(", ");
+      const targets = (step.args?.targets || service).split(/\s*(?:\|\||,)\s*/).join(", ");
       return `ssh ${step.args?.machine || "the VM"}: docker ${action} ${targets}`;
     }
     case "vm.inspect":

@@ -9,6 +9,7 @@ import { Recents } from "@/components/chat/recents";
 import { AssistantCard } from "@/components/chat/assistant-card";
 import { SproutsBars } from "@/components/sprouts/bars";
 import { InvestigationTrace } from "@/components/chat/investigation-trace";
+import { TeamPanel, type TeamWork } from "@/components/chat/team-panel";
 import { ServiceReport } from "@/components/chat/service-report";
 import { StepBlocks } from "@/components/chat/step-blocks";
 import { TurnPanel } from "@/components/chat/live-panel";
@@ -39,6 +40,8 @@ type Run = {
   };
   /** A production release: its two-minute monitoring. */
   release?: MonitorView;
+  /** A fix, goal or investigation: what the agent team did so far. */
+  remediation?: TeamWork;
 };
 
 function reportFor(run: Run) {
@@ -351,6 +354,7 @@ export default function ChatPage() {
                           onApproved={() => setWatch((value) => value + 1)}
                         />
                       ) : null}
+                      {own?.remediation?.team?.length ? <TeamPanel work={own.remediation} /> : null}
                       {own && ssh ? <InvestigationTrace run={own} /> : null}
                       {own && !listed && !ssh ? reportFor(own) : null}
                       {own && !ssh && own.workflow !== "reply" && own.plan?.steps.length && RAN.has(own.state) ? <FinishedTrace run={own} /> : null}

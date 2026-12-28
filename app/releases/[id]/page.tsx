@@ -5,6 +5,7 @@ import { useParams } from "next/navigation";
 import { useEffect, useState } from "react";
 import { PlanCard } from "@/components/cards/plan-card";
 import { InvestigationTrace } from "@/components/chat/investigation-trace";
+import { TeamPanel, type TeamWork } from "@/components/chat/team-panel";
 import { Markdown } from "@/components/chat/markdown";
 import { StepBlocks } from "@/components/chat/step-blocks";
 import { AgentCanvas } from "@/components/canvas/agent-canvas";
@@ -30,6 +31,7 @@ export default function RunPage() {
       agent: string;
       gate?: string;
       report?: string;
+      remediation?: TeamWork;
       plan?: { hash: string; max_tier: string; typed_target?: string; steps: { id: number; tool: string; tier: string; job?: string; status?: string; summary?: string; args?: Record<string, string> }[] };
     };
     kill_switch?: boolean;
@@ -121,7 +123,8 @@ export default function RunPage() {
           </TabsList>
           <TabsContent value="conversation" className="flex-1 overflow-auto p-4 md:p-6">
             <PlanCard run={run} onApproved={() => setRefreshToken((n) => n + 1)} paused={paused} />
-            <div className="mt-6">
+            <div className="mt-6 space-y-6">
+              {run.remediation?.team?.length ? <TeamPanel work={run.remediation} /> : null}
               <InvestigationTrace key={run.run_id} run={run} />
             </div>
           </TabsContent>

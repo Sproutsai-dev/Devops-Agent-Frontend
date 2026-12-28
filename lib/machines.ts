@@ -205,7 +205,7 @@ export async function machineDirectory(): Promise<FleetHost[]> {
 
 /** Run ssh and stop as soon as Tailscale asks for a browser check. The check link is not kept. `onOpen` is called once the server answers. */
 function sshCommand(args: string[], onOpen?: () => void, onOutput?: (text: string) => void) {
-  return new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
+  return new Promise<{ stdout: string; stderr: string; code: number }>((resolve, reject) => {
     const child = spawn("ssh", args, { stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "";
     let stderr = "";
@@ -242,10 +242,11 @@ function sshCommand(args: string[], onOpen?: () => void, onOutput?: (text: strin
     });
     child.on("close", (code: number | null) => {
       if (settled) return;
-      if (code === 0) {
+      // ssh itself ends with 255. Any other code is the remote command's own answer, so the sign-in worked.
+      if (code !== null && code !== 255) {
         settled = true;
         open();
-        resolve({ stdout, stderr });
+        resolve({ stdout, stderr, code });
         return;
       }
       fail(`SSH exited ${code ?? "unknown"}`);
@@ -294,6 +295,12 @@ export function writeCommandFromPrompt(prompt: string) {
 /** What the live terminal shows of a command, when the command itself is not readable (a packed script, a file in base64). */
 export type SshView = { command: string; output: boolean };
 
+/** How a command ended, in words. The backend's self-checks read "ended with exit code N". */
+function ending(code: number | null) {
+  if (code === 0) return "The command finished.";
+  return code === null ? "The command was stopped before it finished." : `The command ended with exit code ${code}.`;
+}
+
 /** Open a session. The command is not cut off. A handshake failure is reported before the command starts. */
 function sshSession(
   where: string,
@@ -305,7 +312,7 @@ function sshSession(
   onStatus?: (line: string) => void,
   view?: SshView,
 ) {
-  return new Promise<string>((resolve, reject) => {
+  return new Promise<{ out: string; code: number | null }>((resolve, reject) => {
     const conn = new Client();
     const story = sshStory(where);
     // The live terminal never shows the sign-in password, also when a command prints it.
@@ -320,10 +327,10 @@ function sshSession(
       error.output = out;
       reject(error);
     };
-    const done = (value: string) => {
+    const done = (value: string, code: number | null = 0) => {
       conn.end();
       story.closed();
-      resolve(value);
+      resolve({ out: value, code });
     };
     story.connecting();
     conn
@@ -350,7 +357,11 @@ function sshSession(
           };
           stream.on("data", took);
           stream.stderr.on("data", took);
-          stream.on("close", () => done(out.trim()));
+          let code: number | null = null;
+          stream.on("exit", (value: number | null) => {
+            code = value ?? null;
+          });
+          stream.on("close", () => done(out.trim(), code));
         });
       })
       .on("error", (err: Error) => {
@@ -364,12 +375,15 @@ function sshSession(
         privateKey: pem || undefined,
         tryKeyboard: Boolean(password),
         readyTimeout: 0,
+        // A server that disappears in the middle of a command is noticed after two minutes. A slow command is not cut.
+        keepaliveInterval: 30_000,
+        keepaliveCountMax: 4,
         hostVerifier: () => true,
       });
   });
 }
 
-/** Sign in. A write runs only after the caller has already checked the operator role. */
+/** Sign in. `ok` says that the command ran; `code` is its exit code. A write runs only after the caller has already checked the operator role. */
 export async function signIn(
   machineId: string,
   prompt = "",
@@ -380,7 +394,7 @@ export async function signIn(
   onStatus?: (line: string) => void,
   again = false,
   view?: SshView,
-): Promise<{ ok: boolean; summary: string; machine: Machine; user: string; host: string }> {
+): Promise<{ ok: boolean; summary: string; machine: Machine; user: string; host: string; code?: number | null }> {
   const opened = { ...(await openMachine(machineId, prompt)) };
   const where = opened.machine.id;
   const host = preferredHost || opened.host;
@@ -406,13 +420,13 @@ export async function signIn(
       return { ok: false as const, summary: `Reached the Tailscale address for ${where}, but the Windows sign-in password is not set.`, machine: opened.machine, user: opened.user, host };
     }
     try {
-      const stdout = await sshSession(where, host, opened.user, opened.pem, password, command, onStatus, view);
+      const { out: stdout, code } = await sshSession(where, host, opened.user, opened.pem, password, command, onStatus, view);
       // The Windows password is removed. The rest of the command log is stored whole.
       const shown = (password ? stdout.split(password).join("") : stdout).trim();
       const summary = command
-        ? `Connected to ${where} as ${opened.user}. The command finished.\n${shown || "(empty)"}`
+        ? `Connected to ${where} as ${opened.user}. ${ending(code)}\n${shown || "(empty)"}`
         : `Connected to ${where} as ${opened.user}.`;
-      return { ok: true as const, summary, machine: opened.machine, user: opened.user, host };
+      return { ok: true as const, summary, machine: opened.machine, user: opened.user, host, code };
     } catch (err) {
       const raw = err instanceof Error ? err.message : "SSH failed";
       const captured = err && typeof err === "object" && "output" in err && typeof (err as { output?: unknown }).output === "string" ? (err as { output: string }).output : "";
@@ -442,6 +456,8 @@ export async function signIn(
   const args = [
     "-o", "BatchMode=yes",
     "-o", "ConnectTimeout=0",
+    "-o", "ServerAliveInterval=30",
+    "-o", "ServerAliveCountMax=4",
     "-o", "StrictHostKeyChecking=accept-new",
     "-o", "UserKnownHostsFile=/dev/null",
   ];
@@ -452,20 +468,22 @@ export async function signIn(
   const story = sshStory(where);
   story.connecting();
   try {
-    const { stdout } = await sshCommand(args, () => {
+    const { stdout, stderr, code } = await sshCommand(args, () => {
       story.connected();
       if (command) story.command(view?.command ?? command);
     }, command && (!view || view.output) ? story.output : undefined);
     story.closed();
     // A command's whole printout is the result. A bare sign-in only needs the hostname.
     if (command) {
-      const shown = stdout.trim();
+      const errors = stderr.split("\n").filter((line) => !/^Warning: Permanently added/.test(line)).join("\n").trim();
+      const shown = [stdout.trim(), errors].filter(Boolean).join("\n");
       return {
         ok: true as const,
-        summary: `Connected to ${where} as ${opened.user}. The command finished.\n${shown || "(empty)"}`,
+        summary: `Connected to ${where} as ${opened.user}. ${ending(code)}\n${shown || "(empty)"}`,
         machine: opened.machine,
         user: opened.user,
         host,
+        code,
       };
     }
     const hostname = stdout.trim().split("\n").filter(Boolean).pop() || opened.host;

@@ -94,6 +94,38 @@ await check("a failed run opens an investigation on its own, shown as a run", as
   assert.equal(again.investigations[0].action, "deduplicated");
 });
 
+await check("the agent team: each change is reviewed by an agent, shown exactly, and waits for its own approval", async () => {
+  const words = "fix api on sprouts-test-app";
+  const decision = await d.decide(admin, "c-team", words, "t-team");
+  assert.equal(decision.kind, "remediate");
+  const run = (await rt.runFromDecision(decision, words, admin, "")).run;
+  const waiting = () => globalStore.runs[run.run_id].plan.steps.filter((step) => !step.status).map((step) => step.args.targets);
+  for (const name of ["redis", "api"]) {
+    assert.ok(await until(() => globalStore.runs[run.run_id].state === "awaiting_approval" && waiting()[0] === name), globalStore.runs[run.run_id].report);
+    // The second change is asked for like the first: it is on the list of pending approvals again.
+    assert.equal(globalStore.approvals[run.run_id][0].status, "pending");
+    await approve(run.run_id, admin, "");
+  }
+  assert.ok(await until(() => globalStore.runs[run.run_id].state === "succeeded"), globalStore.runs[run.run_id].report);
+  const { team } = globalStore.runs[run.run_id].remediation;
+  assert.deepEqual([...new Set(team.map((line) => line.agent))], ["orchestrator", "research", "build", "review"]);
+  const told = globalStore.events[run.run_id].map((event) => String(event.payload.text || ""));
+  assert.ok(told.some((text) => /^Research agent: redis and api exited/.test(text)), "the live terminal names the agent");
+});
+
+await check("who works now follows the last line", async () => {
+  const { teamState } = await import("../lib/team-state.ts");
+  const line = (agent, kind, extra = {}) => ({ at: 1, round: 1, agent, kind, text: "", ...extra });
+  const both = line("orchestrator", "assign", { to: "research", tasks: ["a", "b"] });
+  assert.deepEqual(teamState("running", []).working, ["orchestrator"]);
+  assert.deepEqual(teamState("running", [both, line("research", "report")]).working, ["research"]);
+  assert.deepEqual(teamState("running", [both, line("research", "report"), line("research", "report")]).working, ["orchestrator"]);
+  assert.deepEqual(teamState("running", [line("build", "change")]).working, ["review"]);
+  assert.deepEqual(teamState("running", [line("review", "approve")]).working, []);
+  assert.equal(teamState("awaiting_approval", [line("review", "approve")]).waiting, "waiting for an admin");
+  assert.equal(teamState("fixed", [line("review", "approve")]).over, true);
+});
+
 await check("finished runs are learned and recalled", async () => {
   const saved = await d.learnFromRun(admin, { service: "api", workflow: "single_service_release", state: "succeeded", steps: [{ tool: "jenkins.build", job: "prod/api", args: { service: "api" }, status: "succeeded" }] });
   assert.equal(saved.ok, true);

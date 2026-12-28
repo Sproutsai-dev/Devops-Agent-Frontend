@@ -5,3 +5,7 @@ node_modules
 .pglite
 .git
 *.pem
+.ops-jwt-secret
+keyfile.json
+.data
+.DS_Store
