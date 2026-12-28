@@ -21,10 +21,10 @@ RUN apt-get update \
 COPY --from=build /usr/local/bin/node /usr/local/bin/node
 COPY --from=tailscale /usr/local/bin/tailscale /usr/local/bin/tailscale
 WORKDIR /srv/Devops-Agent-Ui
-ENV NODE_ENV=production NEXT_TELEMETRY_DISABLED=1 REPORTS_DIR=/data/reports AZURE_CORE_COLLECT_TELEMETRY=no
+ENV NODE_ENV=production NEXT_TELEMETRY_DISABLED=1 AZURE_CORE_COLLECT_TELEMETRY=no
 # uid 1000 (ubuntu) is the first user of an Ubuntu server (azureuser), who owns the mounted key files.
 COPY --from=build --chown=ubuntu:ubuntu /srv/Devops-Agent-Ui ./
-RUN mkdir -p /data/reports && chown -R ubuntu:ubuntu /data /srv/Devops-Agent-Ui/.next
+RUN chown -R ubuntu:ubuntu /srv/Devops-Agent-Ui/.next
 USER ubuntu
 EXPOSE 3847
 ENTRYPOINT ["sh", "./docker-entrypoint.sh"]

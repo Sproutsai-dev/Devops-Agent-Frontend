@@ -4,9 +4,8 @@
  * Every figure comes from Azure or the console's own host metrics. One that could not be read is listed as missing.
  * Nothing here changes Azure: see arm.ts, which only sends reads.
  */
-import { mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
 import { renderPdf, type PdfBlock } from "../pdf-report";
+import { put } from "../db";
 import { consoleReader, pool, type ArmReader, type Read } from "./arm";
 import { estimateNext, readCosts, weekly, type CostData } from "./cost-data";
 import { hostUsage, matchUsage, type HostUsage } from "./host-metrics";
@@ -783,10 +782,17 @@ export async function azureCostReview(
       { kind: "text", text: `A smaller VM size is recommended only with at least ${SIZING_DAYS} days of CPU and memory data, when the next size down would stay at or under 70% CPU and 80% memory at p95, and 90% memory at the peak. ${closing}` },
     );
     try {
-      const dir = process.env.REPORTS_DIR || join(process.cwd(), ".data", "reports");
-      mkdirSync(dir, { recursive: true });
+      // Logic block: the PDF lives in Mongo only. The download route reads the same document.
       const file = `azure-cost-review-${new Date(now).toISOString().slice(0, 10)}-${(opts.runId || Date.now().toString(36)).replace(/[^a-zA-Z0-9_-]/g, "")}.pdf`;
-      writeFileSync(join(dir, file), renderPdf(blocks, title));
+      const doc = {
+        id: file,
+        filename: file,
+        kind: "pdf",
+        content_type: "application/pdf",
+        content_b64: renderPdf(blocks, title).toString("base64"),
+        run_id: opts.runId || "",
+      };
+      await put("reports", { id: file }, doc);
       pdfPath = `/api/v1/reports/${file}`;
       lines.push("", `PDF report: ${pdfPath}`);
     } catch (err) {

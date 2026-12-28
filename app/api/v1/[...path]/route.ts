@@ -105,6 +105,10 @@ function answeredHere(joined: string): boolean {
     head === "approvals" ||
     head === "fleet" ||
     head === "reports" ||
+    // These are stored in Mongo by this process. The API's own copies live in its memory and are gone after a restart.
+    head === "prompts" ||
+    head === "notifications" ||
+    head === "settings" ||
     // Learning from past chats: ratings and accuracy, answered through the decision service with the console token.
     head === "learning"
   );
@@ -879,11 +883,13 @@ async function handle(request: Request, ctx: { params: Promise<{ path: string[] 
   // Generated PDF reports (Azure cost review). Signed-in users only; the file name is checked, never a path.
   const reportFile = joined.match(/^reports\/([a-zA-Z0-9_.-]+\.pdf)$/);
   if (reportFile && request.method === "GET") {
-    const { readFile } = await import("node:fs/promises");
-    const { join } = await import("node:path");
-    const dir = process.env.REPORTS_DIR || join(process.cwd(), ".data", "reports");
+    const { find } = await import("../../../../lib/db");
     try {
-      const bytes = await readFile(join(dir, reportFile[1]));
+      // Logic block: reports are stored in Mongo, not in a folder on the server.
+      const rows = await find("reports", { id: reportFile[1] }, undefined, 1);
+      const encoded = typeof rows[0]?.content_b64 === "string" ? rows[0].content_b64 : "";
+      if (!encoded) return jsonError("missing", 404);
+      const bytes = Buffer.from(encoded, "base64");
       return new Response(new Uint8Array(bytes), {
         headers: { "content-type": "application/pdf", "content-disposition": `attachment; filename="${reportFile[1]}"`, ...NO_STORE },
       });
@@ -906,7 +912,7 @@ async function handle(request: Request, ctx: { params: Promise<{ path: string[] 
     if (denied) return denied;
     const body = await request.json();
     try {
-      return Response.json({ prompt: upsertPrompt(principal, body) });
+      return Response.json({ prompt: await upsertPrompt(principal, body) });
     } catch (err) {
       return jsonError(err instanceof Error ? err.message : "refused", 403);
     }
@@ -918,7 +924,7 @@ async function handle(request: Request, ctx: { params: Promise<{ path: string[] 
     if (denied) return denied;
     const body = await request.json();
     try {
-      return Response.json({ prompt: setPromptEnabled(promptEnable[1], Boolean(body.enabled), principal) });
+      return Response.json({ prompt: await setPromptEnabled(promptEnable[1], Boolean(body.enabled), principal) });
     } catch (err) {
       return jsonError(err instanceof Error ? err.message : "refused", 404);
     }

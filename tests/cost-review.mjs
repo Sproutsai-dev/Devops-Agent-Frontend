@@ -1,9 +1,36 @@
 /** The Azure cost and usage report against a fake Azure. Run: node --import ./tests/support/resolve-ts.mjs tests/cost-review.mjs */
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-process.env.REPORTS_DIR = mkdtempSync(join(tmpdir(), "reports-"));
+
+// Logic block: the cost review stores PDFs through the console data API. Keep those rows in memory for this test.
+const reportDocs = new Map();
+const previousFetch = globalThis.fetch;
+globalThis.fetch = async (url, init = {}) => {
+  if (String(url).includes("/api/v1/internal/data")) {
+    const body = JSON.parse(String(init.body || "{}"));
+    if (body.collection !== "reports") return new Response("unknown collection", { status: 404 });
+    if (body.op === "insert") {
+      reportDocs.set(body.doc.id, body.doc);
+      return Response.json({ ok: true });
+    }
+    if (body.op === "find") {
+      const docs = [...reportDocs.values()].filter((doc) => Object.entries(body.filter || {}).every(([key, value]) => doc[key] === value));
+      return Response.json({ docs });
+    }
+    if (body.op === "patch") {
+      let matched = 0;
+      for (const [id, doc] of reportDocs) {
+        if (Object.entries(body.filter || {}).every(([key, value]) => doc[key] === value)) {
+          reportDocs.set(id, { ...doc, ...body.fields });
+          matched += 1;
+        }
+      }
+      return Response.json({ matched });
+    }
+    return new Response("unknown operation", { status: 400 });
+  }
+  return previousFetch(url, init);
+};
+
 const { azureCostReview, smallerSize, diskTier, vmUse } = await import("../lib/azure/cost-review.ts");
 const { makeReader } = await import("../lib/azure/arm.ts");
 const { estimateNext, weekly } = await import("../lib/azure/cost-data.ts");
@@ -379,9 +406,22 @@ await check("what depends on a decision is shown apart, never in the saving, and
   assert.deepEqual(r.data.findings.filter((f) => f.monthly == null).map((f) => f.target), ["images", "backups", "secrets"]);
 });
 
-await check("the PDF is written and opens as a PDF", async () => {
+await check("the PDF is stored in Mongo and opens as a PDF", async () => {
   const r = await run({}, { runId: "t1" });
-  assert.equal(readFileSync(join(process.env.REPORTS_DIR, r.pdf.split("/").pop())).subarray(0, 5).toString(), "%PDF-");
+  const name = r.pdf.split("/").pop();
+  const stored = reportDocs.get(name);
+  assert.ok(stored, "the PDF document is in the reports collection");
+  assert.equal(Buffer.from(stored.content_b64, "base64").subarray(0, 5).toString(), "%PDF-");
+});
+
+await check("a second PDF with the same name replaces the Mongo document", async () => {
+  const first = await run({}, { runId: "same" });
+  const name = first.pdf.split("/").pop();
+  const before = reportDocs.get(name).content_b64;
+  reportDocs.set(name, { ...reportDocs.get(name), content_b64: "old" });
+  await run({}, { runId: "same" });
+  assert.notEqual(reportDocs.get(name).content_b64, "old");
+  assert.equal(reportDocs.get(name).content_b64, before);
 });
 // ---------------------------------------------------------------- the period the question names
 const no90 = (r) => assert.ok(!/ {2}| \.(?:\s|$)/m.test(r.summary.split("\n\n")[0]) && !/\b90[ -]days?\b/i.test(r.summary), "no text says 90 days");
@@ -423,7 +463,7 @@ await check("a past calendar month: its own days, no estimate and no monthly sav
   assert.ok(r.data.findings.every((f) => !/n\/a|a month now|\bnow\b/.test(f.evidence)), "an old period is not called now");
   assert.match(r.data.detail.find((d) => d.name === "backups").usage.join(), /held 800 GB at the end/);
   no90(r);
-  const pdf = readFileSync(join(process.env.REPORTS_DIR, r.pdf.split("/").pop())).toString("latin1");
+  const pdf = Buffer.from(reportDocs.get(r.pdf.split("/").pop()).content_b64, "base64").toString("latin1");
   assert.match(pdf, /report: 1 to 30 November 2026/);
 });
 

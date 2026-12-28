@@ -3,6 +3,8 @@
  * This process does not open MongoDB and does not read Key Vault.
  */
 
+import { saveError } from "./durable-save.js";
+
 export type Row = Record<string, unknown>;
 
 type DataBody = {
@@ -31,7 +33,7 @@ async function data(body: DataBody): Promise<Row> {
     body: JSON.stringify(body),
     cache: "no-store",
   });
-  if (!res.ok) throw new Error(`data ${res.status}`);
+  if (!res.ok) throw saveError(res.status);
   return (await res.json()) as Row;
 }
 
@@ -42,6 +44,11 @@ export async function find(collection: string, filter: Row = {}, sort?: Record<s
 
 export async function insert(collection: string, doc: Row): Promise<void> {
   await data({ op: "insert", collection, doc });
+}
+
+/** Insert the row, or change it when it is there. Safe to repeat after an answer that never arrived. */
+export async function put(collection: string, filter: Row, doc: Row): Promise<void> {
+  if (!(await patch(collection, filter, doc))) await insert(collection, doc);
 }
 
 export async function patch(collection: string, filter: Row, fields: Row): Promise<number> {

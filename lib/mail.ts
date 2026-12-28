@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
-import { find, insert, patch } from "./db";
+import { find, insert, patch, put } from "./db";
+import { saveDurably } from "./durable-save.js";
 import { adminEmails, operatorEmails, teamEmails } from "./operators";
 import { sendMail } from "./core.js";
 import { renderEmail } from "./templates";
@@ -75,7 +76,7 @@ async function deliver(recipients: string[], subject: string, body: string, rela
       status = "failed";
     }
     // The record is only history. A database that is away must not stop the mail to the next person.
-    await insert("emails", { id, to_email: to, subject, body, related_run_id: relatedId, status }).catch(() => undefined);
+    await saveDurably(`emails:${id}`, () => put("emails", { id }, { id, to_email: to, subject, body, related_run_id: relatedId, status }));
   }
 }
 

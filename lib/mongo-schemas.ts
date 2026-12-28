@@ -9,7 +9,7 @@
  * responses    — assistant cards
  * approvals    — pending / confirmed plans
  * history      — chat ↔ run links
- * reports      — investigation text per chat
+ * reports      — investigation text per chat, and generated PDF files
  * emails       — approval mail queue
  * integrations — connector URLs (tokens stay in Key Vault / env)
  * templates    — notification copy per workflow

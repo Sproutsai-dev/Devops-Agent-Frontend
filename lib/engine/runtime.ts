@@ -4,7 +4,8 @@
  */
 import { CLOUD_PROVIDERS } from "../clouds";
 import { createHash } from "node:crypto";
-import { find, insert, patch } from "../db";
+import { find, patch, put } from "../db";
+import { saveDurably } from "../durable-save.js";
 import { compareReleases, newestReleaseTag, nextRelease, RELEASE_MACHINE, RELEASE_SCRIPTS, releaseOf, releaseScriptProblem, scriptImages, tagLike } from "../release-scripts";
 import { acrDigest, acrImages, acrTagDigest, acrTagInfo, acrTagNames, commandFor, draftFileEdit, pipelineRepoMap, imageLabel, errorRate, executeStep, githubRepoUrl, jenkinsJobNames, liveHealth, namedService, pipelineRepoUrl, previousRelease, probeConnector, releaseList, releaseLogs, releaseServerState, releaseStates, releaseTarget, requestJenkinsStop, type BuildFailure } from "../connectors/live";
 import type { JenkinsDiagnosis } from "../error-cause";
@@ -253,7 +254,16 @@ function defaultPrompts(): PromptTemplate[] {
   ];
 }
 
-const g = globalThis as unknown as { __opsStore?: Store; __opsHydrated?: boolean };
+const g = globalThis as unknown as {
+  __opsStore?: Store;
+  __opsHydrated?: boolean;
+  /** Settings, prompts and the activity list were read from the database. Saving before that would replace them with defaults. */
+  __opsSettingsRead?: boolean;
+  __opsListsRead?: boolean;
+  /** Runs this process read from the database or put there. */
+  __opsStoredRuns?: Set<string>;
+};
+const storedRuns = (g.__opsStoredRuns ||= new Set());
 if (!g.__opsStore) {
   g.__opsStore = {
     runs: {},
@@ -299,23 +309,19 @@ if (store.liveWrites === undefined) store.liveWrites = true;
 export const globalStore = store;
 
 async function persistRun(runId: string) {
-  const payload = {
-    run: store.runs[runId],
-    events: store.events[runId] || [],
-    approvals: store.approvals[runId] || [],
-  };
-  try {
-    const existing = await find("runs", { run_id: runId });
-    if (existing[0]) await patch("runs", { run_id: runId }, { payload });
-    else await insert("runs", { id: runId, run_id: runId, payload });
-  } catch {
-    // Persistence is best-effort when the table is not migrated yet.
-  }
+  if (!store.runs[runId]) return;
+  await saveDurably(`runs:${runId}`, async () => {
+    const payload = { run: store.runs[runId], events: store.events[runId] || [], approvals: store.approvals[runId] || [] };
+    if (storedRuns.has(runId) && (await patch("runs", { run_id: runId }, { payload }))) return;
+    await put("runs", { run_id: runId }, { id: runId, run_id: runId, payload });
+    storedRuns.add(runId);
+  });
 }
 
 async function hydrateRuns(): Promise<boolean> {
   try {
-    const rows = await find("runs");
+    // The API returns 2000 rows at most. The newest are the ones that are needed; an older run is read when it is opened.
+    const rows = await find("runs", {}, { updated_at: -1 });
     for (const row of rows) {
       const payload = (typeof row.payload === "string" ? JSON.parse(row.payload) : row.payload) as {
         run?: Run;
@@ -323,7 +329,9 @@ async function hydrateRuns(): Promise<boolean> {
         approvals?: Store["approvals"][string];
       };
       const runId = String(row.run_id || "");
-      if (payload?.run) store.runs[payload.run.run_id] = payload.run;
+      if (!payload?.run || store.runs[runId]) continue;
+      storedRuns.add(runId);
+      store.runs[runId] = payload.run;
       if (payload?.events) store.events[runId] = payload.events;
       if (payload?.approvals) store.approvals[runId] = payload.approvals;
     }
@@ -342,6 +350,7 @@ export async function loadRun(runId: string): Promise<boolean> {
     const raw = rows[0]?.payload as unknown;
     const payload = (typeof raw === "string" ? JSON.parse(raw) : raw) as { run?: Run; events?: Event[]; approvals?: Store["approvals"][string] } | undefined;
     if (!payload?.run) return false;
+    storedRuns.add(runId);
     store.runs[runId] = payload.run;
     if (payload.events) store.events[runId] = payload.events;
     if (payload.approvals) store.approvals[runId] = payload.approvals;
@@ -370,9 +379,11 @@ export async function ensureReady() {
     // Writes stay on. Pause/shadow toggles were confusing operators and the red banner never cleared.
     store.liveWrites = true;
     store.killSwitch = false;
+    g.__opsSettingsRead = true;
   } catch {
-    // Local first boot has no row yet.
+    // The database did not answer. The next request reads it again.
   }
+  await readLists();
   if (!g.__opsHydrated) {
     const loaded = await hydrateRuns();
     for (const id of Object.keys(store.runs)) {
@@ -399,13 +410,58 @@ export async function ensureReady() {
   void import("../health-watch").then((mod) => mod.startHealthWatch()).catch(() => undefined);
 }
 
+const PROMPTS_KEY = "prompts";
+const ACTIVITY_KEY = "activity";
+
+/** Quick prompts and the activity list, read once from the settings collection. */
+async function readLists() {
+  if (g.__opsListsRead) return;
+  try {
+    const rows = await find("settings", { key: { $in: [PROMPTS_KEY, ACTIVITY_KEY] } });
+    if (g.__opsListsRead) return;
+    const stored = (key: string) => rows.find((row) => row.key === key)?.value as unknown;
+    const prompts = stored(PROMPTS_KEY);
+    if (Array.isArray(prompts)) {
+      store.prompts = prompts as PromptTemplate[];
+      for (const prompt of store.prompts) {
+        const number = Number(String(prompt.id).split("-").pop());
+        if (Number.isFinite(number)) store.seq.P = Math.max(store.seq.P || 0, number);
+      }
+    }
+    const activity = stored(ACTIVITY_KEY);
+    const before = store.history || [];
+    if (Array.isArray(activity)) store.history = [...before, ...(activity as HistoryEvent[])].sort((a, b) => b.ts - a.ts).slice(0, 80);
+    g.__opsListsRead = true;
+    if (before.length) saveActivity();
+  } catch {
+    // The database did not answer. The next request reads it again.
+  }
+}
+
+function saveActivity() {
+  // Before the stored list was read, saving would replace it. readLists saves what was added until then.
+  if (!g.__opsListsRead) return;
+  void saveDurably(`settings:${ACTIVITY_KEY}`, () => put("settings", { key: ACTIVITY_KEY }, { id: ACTIVITY_KEY, key: ACTIVITY_KEY, value: store.history }));
+}
+
+async function savePrompts() {
+  await saveDurably(`settings:${PROMPTS_KEY}`, () => put("settings", { key: PROMPTS_KEY }, { id: PROMPTS_KEY, key: PROMPTS_KEY, value: store.prompts }));
+}
+
+/** An edit made on top of the defaults would replace the stored values, so it is refused until those were read. */
+function needStored(read: boolean | undefined) {
+  if (!read) throw new Error("The database does not answer. Nothing was changed; try again in a minute.");
+}
+
 /** Load stored notices once. Rows older than three days stay in the database and stay off the page. */
 async function hydrateNotifications() {
   const gate = globalThis as unknown as { __opsNotesHydrated?: boolean };
   if (gate.__opsNotesHydrated) return;
+  const { storeListOrNull } = await import("../core.js");
+  const rows = (await storeListOrNull("notifications")) as OpsNotification[] | null;
+  // No answer is not the same as no notices: the next request reads them again.
+  if (!rows || gate.__opsNotesHydrated) return;
   gate.__opsNotesHydrated = true;
-  const { storeList } = await import("../core.js");
-  const rows = (await storeList("notifications").catch(() => [])) as OpsNotification[];
   const known = new Set(store.notifications.map((note) => note.id));
   for (const row of rows) {
     // The next notice must not reuse an id that is already stored.
@@ -419,18 +475,20 @@ async function hydrateNotifications() {
 }
 
 async function persistSettings() {
-  try {
-    const value = { llm: store.llm, liveWrites: store.liveWrites, killSwitch: store.killSwitch, standards: getStandards() };
-    const existing = await find("settings", { key: "ops" });
-    if (existing[0]) await patch("settings", { key: "ops" }, { value });
-    else await insert("settings", { id: "ops", key: "ops", value });
-  } catch {
-    // Persistence is best-effort when MongoDB is down.
-  }
+  if (!g.__opsSettingsRead) return;
+  await saveDurably("settings:ops", () =>
+    put("settings", { key: "ops" }, { id: "ops", key: "ops", value: { llm: store.llm, liveWrites: store.liveWrites, killSwitch: store.killSwitch, standards: getStandards() } }),
+  );
 }
 
 function nextId(prefix: string) {
   const key = prefix in globalStore.seq ? prefix : "R";
+  const notesRead = (globalThis as unknown as { __opsNotesHydrated?: boolean }).__opsNotesHydrated;
+  if (prefix === "N" ? !notesRead : prefix === "R" && !g.__opsHydrated) {
+    // The stored ids are not known yet, so the next number may belong to a stored row. This id cannot.
+    globalStore.seq[key] = (globalStore.seq[key] || 0) + 1;
+    return `${prefix}-${Date.now().toString(36)}${globalStore.seq[key]}x`;
+  }
   let id = "";
   do {
     globalStore.seq[key] = (globalStore.seq[key] || 0) + 1;
@@ -3198,6 +3256,7 @@ export function recordHistory(event: Omit<HistoryEvent, "id" | "ts">) {
   store.history = store.history || [];
   store.history.unshift({ ...event, id: nextId("H"), ts: Date.now() });
   store.history = store.history.slice(0, 80);
+  saveActivity();
 }
 
 function notify(
@@ -3325,8 +3384,9 @@ export function listPrompts(principal: Principal) {
   return globalStore.prompts.filter((p) => p.enabled && (!p.adminOnly || principal.role === "admin"));
 }
 
-export function upsertPrompt(principal: Principal, input: Partial<PromptTemplate> & { title: string; prompt: string }) {
+export async function upsertPrompt(principal: Principal, input: Partial<PromptTemplate> & { title: string; prompt: string }) {
   if (principal.role !== "admin") throw new Error("admin only");
+  needStored(g.__opsListsRead);
   const existing = input.id ? globalStore.prompts.find((p) => p.id === input.id) : undefined;
   if (existing) {
     existing.title = input.title;
@@ -3334,6 +3394,7 @@ export function upsertPrompt(principal: Principal, input: Partial<PromptTemplate
     existing.agent = input.agent || existing.agent;
     existing.enabled = input.enabled ?? existing.enabled;
     existing.adminOnly = input.adminOnly ?? existing.adminOnly;
+    await savePrompts();
     return existing;
   }
   const created: PromptTemplate = {
@@ -3345,14 +3406,17 @@ export function upsertPrompt(principal: Principal, input: Partial<PromptTemplate
     adminOnly: input.adminOnly ?? false,
   };
   globalStore.prompts.push(created);
+  await savePrompts();
   return created;
 }
 
-export function setPromptEnabled(id: string, enabled: boolean, principal: Principal) {
+export async function setPromptEnabled(id: string, enabled: boolean, principal: Principal) {
   if (principal.role !== "admin") throw new Error("admin only");
+  needStored(g.__opsListsRead);
   const prompt = globalStore.prompts.find((p) => p.id === id);
   if (!prompt) throw new Error("missing prompt");
   prompt.enabled = enabled;
+  await savePrompts();
   return prompt;
 }
 
@@ -3393,6 +3457,7 @@ export function getLlmSettings() {
 }
 
 export async function saveStandards(input: { patchBranch?: unknown; extras?: unknown; imagePolicy?: unknown; secondAdminForProd?: unknown }) {
+  needStored(g.__opsSettingsRead);
   const saved = applyStandards(input);
   if ("error" in saved) return saved;
   await persistSettings();
@@ -3400,6 +3465,7 @@ export async function saveStandards(input: { patchBranch?: unknown; extras?: unk
 }
 
 export async function updateLlmSettings(patch: Partial<LlmSettings>) {
+  needStored(g.__opsSettingsRead);
   if (patch.mode === "hosted" || patch.mode === "api_key") globalStore.llm.mode = patch.mode;
   if (patch.hostedBaseUrlSecret) globalStore.llm.hostedBaseUrlSecret = patch.hostedBaseUrlSecret.trim();
   if (patch.hostedModelSecret) globalStore.llm.hostedModelSecret = patch.hostedModelSecret.trim();
