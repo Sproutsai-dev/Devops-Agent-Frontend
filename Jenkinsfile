@@ -44,9 +44,9 @@ pipeline {
         IMAGE_TAG        = 'latest'
         DEPLOY_ENV       = 'staging'
 
-        // App settings. Empty APP_PUBLIC_URL is filled on the server from its Tailscale address.
+        // Public console URL. Create this DNS name and point it at the staging server.
         OPS_ENV          = 'staging'
-        APP_PUBLIC_URL   = ''
+        APP_PUBLIC_URL   = 'https://devops.sproutsai.com'
         OPS_AGENT_API_URL = 'http://devops-api:8847'
         LLM_MODE         = 'hosted'
         LLM_HOSTED_BASE_URL = 'https://qwen.aiflow.net.in/v1'
@@ -59,7 +59,7 @@ pipeline {
         AZURE_KEY_VAULT_URL = 'https://sprouts-test-1.vault.azure.net/'
         AZURE_SUBSCRIPTION_ID = '72bc6024-831a-4099-be81-b2078f00dd12'
         AZURE_ACR_NAME   = 'sproutsai1'
-        AZURE_KEYFILE_PATH = '/secrets/keyfile.json'
+        AZURE_KEYFILE_PATH = '/home/azureuser/sprouts-staging-keyfile-21-03-2025.json'
         MONGO_DB         = 'ops_agent'
         JENKINS_URL      = 'https://jenkins.aiflow.net.in'
         JENKINS_USER     = 'niraj'
@@ -68,7 +68,7 @@ pipeline {
         GRAFANA_METRICS_USER = 'sandeep'
         GRAFANA_LOGS_URL = 'http://98.70.43.175:3200'
         GRAFANA_LOGS_USER = 'admin'
-        VM_PEM_DIR       = '/creds'
+        VM_PEM_DIR       = '/home/azureuser/creds'
         VM_SSH_USER      = 'azureuser'
         VM_TEST_USER     = 'azureuser'
         VM_TEST_PORT     = '22'
@@ -323,6 +323,8 @@ ssh \
      CONTAINER_PORT='$CONTAINER_PORT' \
      UI_MEMORY='$UI_MEMORY' \
      CONSOLE_BIND='$CONSOLE_BIND' \
+     VM_PEM_DIR='$VM_PEM_DIR' \
+     AZURE_KEYFILE_PATH='$AZURE_KEYFILE_PATH' \
      ENV_B64='$ENV_B64' \
      bash -s" <<'REMOTE_SCRIPT'
 
@@ -335,9 +337,14 @@ echo "======================================"
 echo "Starting Devops Agent frontend deployment"
 echo "======================================"
 
-# Logic block: mounts still come from the staging folder. Runtime env comes from Jenkins only.
-if [ ! -d "$DEPLOY_DIR/creds" ]; then
-    echo "ERROR: $DEPLOY_DIR/creds is missing."
+# Logic block: the console reads the same creds folder and keyfile the other staging pipelines use.
+if [ ! -d "$VM_PEM_DIR" ]; then
+    echo "ERROR: $VM_PEM_DIR is missing."
+    exit 1
+fi
+
+if [ ! -f "$AZURE_KEYFILE_PATH" ]; then
+    echo "ERROR: Azure keyfile is missing: $AZURE_KEYFILE_PATH"
     exit 1
 fi
 
@@ -367,14 +374,6 @@ done
 umask 077
 printf '%s' "$ENV_B64" | base64 -d > "$ENV_FILE"
 
-# Logic block: approval links use the server Tailscale address when the pipeline leaves APP_PUBLIC_URL empty.
-if ! grep -q '^APP_PUBLIC_URL=.\+' "$ENV_FILE"; then
-    PUBLIC_URL="http://$(tailscale ip -4):3847"
-    grep -v '^APP_PUBLIC_URL=' "$ENV_FILE" > "${ENV_FILE}.next"
-    printf 'APP_PUBLIC_URL=%s\n' "$PUBLIC_URL" >> "${ENV_FILE}.next"
-    mv "${ENV_FILE}.next" "$ENV_FILE"
-fi
-
 echo "Starting frontend container from Jenkins variables..."
 
 docker run -d \
@@ -388,7 +387,8 @@ docker run -d \
     -p "${CONSOLE_BIND}:${CONTAINER_PORT}:${CONTAINER_PORT}" \
     -v "$DEPLOY_DIR/Devops-Agent-Backend/config:/srv/Devops-Agent-Backend/config:ro" \
     -v "$DEPLOY_DIR/Devops-Sub-Agent:/srv/Devops-Sub-Agent:ro" \
-    -v "$DEPLOY_DIR/creds:/creds:ro" \
+    -v "$VM_PEM_DIR:$VM_PEM_DIR:ro" \
+    -v "$AZURE_KEYFILE_PATH:$AZURE_KEYFILE_PATH:ro" \
     -v /var/run/tailscale:/var/run/tailscale:ro \
     "$IMAGE"
 
