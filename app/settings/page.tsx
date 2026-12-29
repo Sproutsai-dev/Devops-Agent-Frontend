@@ -1,5 +1,6 @@
 "use client";
 
+import { secretNameProblem, secretValueProblem } from "@/lib/keyvault";
 import type { AwsStatus, LearningStats } from "@/lib/types";
 import { CLOUD_PROVIDERS, cloudProvider } from "@/lib/clouds";
 
@@ -7,6 +8,7 @@ import { Suspense, useEffect, useState, type ReactNode } from "react";
 import { useSearchParams, useRouter } from "next/navigation";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import {
   ArrowUpRight,
@@ -53,6 +55,7 @@ const TABS: { id: string; label: string; hint: string; icon: LucideIcon; admin?:
   { id: "password", label: "Change password", hint: "Sign-in password", icon: KeyRound },
   { id: "users", label: "Users", hint: "Operators and roles", icon: Users, admin: true },
   { id: "integration", label: "Integrations", hint: "Jenkins, Grafana, Azure…", icon: Plug, admin: true },
+  { id: "keyvault", label: "Key Vault", hint: "Create secrets", icon: Lock, admin: true },
   { id: "standards", label: "Standards", hint: "Release defaults", icon: Ruler, admin: true },
   { id: "control", label: "AI model", hint: "Which model answers", icon: BrainCircuit, admin: true },
   { id: "notification", label: "Notifications", hint: "Mail and in-app", icon: Bell },
@@ -125,7 +128,7 @@ function SettingsBody() {
           <nav aria-label="Settings sections" className="lg:sticky lg:top-6">
             {[
               { label: "Account", ids: ["account", "password", "notification"] },
-              { label: "Workspace", ids: ["users", "integration", "standards", "control", "email", "learning"] },
+              { label: "Workspace", ids: ["users", "integration", "keyvault", "standards", "control", "email", "learning"] },
             ].map((group) => {
               const items = tabs.filter((t) => group.ids.includes(t.id));
               if (!items.length) return null;
@@ -161,6 +164,7 @@ function SettingsBody() {
             {tab === "users" && <UsersPanel />}
             {tab === "notification" && <NotificationPrefs />}
             {tab === "integration" && <IntegrationPanel />}
+            {tab === "keyvault" && <KeyVaultPanel />}
             {tab === "standards" && <StandardsPanel />}
             {tab === "control" && <ControlPanel kill={Boolean(me?.kill_switch)} live={Boolean(me?.live_writes)} refresh={refresh} />}
             {tab === "email" && <EmailPanel />}
@@ -1209,6 +1213,171 @@ function StandardsPanel() {
           <Plus className="mr-1 h-3.5 w-3.5" /> Add a value
         </Button>
       </div>
+    </Panel>
+  );
+}
+
+/** Creates a Key Vault secret. The value is sent once, is never read back, and leaves this page when it is saved. */
+function KeyVaultPanel() {
+  const [vault, setVault] = useState("");
+  const [name, setName] = useState("");
+  const [value, setValue] = useState("");
+  const [shown, setShown] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [replacing, setReplacing] = useState(false);
+  const [result, setResult] = useState<{ ok: boolean; text: string } | null>(null);
+
+  useEffect(() => {
+    api("keyvault/secrets")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => setVault(d?.vault || ""))
+      .catch(() => undefined);
+  }, []);
+
+  const secretName = name.trim();
+  const nameProblem = secretName ? secretNameProblem(secretName) : "";
+  const valueProblem = value ? secretValueProblem(value) : "";
+  const ready = Boolean(secretName && value) && !nameProblem && !valueProblem && !busy;
+
+  async function save(replace: boolean) {
+    setBusy(true);
+    setResult(null);
+    try {
+      const res = await api("keyvault/secrets", { method: "POST", body: JSON.stringify({ name: secretName, value, replace }) });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        setReplacing(false);
+        setName("");
+        setValue("");
+        setShown(false);
+        setResult({ ok: true, text: `${data.name} is ${data.replaced ? "replaced" : "saved"} in ${data.vault}.` });
+      } else if (data.exists && !replace) {
+        setReplacing(true);
+      } else {
+        setReplacing(false);
+        setResult({ ok: false, text: data.detail || "The secret was not saved." });
+      }
+    } catch {
+      setReplacing(false);
+      setResult({ ok: false, text: "The console did not answer. Check the vault in Azure before you try again." });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function readFile(file: File | undefined) {
+    if (!file) return;
+    if (file.size > 25 * 1024) {
+      setResult({ ok: false, text: "The file is larger than 25 KB, the most Key Vault accepts." });
+      return;
+    }
+    setResult(null);
+    setValue(await file.text());
+  }
+
+  return (
+    <Panel
+      icon={Lock}
+      title="Key Vault"
+      description={
+        <>
+          Create a secret in Azure Key Vault{vault ? <> <span className="font-mono">{vault}</span></> : null}. The value cannot be read back here.
+        </>
+      }
+    >
+      <form
+        className="grid max-w-xl gap-4"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (ready) void save(false);
+        }}
+      >
+        <div className="grid gap-1.5">
+          <label htmlFor="secret-name" className={`text-xs font-medium ${MUTED}`}>
+            Name
+          </label>
+          <Input
+            id="secret-name"
+            className="h-10 rounded-[3px] font-mono"
+            value={name}
+            maxLength={127}
+            autoComplete="off"
+            spellCheck={false}
+            placeholder="partner-api-key"
+            aria-invalid={Boolean(nameProblem)}
+            aria-describedby="secret-name-help"
+            onChange={(e) => setName(e.target.value)}
+          />
+          <p id="secret-name-help" className={`text-xs ${nameProblem ? "text-destructive" : MUTED}`}>
+            {nameProblem || "Letters, digits and hyphens."}
+          </p>
+        </div>
+        <div className="grid gap-1.5">
+          <div className="flex items-center justify-between gap-3">
+            <label htmlFor="secret-value" className={`text-xs font-medium ${MUTED}`}>
+              Value
+            </label>
+            <div className="flex items-center gap-3 text-xs text-[var(--signal)]">
+              <button type="button" aria-pressed={shown} className="hover:underline" onClick={() => setShown(!shown)}>
+                {shown ? "Hide value" : "Show value"}
+              </button>
+              <label className="cursor-pointer focus-within:underline hover:underline">
+                Use a file
+                <input
+                  type="file"
+                  className="sr-only"
+                  onChange={(e) => {
+                    void readFile(e.target.files?.[0]);
+                    // The same file can be chosen again.
+                    e.target.value = "";
+                  }}
+                />
+              </label>
+            </div>
+          </div>
+          <Textarea
+            id="secret-value"
+            className={`max-h-72 min-h-24 rounded-[3px] font-mono ${shown || !value ? "" : "[-webkit-text-security:disc]"}`}
+            value={value}
+            autoComplete="off"
+            autoCorrect="off"
+            autoCapitalize="off"
+            spellCheck={false}
+            aria-invalid={Boolean(valueProblem)}
+            aria-describedby="secret-value-help"
+            onChange={(e) => setValue(e.target.value)}
+          />
+          <p id="secret-value-help" className={`text-xs ${valueProblem ? "text-destructive" : MUTED}`}>
+            {valueProblem || "Saved exactly as entered, including line breaks. Up to 25 KB."}
+          </p>
+        </div>
+        <div>
+          <Button type="submit" className={GRADIENT_BUTTON} disabled={!ready}>
+            {busy ? "Saving…" : "Save secret"}
+          </Button>
+        </div>
+        <p role="status" className={`text-sm break-words ${result?.ok === false ? "text-destructive" : INK}`}>
+          {result?.text}
+        </p>
+      </form>
+      <Dialog open={replacing} onOpenChange={(open) => !busy && setReplacing(open)}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Replace {secretName}?</DialogTitle>
+            <DialogDescription>
+              This name already exists{vault ? ` in ${vault}` : ""}. Everything that reads it gets the new value. Key Vault keeps the old value as an earlier version.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="outline" disabled={busy} onClick={() => setReplacing(false)}>
+              Cancel
+            </Button>
+            <Button className={GRADIENT_BUTTON} disabled={busy} onClick={() => void save(true)}>
+              {busy ? "Replacing…" : "Replace secret"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </Panel>
   );
 }

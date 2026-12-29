@@ -69,4 +69,13 @@ await check("the round button stops what is being worked on, and sends when noth
   assert.deepEqual(stopTarget({ sending: true }), { kind: "wait" });
 });
 
+await check("a Key Vault name and value follow Azure's rules", async () => {
+  const { secretNameProblem, secretValueProblem } = await import("../lib/keyvault.ts");
+  for (const name of ["partner-api-key", "A1", "x".repeat(127)]) assert.equal(secretNameProblem(name), "");
+  for (const name of ["a_b", "a.b", "a b", "x".repeat(128)]) assert.match(secretNameProblem(name), /letters, digits and hyphens/);
+  assert.equal(secretValueProblem("line\nline\n"), "");
+  assert.notEqual(secretValueProblem("  "), "");
+  assert.notEqual(secretValueProblem("é".repeat(12_801)), "");
+});
+
 console.log(`${n} passed`);
