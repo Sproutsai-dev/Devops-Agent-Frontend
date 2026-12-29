@@ -50,7 +50,7 @@ export default function HealthPage() {
   const [focus, setFocus] = useState("");
   const router = useRouter();
   const turn = useActiveTurn();
-  const { stage, servers, entries, setStage } = useStage();
+  const { stage, servers, entries, problems, setStage } = useStage();
   const current = entries.find((entry) => entry.id === stage);
   const noMetrics = Boolean(current && !current.metrics);
   const labelFor = (id: string) => entries.find((entry) => entry.id === id)?.label || displayServerName(id);
@@ -160,6 +160,8 @@ export default function HealthPage() {
         <div className="paper absolute right-0 z-30 mt-2 max-h-[28rem] w-72 overflow-auto border border-[var(--ink)] p-1 ">
           {(entries.length ? entries : servers.map((id) => ({ id, label: displayServerName(id), aliases: [] as string[], group: "Servers", metrics: true }))).map((entry, index, list) => {
             const selected = entry.id === stage;
+            const problem = problems.find((item) => item.id === entry.id);
+            const trouble = problem ? [problem.down ? `${problem.down} down` : "", problem.degraded ? `${problem.degraded} degraded` : ""].filter(Boolean).join(" · ") : "";
             const header = index === 0 || list[index - 1].group !== entry.group;
             return (
               <div key={entry.id.toLowerCase()}>
@@ -178,6 +180,12 @@ export default function HealthPage() {
                     <span className="block truncate">{entry.label}</span>
                     {entry.aliases.length ? <span className={`block truncate text-[11px] font-normal ${MUTED}`}>{entry.aliases.join(" · ")}</span> : null}
                   </span>
+                  {trouble ? (
+                    <span className="flex shrink-0 items-center gap-1.5 text-[11px] font-normal text-[var(--bad)]">
+                      {trouble}
+                      <span className="h-1.5 w-1.5 rounded-full bg-[var(--bad)]" aria-hidden />
+                    </span>
+                  ) : null}
                   {!entry.metrics ? <span className={`shrink-0 text-[11px] italic ${MUTED}`}>no metrics</span> : null}
                   {selected ? <Check className="h-4 w-4 shrink-0" /> : null}
                 </button>
