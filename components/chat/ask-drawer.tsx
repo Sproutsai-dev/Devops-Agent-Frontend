@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { PromptBox } from "@/components/chat/prompt-box";
-import type { PromptTemplate } from "@/lib/engine/runtime";
+import type { PromptTemplate } from "@/lib/types";
 import { useMe } from "@/lib/me-context";
 import { api } from "@/lib/core";
 

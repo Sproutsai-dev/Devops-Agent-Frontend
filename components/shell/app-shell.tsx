@@ -58,6 +58,8 @@ function ShellFrame({ children }: { children: ReactNode }) {
     void api("me", { cache: "no-store" })
       .then(async (res) => {
         if (gone) return;
+        // Only a 401 means signed out. A backend that restarts must not close the page of a signed-in person.
+        if (!res.ok && res.status !== 401) return setSignedIn((before) => before ?? false);
         const data = res.ok ? ((await res.json()) as { session?: boolean }) : {};
         if (!data.session) window.localStorage.removeItem("ops-login");
         setSignedIn(Boolean(data.session));

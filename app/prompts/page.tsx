@@ -6,7 +6,7 @@ import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { Switch } from "@/components/ui/switch";
 import { useMe } from "@/lib/me-context";
-import type { PromptTemplate } from "@/lib/engine/runtime";
+import type { PromptTemplate } from "@/lib/types";
 import { api } from "@/lib/core";
 
 export default function PromptsPage() {

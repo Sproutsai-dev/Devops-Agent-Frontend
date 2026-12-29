@@ -26,7 +26,7 @@ pipeline {
         DOCKERFILE       = 'Dockerfile'
         ACR_LOGIN_SERVER = 'sproutsai1.azurecr.io'
 
-        // Container on the staging server. Env comes only from this pipeline.
+        // Container on the staging server.
         CONTAINER_NAME   = 'devops-ui'
         COMPOSE_SERVICE  = 'devops-ui'
         COMPOSE_CONTAINER = 'sprouts-ops-devops-ui-1'
@@ -34,7 +34,7 @@ pipeline {
         DOCKER_NETWORK   = 'devops-agent'
         HEALTH_URL       = 'http://127.0.0.1:3847/'
         CONTAINER_PORT   = '3847'
-        UI_MEMORY        = '3g'
+        UI_MEMORY        = '1g'
 
         // Same staging host and key path as the existing sprouts backend pipeline.
         SSH_KEY          = '/home/azureuser/test-app-server.pem'
@@ -44,41 +44,9 @@ pipeline {
         IMAGE_TAG        = 'latest'
         DEPLOY_ENV       = 'staging'
 
-        // Public console URL. Create this DNS name and point it at the staging server.
-        OPS_ENV          = 'staging'
-        APP_PUBLIC_URL   = 'https://devops.sproutsai.com'
+        // The only setting of the frontend: where the backend is, inside the Docker network of the server.
+        // Passwords, tokens and service addresses belong in the backend pipeline. People sign in there and get a JWT.
         OPS_AGENT_API_URL = 'http://devops-api:8847'
-        LLM_MODE         = 'hosted'
-        LLM_HOSTED_BASE_URL = 'https://qwen.aiflow.net.in/v1'
-        LLM_HOSTED_MODEL = '/models/model'
-        LLM_HOSTED_CHAT_URL = 'https://qwen2.aiflow.net.in/v1/chat/completions'
-        LLM_BEDROCK_MODEL = 'global.anthropic.claude-opus-4-6-v1'
-        LLM_BEDROCK_REGION = 'ap-southeast-2'
-        LLM_ALLOW_FALLBACK = ''
-        AZURE_TENANT_ID  = '9754dbc1-0544-466a-b2a9-1c2b49a55a67'
-        AZURE_KEY_VAULT_URL = 'https://sprouts-test-1.vault.azure.net/'
-        AZURE_SUBSCRIPTION_ID = '72bc6024-831a-4099-be81-b2078f00dd12'
-        AZURE_ACR_NAME   = 'sproutsai1'
-        AZURE_KEYFILE_PATH = '/home/azureuser/sprouts-staging-keyfile-21-03-2025.json'
-        MONGO_DB         = 'ops_agent'
-        JENKINS_URL      = 'https://jenkins.aiflow.net.in'
-        JENKINS_USER     = 'niraj'
-        PROMETHEUS_URL   = 'https://prometheus.aiflow.net.in'
-        GRAFANA_METRICS_URL = 'https://grafana-metrics.aiflow.net.in'
-        GRAFANA_METRICS_USER = 'sandeep'
-        GRAFANA_LOGS_URL = 'http://98.70.43.175:3200'
-        GRAFANA_LOGS_USER = 'admin'
-        VM_PEM_DIR       = '/home/azureuser/creds'
-        VM_SSH_USER      = 'azureuser'
-        VM_TEST_USER     = 'azureuser'
-        VM_TEST_PORT     = '22'
-        VM_HOST_SPROUTS_TEST_APP = 'host.docker.internal'
-        TEAM_ALERT_EMAIL = 'dev@sproutsai.dev'
-        RELEASE_MONITOR_SECONDS = '120'
-        FIX_AGENT_URL    = ''
-        FIX_AGENT_TOKEN  = ''
-        DECIDE_MODE      = 'on'
-        FOLLOWUP_MODE    = 'auto'
         CONSOLE_BIND     = '127.0.0.1'
     }
 
@@ -255,55 +223,16 @@ echo "Image pulled successfully."
 
         // ==================================================
         // 5. RUN FRONTEND CONTAINER
-        // Every runtime variable is defined in this Jenkinsfile.
-        // Secrets are bound here from Jenkins credentials and sent to the container.
-        // The server .env files are not read.
+        // It gets the address of the backend and nothing else.
         // ==================================================
 
         stage('Run Frontend Container') {
 
             steps {
 
-                withCredentials([
-                    string(credentialsId: 'AZURE_CLIENT_ID', variable: 'AZURE_CLIENT_ID'),
-                    string(credentialsId: 'AZURE_CLIENT_SECRET', variable: 'AZURE_CLIENT_SECRET'),
-                    string(credentialsId: 'GITHUB_TOKEN', variable: 'GITHUB_TOKEN'),
-                    string(credentialsId: 'AWS_BEARER_TOKEN_BEDROCK', variable: 'AWS_BEARER_TOKEN_BEDROCK'),
-                    string(credentialsId: 'JENKINS_ADMIN_TOKEN', variable: 'JENKINS_ADMIN_TOKEN'),
-                    string(credentialsId: 'JENKINS_PASSWORD', variable: 'JENKINS_PASSWORD'),
-                    string(credentialsId: 'GRAFANA_METRICS_PASSWORD', variable: 'GRAFANA_METRICS_PASSWORD'),
-                    string(credentialsId: 'GRAFANA_LOGS_PASSWORD', variable: 'GRAFANA_LOGS_PASSWORD'),
-                    string(credentialsId: 'WINDOWS_SSH_PASSWORD', variable: 'WINDOWS_SSH_PASSWORD'),
-                    string(credentialsId: 'OPS_INTERNAL_TOKEN', variable: 'OPS_INTERNAL_TOKEN'),
-                    string(credentialsId: 'OPS_JWT_SECRET', variable: 'OPS_JWT_SECRET')
-                ]) {
-
-                    sh '''#!/bin/bash
+                sh '''#!/bin/bash
 set -euo pipefail
 set +x
-
-# Logic block: pack every frontend variable from this pipeline into one payload.
-ENV_B64=$(python3 - <<'PY'
-import base64
-import os
-
-keys = [
-    "OPS_ENV", "APP_PUBLIC_URL", "OPS_AGENT_API_URL", "LLM_MODE", "LLM_HOSTED_BASE_URL",
-    "LLM_HOSTED_MODEL", "LLM_HOSTED_CHAT_URL", "LLM_BEDROCK_MODEL", "LLM_BEDROCK_REGION",
-    "LLM_ALLOW_FALLBACK", "AZURE_CLIENT_ID", "AZURE_CLIENT_SECRET", "AZURE_TENANT_ID",
-    "AZURE_KEY_VAULT_URL", "AZURE_SUBSCRIPTION_ID", "AZURE_ACR_NAME", "AZURE_KEYFILE_PATH",
-    "MONGO_DB", "JENKINS_URL", "JENKINS_USER", "JENKINS_ADMIN_TOKEN", "JENKINS_PASSWORD",
-    "PROMETHEUS_URL", "GRAFANA_METRICS_URL", "GRAFANA_METRICS_USER", "GRAFANA_METRICS_PASSWORD",
-    "GRAFANA_LOGS_URL", "GRAFANA_LOGS_USER", "GRAFANA_LOGS_PASSWORD", "GITHUB_TOKEN",
-    "AWS_BEARER_TOKEN_BEDROCK", "VM_PEM_DIR", "VM_SSH_USER", "VM_TEST_USER", "VM_TEST_PORT",
-    "VM_HOST_SPROUTS_TEST_APP", "WINDOWS_SSH_PASSWORD", "OPS_INTERNAL_TOKEN", "OPS_JWT_SECRET",
-    "TEAM_ALERT_EMAIL", "RELEASE_MONITOR_SECONDS", "FIX_AGENT_URL", "FIX_AGENT_TOKEN",
-    "DECIDE_MODE", "FOLLOWUP_MODE",
-]
-lines = [f"{key}={os.environ.get(key, '')}" for key in keys]
-print(base64.b64encode("\n".join(lines).encode()).decode())
-PY
-)
 
 ssh \
     -i "$SSH_KEY" \
@@ -323,30 +252,16 @@ ssh \
      CONTAINER_PORT='$CONTAINER_PORT' \
      UI_MEMORY='$UI_MEMORY' \
      CONSOLE_BIND='$CONSOLE_BIND' \
-     VM_PEM_DIR='$VM_PEM_DIR' \
-     AZURE_KEYFILE_PATH='$AZURE_KEYFILE_PATH' \
-     ENV_B64='$ENV_B64' \
+     OPS_AGENT_API_URL='$OPS_AGENT_API_URL' \
      bash -s" <<'REMOTE_SCRIPT'
 
 set -euo pipefail
 
 IMAGE="$ACR_LOGIN_SERVER/$IMAGE_NAME:$IMAGE_TAG"
-ENV_FILE="/tmp/${CONTAINER_NAME}.env"
 
 echo "======================================"
 echo "Starting Devops Agent frontend deployment"
 echo "======================================"
-
-# Logic block: the console reads the same creds folder and keyfile the other staging pipelines use.
-if [ ! -d "$VM_PEM_DIR" ]; then
-    echo "ERROR: $VM_PEM_DIR is missing."
-    exit 1
-fi
-
-if [ ! -f "$AZURE_KEYFILE_PATH" ]; then
-    echo "ERROR: Azure keyfile is missing: $AZURE_KEYFILE_PATH"
-    exit 1
-fi
 
 if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
     echo "ERROR: Frontend image is not available."
@@ -371,10 +286,7 @@ for api in devops-api sprouts-ops-devops-api-1; do
     fi
 done
 
-umask 077
-printf '%s' "$ENV_B64" | base64 -d > "$ENV_FILE"
-
-echo "Starting frontend container from Jenkins variables..."
+echo "Starting frontend container ..."
 
 docker run -d \
     --name "$CONTAINER_NAME" \
@@ -382,17 +294,10 @@ docker run -d \
     --network-alias devops-ui \
     --restart unless-stopped \
     --memory "$UI_MEMORY" \
-    --env-file "$ENV_FILE" \
-    --add-host=host.docker.internal:host-gateway \
+    --init \
+    -e OPS_AGENT_API_URL="$OPS_AGENT_API_URL" \
     -p "${CONSOLE_BIND}:${CONTAINER_PORT}:${CONTAINER_PORT}" \
-    -v "$DEPLOY_DIR/Devops-Agent-Backend/config:/srv/Devops-Agent-Backend/config:ro" \
-    -v "$DEPLOY_DIR/Devops-Sub-Agent:/srv/Devops-Sub-Agent:ro" \
-    -v "$VM_PEM_DIR:$VM_PEM_DIR:ro" \
-    -v "$AZURE_KEYFILE_PATH:$AZURE_KEYFILE_PATH:ro" \
-    -v /var/run/tailscale:/var/run/tailscale:ro \
     "$IMAGE"
-
-rm -f "$ENV_FILE" "${ENV_FILE}.next"
 
 echo "Verifying frontend health at $HEALTH_URL ..."
 
@@ -421,7 +326,6 @@ REMOTE_SCRIPT
 
 echo "Frontend deployment command completed."
 '''
-                }
             }
         }
     }

@@ -4,7 +4,7 @@ import { useState } from "react";
 import { useRouter } from "next/navigation";
 import { Textarea } from "@/components/ui/textarea";
 import { Button } from "@/components/ui/button";
-import type { PromptTemplate } from "@/lib/engine/runtime";
+import type { PromptTemplate } from "@/lib/types";
 import { toast } from "sonner";
 import { TurnPanel } from "@/components/chat/live-panel";
 import { sendTurn, useActiveTurn } from "@/lib/turn-client";

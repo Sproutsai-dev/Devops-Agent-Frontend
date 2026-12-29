@@ -1,6 +1,6 @@
 "use client";
 
-import type { AwsStatus, LearningStats } from "@/lib/decide";
+import type { AwsStatus, LearningStats } from "@/lib/types";
 import { CLOUD_PROVIDERS, cloudProvider } from "@/lib/clouds";
 
 import { Suspense, useEffect, useState, type ReactNode } from "react";
@@ -40,7 +40,7 @@ import {
 import { Card, EmptyState, INK, MOTION, MUTED, Monogram, Pill, type PillTone } from "@/components/ui/page-kit";
 import { useMe } from "@/lib/me-context";
 import { toast } from "sonner";
-import type { LlmSettings } from "@/lib/llm/hosted";
+import type { LlmSettings } from "@/lib/types";
 import { SproutsBars } from "@/components/sprouts/bars";
 import { api } from "@/lib/core";
 

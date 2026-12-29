@@ -1,6 +1,6 @@
 "use client";
 
-import type { AwsInventory } from "@/lib/decide";
+import type { AwsInventory } from "@/lib/types";
 
 import { createElement, useEffect, useMemo, useState } from "react";
 import { Cpu, Database, Laptop, Search, Server } from "lucide-react";

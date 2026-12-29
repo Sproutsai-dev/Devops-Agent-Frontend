@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        node: [20, 22]
+        node: [22]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -27,8 +27,9 @@ jobs:
         run: npx tsc --noEmit
       - name: Lint
         run: npx eslint .
+      - name: Test
+        run: npm test
       - name: Build
-        # next build only: `npm run build` also runs scripts/migrate.mjs, which needs a database.
         env:
           NEXT_TELEMETRY_DISABLED: "1"
         run: npx next build

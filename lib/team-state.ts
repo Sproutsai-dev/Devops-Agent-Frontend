@@ -1,4 +1,4 @@
-import type { AgentName, TeamLine } from "./decide";
+import type { AgentName, TeamLine } from "./types";
 
 const WAITING: Record<string, string> = { awaiting_approval: "waiting for an admin", needs_review: "waiting for your review", watching: "watching the deploy" };
 const WORKING = new Set(["running", "stopping"]);

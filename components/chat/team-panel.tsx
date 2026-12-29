@@ -2,7 +2,7 @@
 
 import { Fragment } from "react";
 import { Check, CircleDashed, Hammer, ListChecks, Loader2, Minus, Search, ShieldCheck, UserRound, X } from "lucide-react";
-import type { AgentName, TeamLine } from "@/lib/decide";
+import type { AgentName, TeamLine } from "@/lib/types";
 import { teamState } from "@/lib/team-state";
 
 export type TeamWork = {
