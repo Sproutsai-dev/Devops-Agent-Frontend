@@ -32,6 +32,9 @@ type Inventory = {
   storage: Resource[];
   machines: Resource[];
   other: number;
+  types?: { type: string; items: Resource[] }[];
+  /** The server's login cannot read the whole subscription, so an empty list may only be a hidden one. */
+  partial?: boolean;
 };
 type Machine = {
   name: string;
@@ -204,6 +207,8 @@ export default function FleetPage() {
 
   // A list that could not be read is not an empty one: no count is shown for it.
   const azureUnread = azureLoaded && !azure?.connected;
+  const azureHidden = (items?: Resource[]) =>
+    azureUnread || Boolean(azure?.partial && !items?.length);
   const [active, setActive] = useState("");
   const vmsRunning = fleet.filter((m) =>
     /running/i.test(m.azure?.power || ""),
@@ -222,10 +227,14 @@ export default function FleetPage() {
           <StatRow>
             <StatTile
               label="Azure VMs"
-              value={azureUnread ? "–" : (azure?.machines?.length ?? 0)}
+              value={
+                azureHidden(azure?.machines)
+                  ? "–"
+                  : (azure?.machines?.length ?? 0)
+              }
               hint={
-                azureUnread
-                  ? "not readable"
+                azureHidden(azure?.machines)
+                  ? "no permission to read"
                   : `${vmsRunning} running${azure?.subscription ? ` · ${azure.subscription}` : ""}`
               }
               loading={!azureLoaded}
@@ -413,26 +422,34 @@ export default function FleetPage() {
             label="Key vaults"
             items={azure?.vaults || []}
             loading={!azureLoaded}
-            unread={azureUnread}
+            unread={azureHidden(azure?.vaults)}
           />
           <ResourceIndex
             label="Registries"
             items={azure?.registries || []}
             loading={!azureLoaded}
-            unread={azureUnread}
+            unread={azureHidden(azure?.registries)}
           />
           <ResourceIndex
             label="Storage"
             items={azure?.storage || []}
             loading={!azureLoaded}
-            unread={azureUnread}
+            unread={azureHidden(azure?.storage)}
           />
           <ResourceIndex
             label="Virtual machines"
             items={azure?.machines || []}
             loading={!azureLoaded}
-            unread={azureUnread}
+            unread={azureHidden(azure?.machines)}
           />
+          {(azure?.types || []).map(({ type, items }) => (
+            <ResourceIndex
+              key={type}
+              label={azureLabel(type)}
+              items={items}
+              loading={!azureLoaded}
+            />
+          ))}
         </div>
       </section>
 
@@ -644,7 +661,7 @@ function ResourceIndex({
           </li>
         ) : items.length === 0 ? (
           <li className="italic">
-            {unread ? "Could not be read" : "None visible"}
+            {unread ? "No permission to read" : "None visible"}
           </li>
         ) : (
           shown.map((item) => (
@@ -683,6 +700,51 @@ const AWS_LABEL: Record<string, string> = {
   "sns.list_topics": "SNS topics",
   "elasticache.describe_cache_clusters": "ElastiCache",
 };
+
+const AZURE_LABEL: Record<string, string> = {
+  "microsoft.compute/disks": "Disks",
+  "microsoft.compute/snapshots": "Disk snapshots",
+  "microsoft.compute/images": "VM images",
+  "microsoft.compute/sshpublickeys": "SSH keys",
+  "microsoft.compute/virtualmachines/extensions": "VM extensions",
+  "microsoft.compute/virtualmachinescalesets": "VM scale sets",
+  "microsoft.network/virtualnetworks": "Virtual networks",
+  "microsoft.network/networkinterfaces": "Network interfaces",
+  "microsoft.network/networksecuritygroups": "Network security groups",
+  "microsoft.network/publicipaddresses": "Public IP addresses",
+  "microsoft.network/loadbalancers": "Load balancers",
+  "microsoft.network/applicationgateways": "Application gateways",
+  "microsoft.network/dnszones": "DNS zones",
+  "microsoft.network/privatednszones": "Private DNS zones",
+  "microsoft.network/networkwatchers": "Network watchers",
+  "microsoft.containerservice/managedclusters": "Kubernetes clusters",
+  "microsoft.app/containerapps": "Container apps",
+  "microsoft.web/sites": "Web and function apps",
+  "microsoft.web/serverfarms": "App Service plans",
+  "microsoft.servicebus/namespaces": "Service Bus",
+  "microsoft.eventhub/namespaces": "Event Hubs",
+  "microsoft.documentdb/databaseaccounts": "Cosmos DB",
+  "microsoft.documentdb/mongoclusters": "Cosmos DB for MongoDB",
+  "microsoft.dbforpostgresql/flexibleservers": "PostgreSQL servers",
+  "microsoft.dbformysql/flexibleservers": "MySQL servers",
+  "microsoft.sql/servers": "SQL servers",
+  "microsoft.sql/servers/databases": "SQL databases",
+  "microsoft.cache/redis": "Redis caches",
+  "microsoft.cognitiveservices/accounts": "Azure AI services",
+  "microsoft.search/searchservices": "AI Search",
+  "microsoft.machinelearningservices/workspaces": "Machine learning workspaces",
+  "microsoft.operationalinsights/workspaces": "Log Analytics workspaces",
+  "microsoft.insights/components": "Application Insights",
+  "microsoft.insights/actiongroups": "Alert action groups",
+  "microsoft.insights/metricalerts": "Metric alerts",
+  "microsoft.managedidentity/userassignedidentities": "Managed identities",
+  "microsoft.recoveryservices/vaults": "Recovery vaults",
+};
+
+/** A type without a label is shown by Azure's own name, without the "microsoft." in front. */
+function azureLabel(type: string) {
+  return AZURE_LABEL[type] || type.replace(/^microsoft\./, "");
+}
 
 type Lamp = "ok" | "warn" | "off";
 function lampOf(machine: FleetMachine, running: boolean): Lamp {
