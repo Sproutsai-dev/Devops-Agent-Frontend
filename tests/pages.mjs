@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 const { runProgress, terminalLines } = await import("../lib/run-progress.ts");
 const { mayShowIdeas } = await import("../lib/where-next.ts");
 const { teamState } = await import("../lib/team-state.ts");
+const { answerMarkdown, chatMarkdown } = await import("../lib/chat-text.ts");
 let n = 0;
 const check = async (name, fn) => { await fn(); n += 1; console.log(`ok   ${name}`); };
 
@@ -39,6 +40,20 @@ await check("who works now follows the last line", async () => {
   assert.deepEqual(teamState("running", [line("review", "approve")]).working, []);
   assert.equal(teamState("awaiting_approval", [line("review", "approve")]).waiting, "waiting for an admin");
   assert.equal(teamState("fixed", [line("review", "approve")]).over, true);
+});
+
+await check("copy gives the answer with its report, and the whole chat in order", () => {
+  const run = { run_id: "R-1", workflow: "investigate", state: "succeeded", prompt: "is it up?", report: "x", services: ["api"], plan: { steps: [{ tool: "obs.service_health", tier: "T0", status: "succeeded", summary: "api is healthy.<!--report:cost_review {}-->" }] } };
+  const asked = { role: "user", content: "is it up?\n\nAttached: a.log", payload: null };
+  const answer = { role: "assistant", content: "**Yes.**", payload: { run_id: "R-1" } };
+  const copied = answerMarkdown(answer, run);
+  assert.match(copied, /^\*\*Yes\.\*\*\n\n[\s\S]*### 1\. Check whether api is up right now\n\napi is healthy\./);
+  assert.doesNotMatch(copied, /<!--/);
+  assert.equal(answerMarkdown(answer, { ...run, state: "running" }), "**Yes.**");
+  assert.equal(answerMarkdown({ ...answer, content: "Run R-1\nSteps\n- a" }, run).startsWith("You asked"), true);
+  assert.equal(answerMarkdown({ ...answer, content: "You asked: “is it up?”." }, run).split("You asked").length, 2);
+  assert.equal(answerMarkdown({ ...answer, content: "" }, { ...run, workflow: "ssh", report: "up 3 days" }), "up 3 days");
+  assert.equal(chatMarkdown("Up?", [asked, { ...answer, payload: null }], {}), "# Up?\n\n**You:**\n\nis it up?\n\n**SproutsAI:**\n\n**Yes.**");
 });
 
 console.log(`${n} passed`);

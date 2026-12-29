@@ -48,7 +48,8 @@ export function LoginCard({ onDone }: { onDone?: () => void }) {
     }
     window.localStorage.setItem("ops-login", JSON.stringify({ name: data.operator.name, email: data.operator.email }));
     onDone?.();
-    router.push("/");
+    // Someone who opened a link, such as a shared chat, gets that page after signing in.
+    if (window.location.pathname === "/login") router.push("/");
   }
 
   return (

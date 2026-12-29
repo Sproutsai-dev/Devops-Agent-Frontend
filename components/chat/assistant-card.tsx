@@ -4,7 +4,7 @@ import { PlanCard } from "@/components/cards/plan-card";
 import { ChoiceCard } from "@/components/chat/choice-card";
 import { AskCard, sendMoreContext } from "@/components/chat/ask-card";
 import { AnswerFeedback } from "@/components/chat/answer-feedback";
-import { isMachineDump, parseApiFinding, settledText, stripRichMarker } from "@/lib/report-text";
+import { shownAnswer } from "@/lib/chat-text";
 import { Markdown } from "@/components/chat/markdown";
 import { CodeBlock } from "@/components/chat/code-block";
 import { consumerUseChip, stepTitle, workflowTitle } from "@/lib/labels";
@@ -88,7 +88,7 @@ export function AssistantCard({
   const conversational = (workflow === "reply" || workflow === "ssh" || !steps.length) && !shellWrite;
   const state = String(run?.state || payload?.state || "");
   const onlyHold = steps.length > 0 && steps.every((step) => step.tool === "plan.hold");
-  const finding = parseApiFinding(content);
+  const shown = shownAnswer(content, state);
   // Release plan is only a deploy. A health check is an investigation. Every other plan is an execution.
   const planTitle = /^(staging|patch_release|full_production_release|individual_prod_deploy|single_service_release|production_deploy|full_release)$/.test(workflow)
     ? "Release plan"
@@ -115,15 +115,13 @@ export function AssistantCard({
         {planTitle}
       </p>
       )}
-      {isMachineDump(content) || finding ? (
+      {shown.plain ? (
         <p className={`${conversational ? "" : "mb-3"} text-[15px] leading-7 whitespace-pre-wrap text-[var(--ink)]`}>
-          {finding
-            ? `The most repeated API is ${finding.top.method} ${finding.top.path}. The report below lists it with the others.`
-            : "I checked this request. The investigation report below explains each step in plain language."}
+          {shown.text}
         </p>
       ) : (
         // Every written answer goes through one markdown renderer: tables, steps, callouts and code read as a document.
-        <Markdown text={settledText(stripRichMarker(content), state)} className={conversational ? "" : "mb-3"} />
+        <Markdown text={shown.text} className={conversational ? "" : "mb-3"} />
       )}
       {!conversational && (
       <div className="mb-2 flex items-start justify-between gap-2">

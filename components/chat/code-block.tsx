@@ -2,6 +2,7 @@
 
 import { useMemo, useState } from "react";
 import { Check, Copy } from "lucide-react";
+import { copyText } from "@/lib/copy";
 import { diffRows, highlight, type Token } from "@/lib/highlight";
 
 const TONE: Record<Token["kind"], string> = {
@@ -21,10 +22,11 @@ export function CopyButton({ text, label = "Copy" }: { text: string; label?: str
       type="button"
       className="inline-flex shrink-0 items-center gap-1 text-[11px] text-[#bdb399] hover:text-[#f4edda]"
       onClick={() => {
-        void navigator.clipboard.writeText(text).then(() => {
+        void copyText(text).then((done) => {
+          if (!done) return;
           setCopied(true);
           setTimeout(() => setCopied(false), 1500);
-        }, () => undefined);
+        });
       }}
     >
       {copied ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}

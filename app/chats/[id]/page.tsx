@@ -11,18 +11,19 @@ import { SproutsBars } from "@/components/sprouts/bars";
 import { InvestigationTrace } from "@/components/chat/investigation-trace";
 import { TeamPanel, type TeamWork } from "@/components/chat/team-panel";
 import { ServiceReport } from "@/components/chat/service-report";
-import { StepBlocks } from "@/components/chat/step-blocks";
 import { TurnPanel } from "@/components/chat/live-panel";
-import { RichReportCard, parseRichReport } from "@/components/chat/rich-report";
-import { Markdown } from "@/components/chat/markdown";
+import { reportFor } from "@/components/chat/run-report";
+import { CopyAction } from "@/components/chat/copy-action";
+import { ShareChat } from "@/components/chat/share-dialog";
 import { AssistantMark, suggestedPrompts } from "@/components/ui/page-kit";
 import { mayShowIdeas } from "@/lib/where-next";
 import { useLiveSuggestions } from "@/lib/use-suggestions";
 import { api } from "@/lib/core";
 import { sendTurn, useActiveTurn } from "@/lib/turn-client";
-import { investigationWriteup, parseRunningServices, plainSignInReport, writeupFromStored, type Writeup } from "@/lib/report-text";
+import { parseRunningServices } from "@/lib/report-text";
+import { answerMarkdown, chatMarkdown, questionText, replyText } from "@/lib/chat-text";
 
-type Chat = { id: string; title: string; project_id: string; report: string | null; run_id: string | null; owner_id: string };
+type Chat = { id: string; title: string; project_id: string; report: string | null; run_id: string | null; owner_id: string; share_token?: string | null; share_upto?: string | null };
 type Msg = { id: string; role: "user" | "assistant"; content: string; payload: Record<string, unknown> | null };
 type Run = {
   run_id: string;
@@ -43,78 +44,6 @@ type Run = {
   /** A fix, goal or investigation: what the agent team did so far. */
   remediation?: TeamWork;
 };
-
-function reportFor(run: Run) {
-  if (run.state === "awaiting_approval" || run.state === "running" || run.state === "aborting" || run.state === "awaiting_review") return null;
-  if (run.workflow === "reply" || run.workflow === "ssh" || !run.report) return null;
-  // A monitored release, and a failed Jenkins build, have a finished report. It is shown as written.
-  if (run.release?.phase === "done" || (run.state === "failed" && run.plan?.steps.some((step) => step.diagnosis))) {
-    return (
-      <article className="border-t border-[var(--ink)] pt-4 text-sm">
-        <p className="smallcaps mb-2">{run.release ? "Release report" : "Deploy report"}</p>
-        <Markdown text={run.report} />
-      </article>
-    );
-  }
-  const question = run.prompt.split("\nAttached file:")[0];
-  // A cost review or inventory step gets its own card. Any other step stays in the plain report.
-  const steps = (run.plan?.steps || []).filter((step) => step.status && step.status !== "skipped");
-  const rich = steps.map((step) => (step.status === "succeeded" ? parseRichReport(step.summary) : null));
-  const plain = steps.filter((_, index) => !rich[index]);
-  const cards = rich.filter((item): item is NonNullable<typeof item> => Boolean(item));
-  // This card belongs to this run only. A later question has its own run.
-  const fromRun = !cards.length
-    ? run.plan?.steps?.length
-      ? investigationWriteup({
-          service: run.services?.[0] || "the service",
-          prompt: question,
-          steps: run.plan.steps.map((step) => ({ tool: step.tool, status: step.status, summary: step.summary, args: step.args })),
-        })
-      : writeupFromStored(run.report, run.services?.[0] || "the service", run.prompt)
-    : plain.length
-      ? investigationWriteup({
-          service: run.services?.[0] || "the service",
-          prompt: question,
-          steps: plain.map((step) => ({ tool: step.tool, status: step.status, summary: step.summary, args: step.args })),
-        })
-      : null;
-  return (
-    <>
-      {cards.map((report, index) => (
-        <RichReportCard key={`${run.run_id}-${index}`} report={report} question={question} />
-      ))}
-      {fromRun || !cards.length ? <ReportCard writeup={fromRun} fallback={run.report} changed={Boolean(run.plan?.steps.some((step) => step.tier !== "T0"))} /> : null}
-    </>
-  );
-}
-
-function ReportCard({ writeup, fallback, changed = false }: { writeup: Writeup | null; fallback: string | null; changed?: boolean }) {
-  if (!writeup) {
-    return (
-      <article className="border-t border-[var(--ink)] pt-4 text-sm">
-        <p className="smallcaps mb-2">Investigation report</p>
-        <Markdown text={fallback || ""} />
-      </article>
-    );
-  }
-  return (
-    <article className="border-t border-[var(--ink)] pt-4 text-[14.5px] text-[var(--ink)]">
-      <p className="smallcaps mb-2">{changed ? "Change report" : "Investigation report"}</p>
-      <p className="mb-4 leading-6">{writeup.lead}</p>
-      <ol className="space-y-4">
-        {writeup.steps.map((step, index) => (
-          <li key={`${index}-${step.title}`} className="leading-6">
-            <p className="font-medium">
-              {index + 1}. {step.title}
-            </p>
-            <StepBlocks blocks={step.blocks} />
-          </li>
-        ))}
-      </ol>
-      <p className="display mt-4 border-t border-[var(--rule)] pt-3 text-[1.05rem] leading-7 italic">{writeup.conclusion}</p>
-    </article>
-  );
-}
 
 /** The terminal of a run that is over: the same record as while it ran, read when it is opened. */
 function FinishedTrace({ run }: { run: Run }) {
@@ -301,28 +230,34 @@ export default function ChatPage() {
         )}
         {chat && (
           <>
+            <div className="flex items-center gap-4 border-b border-[var(--rule)] px-6 py-2">
+              <h1 className="min-w-0 flex-1 truncate text-[13px] text-[var(--quiet)]" title={chat.title}>{chat.title}</h1>
+              {messages.length ? (
+                <>
+                  <CopyAction text={() => chatMarkdown(chat.title, messages, runs)} label="Copy chat" title="Copy the whole chat" />
+                  <ShareChat
+                    chatId={chat.id}
+                    share={chat.share_token ? { token: chat.share_token, upto: chat.share_upto || "" } : null}
+                    lastMessageId={messages[messages.length - 1].id}
+                    onChange={(share) => setChat((current) => (current ? { ...current, share_token: share?.token || null, share_upto: share?.upto || null } : current))}
+                  />
+                </>
+              ) : null}
+            </div>
             <div ref={thread} className="paper flex-1 overflow-auto px-6 py-10">
               <div className="mx-auto max-w-3xl space-y-6">
                 {messages.map((m) => {
                   const lastAssistantId = [...messages].reverse().find((item) => item.role !== "user")?.id;
                   const own = runs[String(m.payload?.run_id || "")];
                   const ssh = own?.workflow === "ssh" || m.payload?.workflow === "ssh";
-                  const commandText = own?.plan?.steps?.map((step) => step.command).filter(Boolean).join("\n") || "";
-                  const containerList = commandText.split("\n").some((line) => /^docker ps\b/.test(line.trim())) && !/\binspect\b/.test(commandText);
-                  // An inspect script mentions docker ps. That is not an empty container list.
-                  const text = ssh && own?.report
-                    ? !containerList && /^No (services|containers) are running on /.test(own.report)
-                      ? "The command finished. The full output is in the terminal."
-                      : plainSignInReport(own.report)
-                    : m.content;
+                  const text = replyText(m, own);
                   // An empty sign-in bubble stays hidden. The terminal below still shows once the run exists.
                   if (m.role !== "user" && ssh && !text && !own) return null;
                   if (m.role === "user") {
                     const file = storedFile(m.payload);
-                    // Older questions folded the file name into the sentence. The file card carries that name now.
-                    const question = m.content.replace(/\n\nAttached: [\s\S]+$/, "").trim();
+                    const question = questionText(m.content);
                     return (
-                      <div key={m.id} className="flex justify-end">
+                      <div key={m.id} className="group/question flex justify-end">
                         <div className="flex max-w-[80%] flex-col items-end gap-2">
                           {file ? <AttachedFile file={file} /> : null}
                           {question ? (
@@ -330,6 +265,7 @@ export default function ChatPage() {
                               {question}
                             </div>
                           ) : null}
+                          {question ? <CopyAction text={() => question} title="Copy this question" className="opacity-0 group-hover/question:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100" /> : null}
                         </div>
                       </div>
                     );
@@ -358,6 +294,7 @@ export default function ChatPage() {
                       {own && ssh ? <InvestigationTrace run={own} /> : null}
                       {own && !listed && !ssh ? reportFor(own) : null}
                       {own && !ssh && own.workflow !== "reply" && own.plan?.steps.length && RAN.has(own.state) ? <FinishedTrace run={own} /> : null}
+                      {(text || own?.report) && !WORKING.has(own?.state || "") ? <CopyAction text={() => answerMarkdown(m, own)} title="Copy this answer" /> : null}
                       </div>
                     </div>
                   );
