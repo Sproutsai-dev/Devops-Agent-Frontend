@@ -202,6 +202,8 @@ export default function FleetPage() {
   const shownPeers =
     peerFilter === "online" && running ? peers.filter((p) => p.online) : peers;
 
+  // A list that could not be read is not an empty one: no count is shown for it.
+  const azureUnread = azureLoaded && !azure?.connected;
   const [active, setActive] = useState("");
   const vmsRunning = fleet.filter((m) =>
     /running/i.test(m.azure?.power || ""),
@@ -220,8 +222,12 @@ export default function FleetPage() {
           <StatRow>
             <StatTile
               label="Azure VMs"
-              value={azure?.machines?.length ?? 0}
-              hint={`${vmsRunning} running${azure?.subscription ? ` · ${azure.subscription}` : ""}`}
+              value={azureUnread ? "–" : (azure?.machines?.length ?? 0)}
+              hint={
+                azureUnread
+                  ? "not readable"
+                  : `${vmsRunning} running${azure?.subscription ? ` · ${azure.subscription}` : ""}`
+              }
               loading={!azureLoaded}
             />
             <StatTile
@@ -407,21 +413,25 @@ export default function FleetPage() {
             label="Key vaults"
             items={azure?.vaults || []}
             loading={!azureLoaded}
+            unread={azureUnread}
           />
           <ResourceIndex
             label="Registries"
             items={azure?.registries || []}
             loading={!azureLoaded}
+            unread={azureUnread}
           />
           <ResourceIndex
             label="Storage"
             items={azure?.storage || []}
             loading={!azureLoaded}
+            unread={azureUnread}
           />
           <ResourceIndex
             label="Virtual machines"
             items={azure?.machines || []}
             loading={!azureLoaded}
+            unread={azureUnread}
           />
         </div>
       </section>
@@ -605,10 +615,12 @@ function ResourceIndex({
   label,
   items,
   loading,
+  unread = false,
 }: {
   label: string;
   items: Resource[];
   loading: boolean;
+  unread?: boolean;
 }) {
   const [all, setAll] = useState(false);
   const limit = 6;
@@ -620,7 +632,9 @@ function ResourceIndex({
         {loading ? (
           <Skeleton className="h-6 w-8" />
         ) : (
-          <span className="figure text-3xl leading-none">{items.length}</span>
+          <span className="figure text-3xl leading-none">
+            {unread ? "–" : items.length}
+          </span>
         )}
       </div>
       <ul className={`mt-3 space-y-1 text-[13px] ${MUTED}`}>
@@ -629,7 +643,9 @@ function ResourceIndex({
             <Skeleton className="h-3.5 w-24" />
           </li>
         ) : items.length === 0 ? (
-          <li className="italic">None visible</li>
+          <li className="italic">
+            {unread ? "Could not be read" : "None visible"}
+          </li>
         ) : (
           shown.map((item) => (
             <li
