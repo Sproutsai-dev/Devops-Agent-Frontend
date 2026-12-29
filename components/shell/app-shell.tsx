@@ -17,7 +17,7 @@ import {
 } from "lucide-react";
 import { ReactNode, useEffect, useState } from "react";
 import { MeProvider, useMe } from "@/lib/me-context";
-import { StageProvider } from "@/lib/stage-context";
+import { StageProvider, useStage } from "@/lib/stage-context";
 import { readJson } from "@/lib/api";
 import { Toaster } from "sonner";
 import { SproutsBars } from "@/components/sprouts/bars";
@@ -45,6 +45,7 @@ export function AppShell({ children }: { children: ReactNode }) {
 function ShellFrame({ children }: { children: ReactNode }) {
   const path = usePathname();
   const { me, loading, error, refresh } = useMe();
+  const { problems } = useStage();
   const [mobileNav, setMobileNav] = useState(false);
   const [unread, setUnread] = useState(0);
   const [notesOpen, setNotesOpen] = useState(false);
@@ -153,7 +154,10 @@ function ShellFrame({ children }: { children: ReactNode }) {
                   >
                     <span className="figure w-5 text-[13px] text-[var(--quiet)]">{String(index + 1).padStart(2, "0")}</span>
                     <span className={active ? "underline decoration-1 underline-offset-[5px]" : "ink-link"}>{item.label}</span>
-                    {item.href === "/health" && unread > 0 && <span className="ml-auto h-1.5 w-1.5 self-center rounded-full bg-[var(--bad)]" aria-label="unread" />}
+                    {/* The same servers carry this dot in the Health page's list. Unread notices have their own count below. */}
+                    {item.href === "/health" && problems.length > 0 && (
+                      <span className="ml-auto h-1.5 w-1.5 self-center rounded-full bg-[var(--bad)]" role="img" aria-label={`Problems on ${problems.length} ${problems.length === 1 ? "server" : "servers"}`} />
+                    )}
                   </Link>
                 </li>
               );
