@@ -10,6 +10,7 @@ import { SproutsBars } from "@/components/sprouts/bars";
 import { TurnPanel } from "@/components/chat/live-panel";
 import { sendTurn, useActiveTurn } from "@/lib/turn-client";
 import { readJson } from "@/lib/api";
+import { selectProject, useProjectFilter } from "@/lib/project-filter";
 import { useStage } from "@/lib/stage-context";
 import { displayServerName } from "@/lib/server-name";
 import { toast } from "sonner";
@@ -21,7 +22,10 @@ type Note = { id: string; title: string; body: string; run_id?: string };
 
 function HomeBody() {
   const search = useSearchParams();
-  const projectId = search.get("project") || undefined;
+  // "New conversation" on the projects page links here with its project. It becomes the picked one.
+  const linked = search.get("project") || "";
+  const filter = useProjectFilter();
+  const projectId = linked || filter.id || undefined;
   const { stage, detail } = useStage();
   const [prompts, setPrompts] = useState<Prompt[]>([]);
   const [openRecents, setOpenRecents] = useState(false);
@@ -33,6 +37,11 @@ function HomeBody() {
   // The question just sent. While it is set the page shows the chat view, before the plan comes back.
   const [pending, setPending] = useState("");
   const router = useRouter();
+  useEffect(() => {
+    if (!linked) return;
+    selectProject(linked);
+    router.replace("/");
+  }, [linked, router]);
   const turn = useActiveTurn();
   const thread = useRef<HTMLDivElement>(null);
   // A long question fills the page. The live view below it is what changes, so it is brought into sight once.
@@ -119,7 +128,7 @@ function HomeBody() {
 
   return (
     <div className="paper flex h-full min-h-0">
-      {openRecents && <Recents />}
+      {(openRecents || projectId) && <Recents filter={filter} />}
       <div className={pending ? "flex min-h-0 flex-1 flex-col" : "flex flex-1 flex-col overflow-auto"}>
         {/* Same parent and slot order in both views, so the composer stays mounted when the chat view opens. */}
         <div className={pending ? "flex min-h-0 w-full flex-1 flex-col" : "mx-auto flex w-full max-w-5xl flex-1 flex-col px-6 pt-12 pb-16 lg:px-10"}>
@@ -135,6 +144,14 @@ function HomeBody() {
           )}
           <div className={pending ? "border-t border-[var(--rule)] px-4 py-3" : "mt-8"}>
             <Composer projectId={projectId} onSending={setPending} onStop={() => setPending("")} />
+            {!pending && filter.name ? (
+              <p className="mx-auto mt-1 w-full max-w-3xl px-1 text-[13px] text-[var(--quiet)]">
+                This question goes to <span className="font-medium text-[var(--ink)]">{filter.name}</span>.{" "}
+                <button type="button" className="ink-link" onClick={() => selectProject("")}>
+                  Show all projects
+                </button>
+              </p>
+            ) : null}
           </div>
           {!pending && (
             <>

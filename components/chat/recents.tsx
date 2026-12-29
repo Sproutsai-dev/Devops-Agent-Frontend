@@ -7,13 +7,15 @@ import { PanelLeftClose, PanelLeftOpen, Plus, Trash2 } from "lucide-react";
 import { ConfirmDialog } from "@/components/confirm-dialog";
 import { SproutsBars } from "@/components/sprouts/bars";
 import { api } from "@/lib/core";
+import { selectProject, type ProjectFilter } from "@/lib/project-filter";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { KindIcon, MOTION, dayBucket, kindOf } from "@/components/ui/page-kit";
 
-type Chat = { id: string; title: string; updated_at?: string; created_at?: string };
+type Chat = { id: string; title: string; project_id?: string; updated_at?: string; created_at?: string };
 
 const STORAGE_KEY = "ops-recents-collapsed";
 
-export function Recents({ activeId }: { activeId?: string }) {
+export function Recents({ activeId, filter }: { activeId?: string; filter: ProjectFilter }) {
   const router = useRouter();
   const [chats, setChats] = useState<Chat[]>([]);
   const [collapsed, setCollapsed] = useState(false);
@@ -67,8 +69,10 @@ export function Recents({ activeId }: { activeId?: string }) {
     );
   }
 
+  const shown = filter.id ? chats.filter((c) => c.project_id === filter.id) : chats;
+  const options = [{ value: "", label: "All projects" }, ...filter.projects.map((project) => ({ value: project.id, label: project.name }))];
   const groups = (["Today", "Yesterday", "Earlier"] as const)
-    .map((label) => ({ label, items: chats.filter((c) => dayBucket(c.updated_at || c.created_at) === label) }))
+    .map((label) => ({ label, items: shown.filter((c) => dayBucket(c.updated_at || c.created_at) === label) }))
     .filter((group) => group.items.length);
 
   return (
@@ -86,6 +90,20 @@ export function Recents({ activeId }: { activeId?: string }) {
         </button>
       </div>
       <div className="px-3 pb-3">
+        {filter.projects.length ? (
+          <Select items={options} value={filter.id} onValueChange={(value) => selectProject(value || "")}>
+            <SelectTrigger aria-label="Show chats of" className="mb-3 w-full rounded-[3px] border-[var(--rule)] px-2 hover:border-[var(--ink)]">
+              <SelectValue className="min-w-0 truncate" />
+            </SelectTrigger>
+            <SelectContent alignItemWithTrigger={false} align="start" className="max-h-80 rounded-[3px]">
+              {options.map((option) => (
+                <SelectItem key={option.value} value={option.value} title={option.label}>
+                  <span className="max-w-48 truncate">{option.label}</span>
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        ) : null}
         <Link
           href="/"
           className={`${MOTION} flex items-center gap-2 border-y border-[var(--ink)] py-2 text-sm font-medium hover:text-[var(--signal)]`}
@@ -96,10 +114,11 @@ export function Recents({ activeId }: { activeId?: string }) {
         </Link>
       </div>
       <div className="min-h-0 flex-1 overflow-auto px-2 pb-3">
-        {chats.length === 0 && (
+        {shown.length === 0 && (
           <div className="mx-2 mt-4 border-l-2 border-[var(--ink)] px-3 py-2">
-            
-            <p className="display text-sm italic text-[var(--quiet)]">Your chats show up here. An admin sees every chat.</p>
+            <p className="display text-sm italic text-[var(--quiet)]">
+              {filter.id ? "No chats in this project yet. Ask a question to start one." : "Your chats show up here. An admin sees every chat."}
+            </p>
           </div>
         )}
         <div className="relative" aria-busy={Boolean(busy)}>

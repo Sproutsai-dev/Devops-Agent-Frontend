@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useEffect, useState } from "react";
 import { FolderPlus, MoreHorizontal, Pencil, Plus, Search, Trash2 } from "lucide-react";
 import { ConfirmDialog } from "@/components/confirm-dialog";
+import { NewProjectDialog } from "@/components/new-project-dialog";
 import { api } from "@/lib/core";
 import {
   EmptyState,
@@ -37,6 +38,7 @@ export default function ProjectsPage() {
   const [runs, setRuns] = useState<Record<string, RunRow>>({});
   const [menu, setMenu] = useState<string | null>(null);
   const [loaded, setLoaded] = useState(false);
+  const [creating, setCreating] = useState(false);
 
   async function load() {
     const [p, c, r] = await Promise.all([api("projects"), api("chats"), api("runs").catch(() => null)]);
@@ -53,17 +55,6 @@ export default function ProjectsPage() {
     // Loaded after the first paint; the state updates come from the response, not from the effect body.
     queueMicrotask(() => void load());
   }, []);
-
-  async function create() {
-    const next = window.prompt("Project name");
-    if (!next?.trim()) return;
-    await api("projects", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ name: next.trim() }),
-    });
-    await load();
-  }
 
   async function saveName(project: Project) {
     const next = draft.trim();
@@ -139,7 +130,7 @@ export default function ProjectsPage() {
                 aria-label="Search projects and chats"
               />
             </label>
-            <PrimaryButton onClick={() => void create()}>
+            <PrimaryButton onClick={() => setCreating(true)}>
               <FolderPlus className="h-4 w-4" strokeWidth={1.6} /> New project
             </PrimaryButton>
           </>
@@ -166,7 +157,7 @@ export default function ProjectsPage() {
               title="No projects yet."
               body="Create one for a release stream or an investigation. Its chats and reports stay together."
               action={
-                <PrimaryButton onClick={() => void create()}>
+                <PrimaryButton onClick={() => setCreating(true)}>
                   <Plus className="h-4 w-4" /> Create the first project
                 </PrimaryButton>
               }
@@ -355,6 +346,7 @@ export default function ProjectsPage() {
           </p>
         </aside>
       </div>
+      <NewProjectDialog open={creating} onClose={() => setCreating(false)} onCreated={() => void load()} />
       <ConfirmDialog
         open={Boolean(pending)}
         title={pending?.kind === "project" ? "Delete this project?" : "Delete this chat?"}

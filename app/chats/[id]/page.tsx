@@ -19,6 +19,7 @@ import { AssistantMark, suggestedPrompts } from "@/components/ui/page-kit";
 import { mayShowIdeas } from "@/lib/where-next";
 import { useLiveSuggestions } from "@/lib/use-suggestions";
 import { api } from "@/lib/core";
+import { useProjectFilter } from "@/lib/project-filter";
 import { sendTurn, useActiveTurn } from "@/lib/turn-client";
 import { parseRunningServices } from "@/lib/report-text";
 import { answerMarkdown, chatMarkdown, questionText, replyText } from "@/lib/chat-text";
@@ -66,6 +67,7 @@ const RAN = new Set(["succeeded", "failed", "aborted", "abort_failed"]);
 export default function ChatPage() {
   const params = useParams<{ id: string }>();
   const liveSuggestions = useLiveSuggestions();
+  const filter = useProjectFilter();
   const [chat, setChat] = useState<Chat | null>(null);
   const [messages, setMessages] = useState<Msg[]>([]);
   const [runs, setRuns] = useState<Record<string, Run>>({});
@@ -219,7 +221,7 @@ export default function ChatPage() {
 
   return (
     <div className="paper flex h-full min-h-0">
-      <Recents activeId={params.id} />
+      <Recents activeId={params.id} filter={filter} />
       <div className="flex min-w-0 flex-1 flex-col">
         {loading && (
           <div className="flex flex-1 items-center justify-center">
