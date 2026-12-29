@@ -4,6 +4,7 @@ const { runProgress, terminalLines } = await import("../lib/run-progress.ts");
 const { mayShowIdeas } = await import("../lib/where-next.ts");
 const { teamState } = await import("../lib/team-state.ts");
 const { answerMarkdown, chatMarkdown } = await import("../lib/chat-text.ts");
+const { stopTarget } = await import("../lib/stop-target.ts");
 let n = 0;
 const check = async (name, fn) => { await fn(); n += 1; console.log(`ok   ${name}`); };
 
@@ -54,6 +55,18 @@ await check("copy gives the answer with its report, and the whole chat in order"
   assert.equal(answerMarkdown({ ...answer, content: "You asked: “is it up?”." }, run).split("You asked").length, 2);
   assert.equal(answerMarkdown({ ...answer, content: "" }, { ...run, workflow: "ssh", report: "up 3 days" }), "up 3 days");
   assert.equal(chatMarkdown("Up?", [asked, { ...answer, payload: null }], {}), "# Up?\n\n**You:**\n\nis it up?\n\n**SproutsAI:**\n\n**Yes.**");
+});
+
+await check("the round button stops what is being worked on, and sends when nothing is", () => {
+  const run = (state, ...tiers) => ({ run_id: "R-1", state, plan: { steps: tiers.map((tier) => ({ tier })) } });
+  assert.equal(stopTarget({}), null);
+  for (const state of ["succeeded", "failed", "aborted", "awaiting_approval", "awaiting_input", "paused"]) assert.equal(stopTarget({ run: run(state, "T1") }), null);
+  assert.deepEqual(stopTarget({ turnId: "turn-1", run: run("running", "T0"), sending: true }), { kind: "turn", id: "turn-1" });
+  assert.deepEqual(stopTarget({ run: run("running", "T0", "T0") }), { kind: "run", id: "R-1", asks: false });
+  assert.deepEqual(stopTarget({ run: run("running", "T0", "T2") }), { kind: "run", id: "R-1", asks: true });
+  assert.deepEqual(stopTarget({ run: { run_id: "R-1", state: "running" } }), { kind: "run", id: "R-1", asks: false });
+  assert.deepEqual(stopTarget({ run: run("aborting", "T1") }), { kind: "wait" });
+  assert.deepEqual(stopTarget({ sending: true }), { kind: "wait" });
 });
 
 console.log(`${n} passed`);

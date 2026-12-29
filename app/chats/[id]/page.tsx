@@ -207,7 +207,10 @@ export default function ChatPage() {
     setPendingFrom(messages.length);
     setPending(prompt);
     try {
-      await sendTurn("chats", { content: prompt, chat_id: chat.id, project_id: chat.project_id }, { chatId: chat.id, text: prompt });
+      const res = await sendTurn("chats", { content: prompt, chat_id: chat.id, project_id: chat.project_id }, { chatId: chat.id, text: prompt });
+      if (!res.ok) setPending("");
+    } catch {
+      setPending("");
     } finally {
       setSendingHint(false);
       setWatch((value) => value + 1);
@@ -355,6 +358,9 @@ export default function ChatPage() {
               <Composer
                 chatId={chat.id}
                 projectId={chat.project_id}
+                turnId={turnId}
+                run={run}
+                waiting={pendingLive}
                 onSending={(text) => {
                   setPendingFrom(messages.length);
                   setPending(text);

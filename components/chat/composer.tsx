@@ -5,8 +5,9 @@ import { useRouter } from "next/navigation";
 import { Paperclip, ArrowUp, X } from "lucide-react";
 import { toast } from "sonner";
 import { TurnPanel } from "@/components/chat/live-panel";
-import { SproutsBars } from "@/components/sprouts/bars";
+import { StopButton } from "@/components/chat/stop-button";
 import { api } from "@/lib/core";
+import { stopTarget, type StoppableRun } from "@/lib/stop-target";
 import { sendTurn, useActiveTurn } from "@/lib/turn-client";
 import { useLiveSuggestions } from "@/lib/use-suggestions";
 
@@ -33,6 +34,9 @@ export function Composer({
   onSending,
   onStop,
   suggestions,
+  turnId,
+  run,
+  waiting,
 }: {
   projectId?: string;
   chatId?: string;
@@ -41,6 +45,12 @@ export function Composer({
   onStop?: () => void;
   /** Prompts shown as chips above the box. A click sends it. */
   suggestions?: { title: string; prompt: string }[];
+  /** The question this chat is planning, also one that was sent before this page was opened. */
+  turnId?: string;
+  /** The latest run of this chat. While it works, the round button stops it. */
+  run?: StoppableRun | null;
+  /** A question was sent and its answer is not on the page yet. */
+  waiting?: boolean;
 }) {
   const [text, setText] = useState("");
   const example = useLiveSuggestions().find((item) => item.kind === "slow")?.prompt || "";
@@ -49,6 +59,7 @@ export function Composer({
   const [sent, setSent] = useState("");
   const router = useRouter();
   const turn = useActiveTurn();
+  const target = stopTarget({ turnId: turnId || (busy ? turn?.id : ""), run, sending: busy || waiting });
   const picker = useRef<HTMLInputElement>(null);
 
   async function chooseFile(list: FileList | null) {
@@ -217,15 +228,19 @@ export function Composer({
               <Paperclip className="h-3.5 w-3.5" /> Attach file
             </button>
           </div>
-          <button
-            type="button"
-            disabled={busy || (!text.trim() && !file)}
-            onClick={() => void send(text)}
-            className="flex h-9 w-9 items-center justify-center rounded-full bg-[var(--ink)] text-[var(--paper)] transition-transform duration-200 hover:-translate-y-px active:translate-y-0 disabled:opacity-30 motion-reduce:transition-none"
-            aria-label="Send"
-          >
-            {busy ? <SproutsBars className="scale-75" /> : <ArrowUp className="h-4 w-4" />}
-          </button>
+          {target ? (
+            <StopButton target={target} onStopped={onDone} />
+          ) : (
+            <button
+              type="button"
+              disabled={!text.trim() && !file}
+              onClick={() => void send(text)}
+              className="flex h-9 w-9 items-center justify-center rounded-full bg-[var(--ink)] text-[var(--paper)] transition-transform duration-200 hover:-translate-y-px active:translate-y-0 disabled:opacity-30 motion-reduce:transition-none"
+              aria-label="Send"
+            >
+              <ArrowUp className="h-4 w-4" />
+            </button>
+          )}
         </div>
       </div>
       <p className="mt-2 px-1 text-[11.5px] text-[var(--quiet)]">{FILE_FORMATS} Enter to send, Shift+Enter for a new line.</p>

@@ -3,12 +3,14 @@
 import { useEffect } from "react";
 import { createPortal } from "react-dom";
 
-/** The delete confirmation shown on the dashboard and on Projects. Cancel leaves the row in place. */
+/** Asks before something is deleted or stopped. Cancel changes nothing. */
 export function ConfirmDialog({
   open,
   title,
   description,
   busy,
+  cancelLabel = "Cancel",
+  confirmLabel = "Delete",
   onCancel,
   onConfirm,
 }: {
@@ -16,6 +18,8 @@ export function ConfirmDialog({
   title: string;
   description: string;
   busy?: boolean;
+  cancelLabel?: string;
+  confirmLabel?: string;
   onCancel: () => void;
   onConfirm: () => void;
 }) {
@@ -53,7 +57,7 @@ export function ConfirmDialog({
             onClick={onCancel}
             disabled={busy}
           >
-            Cancel
+            {cancelLabel}
           </button>
           <button
             type="button"
@@ -61,7 +65,7 @@ export function ConfirmDialog({
             onClick={onConfirm}
             disabled={busy}
           >
-            Delete
+            {confirmLabel}
           </button>
         </div>
       </div>
