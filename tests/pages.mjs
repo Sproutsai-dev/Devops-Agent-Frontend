@@ -78,4 +78,17 @@ await check("a Key Vault name and value follow Azure's rules", async () => {
   assert.notEqual(secretValueProblem("é".repeat(12_801)), "");
 });
 
+await check("a connect card says how the account is connected, and the address back from a provider is told once", async () => {
+  const { connectionPill, resultMessage } = await import("../lib/connections.ts");
+  const item = { state: "none", pasted: false };
+  assert.equal(connectionPill(item, false).text, "Not connected");
+  assert.equal(connectionPill(item, true).text, "Connected with saved keys");
+  assert.equal(connectionPill({ state: "connected", pasted: false }, true).text, "Signed in");
+  assert.equal(connectionPill({ state: "ended" }, true).tone, "bad");
+  assert.equal(resultMessage("github", "connected").ok, true);
+  assert.match(resultMessage("github", "not-set-up").text, /not set up/);
+  assert.equal(resultMessage("evil", "connected"), null);
+  assert.equal(resultMessage("azure", null), null);
+});
+
 console.log(`${n} passed`);

@@ -2,7 +2,8 @@
 
 import { secretNameProblem, secretValueProblem } from "@/lib/keyvault";
 import type { AwsStatus, LearningStats } from "@/lib/types";
-import { CLOUD_PROVIDERS, cloudProvider } from "@/lib/clouds";
+import { PROVIDER_ORDER, resultMessage, type Connection, type ProviderId } from "@/lib/connections";
+import { ConnectAccount } from "@/components/settings/connect-account";
 
 import { Suspense, useEffect, useState, type ReactNode } from "react";
 import { useSearchParams, useRouter } from "next/navigation";
@@ -18,8 +19,6 @@ import {
   MessageSquare,
   Bell,
   BrainCircuit,
-  Cloud,
-  GitBranch,
   KeyRound,
   Mail,
   Pencil,
@@ -621,7 +620,7 @@ function NotificationPrefs() {
 function IntegrationPanel() {
   const [connectors, setConnectors] = useState<Connector[]>([]);
   const [urls, setUrls] = useState({ jenkinsUrl: "", prometheusUrl: "", grafanaMetricsUrl: "", grafanaLogsUrl: "", acrName: "" });
-  const [status, setStatus] = useState<Record<string, { urlSet?: boolean; tokenSet?: boolean; oauthReady?: boolean; tokenMask?: string; tokenLabel?: string; subscriptionMask?: string; subscriptionSet?: boolean }>>({});
+  const [status, setStatus] = useState<Record<string, { urlSet?: boolean; tokenSet?: boolean; tokenMask?: string; tokenLabel?: string; subscriptionMask?: string; subscriptionSet?: boolean }>>({});
   async function load() {
     const [c, i] = await Promise.all([api("connectors"), api("integrations")]);
     if (c.ok) setConnectors((await c.json()).connectors || []);
@@ -736,45 +735,8 @@ function IntegrationPanel() {
         );
       })}
       </div>
-      <ConnectSource
-        title="GitHub"
-        oauthHref="/api/v1/oauth/github/start"
-        oauthLabel="Connect with GitHub"
-        secretPath="/api/v1/secrets/github"
-        oauthReady={Boolean(status.github?.oauthReady)}
-        tokenSet={Boolean(status.github?.tokenSet)}
-        tokenMask={status.github?.tokenMask || ""}
-        note={
-          status.github?.tokenSet
-            ? "A GitHub token is saved. It is shown masked. Paste a new token only to replace it."
-            : "No GitHub token is saved yet. Create one under GitHub Settings, Developer settings, Personal access tokens. A classic token needs the repo scope. Paste it here. A token from another product is not used."
-        }
-        onSaved={() => void load()}
-        onTest={() => void probe("github")}
-      />
-      <ConnectSource
-        title="Azure"
-        oauthHref="/api/v1/oauth/azure/start"
-        oauthLabel="Connect with Microsoft"
-        secretPath="/api/v1/secrets/azure"
-        oauthReady={Boolean(status.azure?.oauthReady)}
-        tokenSet={Boolean(status.azure?.tokenSet)}
-        tokenMask={status.azure?.tokenMask || ""}
-        tokenLabel={status.azure?.tokenLabel || "Token"}
-        subscriptionMask={status.azure?.subscriptionMask || ""}
-        note={
-          status.azure?.subscriptionSet || status.azure?.tokenSet
-            ? "The subscription and service principal already in the environment are shown masked. Test live checks that Azure accepts that sign-in. The field stays masked until you paste a replacement."
-            : "Sign in with Microsoft, or paste an Azure token. The service principal in the environment is the other way in."
-        }
-        onSaved={() => void load()}
-        onTest={() => void probe("azure")}
-      />
-      <h3 className={`pt-2 text-xs font-semibold uppercase tracking-wide ${MUTED}`}>Cloud providers</h3>
-      <AwsSource />
-      {CLOUD_PROVIDERS.filter((p) => !p.available).map((p) => (
-        <PlannedCloud key={p.id} name={p.name} setup={p.setup} />
-      ))}
+      <h3 className={`pt-2 text-xs font-semibold uppercase tracking-wide ${MUTED}`}>Accounts</h3>
+      <Accounts status={status} probe={probe} />
       {[
         { id: "edge", label: "Sub-agent", note: "One sub-agent runs on each VM and calls this console. Amaara is not part of this source count. There is no inbound connection." },
       ].map((extra) => {
@@ -813,189 +775,77 @@ const SOURCE_ICON: Record<string, LucideIcon> = {
   azure: Container,
 };
 
-function ConnectSource({
-  title,
-  note,
-  oauthHref,
-  oauthLabel,
-  secretPath,
-  oauthReady,
-  tokenSet,
-  tokenMask = "",
-  tokenLabel = "Token",
-  subscriptionMask = "",
-  onSaved,
-  onTest,
-}: {
-  title: string;
-  note: string;
-  oauthHref: string;
-  oauthLabel: string;
-  secretPath: string;
-  oauthReady: boolean;
-  tokenSet: boolean;
-  tokenMask?: string;
-  tokenLabel?: string;
-  subscriptionMask?: string;
-  onSaved: () => void;
-  onTest: () => void;
-}) {
-  const [token, setToken] = useState("");
-  const [replacing, setReplacing] = useState(false);
-  // The mask is only a display. Saving it would store bullets in place of the real secret.
-  const shownToken = !replacing && tokenMask && !token ? tokenMask : token;
-  async function save() {
-    if (!token.trim() || token === tokenMask) return;
-    const res = await fetch(secretPath, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ token }),
-    });
-    if (!res.ok) toast.error("Could not save the token");
-    else {
-      setToken("");
-      setReplacing(false);
-      toast.success("Token saved. It is shown masked.");
-      onSaved();
-    }
-  }
-  return (
-    <Card className="p-5">
-      <div className="mb-2 flex items-start gap-3">
-        <span className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-[3px] ${title === "GitHub" ? "bg-[color-mix(in_srgb,var(--ink)_4%,transparent)] text-[var(--ink)] dark:bg-white/10 dark:text-white" : "bg-[#EFF6FF] text-[#2563EB] dark:bg-[#3B82F6]/15 dark:text-[#93C5FD]"}`}>
-          {title === "GitHub" ? <GitBranch className="h-5 w-5" /> : <Cloud className="h-5 w-5" />}
-        </span>
-        <div className="min-w-0 flex-1">
-          <h2 className={`text-sm font-semibold ${INK}`}>{title}</h2>
-          <div className="mt-1 flex flex-wrap gap-1.5">
-            {subscriptionMask ? <Pill tone="ok">Subscription set</Pill> : null}
-            {tokenSet ? <Pill tone="ok">Token set</Pill> : <Pill tone="muted">No token</Pill>}
-            {oauthReady ? <Pill tone="info">Sign-in ready</Pill> : null}
-          </div>
-        </div>
-        <div className="flex shrink-0 flex-wrap items-center gap-2">
-          <a href={oauthHref} className={`rounded-lg px-3 py-1.5 text-sm font-medium ${GRADIENT_BUTTON}`}>
-            {oauthLabel}
-          </a>
-          <Button size="sm" variant="outline" className="rounded-lg bg-[color-mix(in_srgb,var(--paper)_55%,white)] dark:bg-transparent" onClick={onTest}>
-            <Radio className="mr-1 h-3.5 w-3.5" /> Test connection
-          </Button>
-        </div>
-      </div>
-      <p className={`text-xs leading-5 ${MUTED}`}>{note}</p>
-      {!oauthReady && <p className={`mt-2 text-xs ${MUTED}`}>Add the client id and secret in .env before the sign-in button can start.</p>}
-      {subscriptionMask && (
-        <label className={`mt-3 block text-xs font-medium ${MUTED}`}>
-          Subscription
-          <Input className="mt-1" readOnly value={subscriptionMask} aria-label={`${title} subscription`} />
-        </label>
-      )}
-      <label className={`mt-3 block text-xs font-medium ${MUTED}`}>
-        {tokenLabel}
-        <div className="mt-1.5 flex gap-2">
-        <Input
-          className="h-9 flex-1 rounded-lg"
-          type={shownToken === tokenMask && tokenMask ? "text" : "password"}
-          value={shownToken}
-          autoComplete="off"
-          placeholder="Paste a token"
-          aria-label={`${title} ${tokenLabel}`}
-          onFocus={() => {
-            // Clear the mask only while replacing. Blur restores it if nothing new was typed.
-            if (tokenMask && !replacing) setReplacing(true);
-          }}
-          onBlur={() => {
-            if (!token.trim()) setReplacing(false);
-          }}
-          onChange={(e) => {
-            const next = e.target.value;
-            // A keystroke on the mask must not keep the bullets as part of the new secret.
-            if (!replacing && tokenMask && next.includes("•")) {
-              setReplacing(true);
-              setToken("");
-              return;
-            }
-            setReplacing(true);
-            setToken(next);
-          }}
-        />
-        <Button size="sm" variant="outline" className="h-9 rounded-lg" disabled={!token.trim() || token === tokenMask} onClick={() => void save()}>
-          Save token
-        </Button>
-        </div>
-      </label>
-    </Card>
-  );
-}
+/** GitHub, Azure, AWS and Google Cloud: the same card, connected by signing in. */
+function Accounts({ status, probe }: { status: Record<string, { tokenSet?: boolean; tokenMask?: string; subscriptionMask?: string }>; probe: (id: string) => Promise<void> }) {
+  const search = useSearchParams();
+  const router = useRouter();
+  const [items, setItems] = useState<Connection[] | null>(null);
+  const [failed, setFailed] = useState("");
+  const [aws, setAws] = useState<AwsStatus | null>(null);
+  const [scanning, setScanning] = useState(false);
 
-function AwsSource() {
-  const [state, setState] = useState<AwsStatus | null>(null);
-  const [busy, setBusy] = useState(false);
-  async function test() {
-    setBusy(true);
-    // Test connection: one harmless read per service, global services once and regional ones in every enabled region.
-    const res = await api("settings/aws?scan=1").catch(() => null);
-    const data = res && res.ok ? await res.json().catch(() => null) : null;
-    setState(data || { connected: false, error: "The console could not ask the backend." });
-    setBusy(false);
+  async function load() {
+    const [accounts, state] = await Promise.all([
+      api("connections").then(async (res) => ({ ok: res.ok, data: await res.json() })).catch(() => null),
+      api("settings/aws").then((res) => (res.ok ? res.json() : null)).catch(() => null),
+    ]);
+    if (accounts?.ok) setItems(accounts.data.accounts);
+    setFailed(accounts?.ok ? "" : accounts?.data?.detail || "The backend did not answer.");
+    setAws(state);
+  }
+  async function scan() {
+    setScanning(true);
+    // One harmless read per service, global services once and regional ones in every enabled region.
+    const state = await api("settings/aws?scan=1").then((res) => (res.ok ? res.json() : null)).catch(() => null);
+    setAws(state || { connected: false, error: "The console could not ask the backend." });
+    setScanning(false);
   }
   useEffect(() => {
-    let live = true;
-    api("settings/aws")
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        if (live) setState(data || { connected: false, error: "The console could not ask the backend." });
-      })
-      .catch(() => undefined);
-    return () => {
-      live = false;
-    };
+    queueMicrotask(() => void load());
   }, []);
-  return (
-    <Card className="flex items-start gap-3 p-5">
-      <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-[3px] bg-[color-mix(in_srgb,var(--ink)_4%,transparent)] text-[var(--signal)]">
-        <Container className="h-5 w-5" />
-      </span>
-      <div className="min-w-0 flex-1">
-        <div className="flex flex-wrap items-center gap-2">
-          <h2 className={`text-sm font-semibold ${INK}`}>AWS</h2>
-          {state ? (
-            <Pill tone={state.connected ? "ok" : "muted"} dot>
-              {state.connected ? "connected" : "not connected"}
-            </Pill>
-          ) : null}
-        </div>
-        <p className={`mt-1 text-xs leading-5 ${MUTED}`}>
-          {state?.connected
-            ? `Signed in as ${state.identity || "the configured identity"} in account ${state.account || ""}, ${state.region || "all enabled regions"} (${state.source || ""}). Reads run at once; every change waits for an admin's approval.`
-            : `${state?.error || "Checking…"}. ${cloudProvider("aws")?.setup || ""} Keys are never typed here.`}
-        </p>
-        {state?.root ? <p className="mt-2 text-xs font-semibold text-[var(--bad)]">These are root account keys. Use an IAM user with the read-only policy instead.</p> : null}
-        {state?.matrix?.length ? <AwsMatrix state={state} /> : busy ? <p className={`mt-2 text-xs ${MUTED}`}>Trying one read per service in every enabled region…</p> : null}
-      </div>
-      <Button size="sm" variant="outline" className="shrink-0 rounded-lg" disabled={busy} onClick={() => void test()}>
-        <Radio className="mr-1 h-3.5 w-3.5" /> Test connection
-      </Button>
-    </Card>
-  );
+
+  const from = search.get("connect");
+  const result = search.get("result");
+  const shown = Boolean(items);
+  useEffect(() => {
+    // Back from GitHub, Microsoft or Google. Told once, then the address is cleaned so a reload does not repeat it.
+    if (!shown) return;
+    const message = resultMessage(from, result);
+    if (!message) return;
+    toast[message.ok ? "success" : "error"](message.text);
+    document.getElementById(`connect-${from}`)?.scrollIntoView({ block: "center" });
+    router.replace("/settings?tab=integration", { scroll: false });
+  }, [shown, from, result, router]);
+
+  if (failed) return <p role="alert" className="py-3 text-sm text-[var(--bad)]">The accounts could not be read. {failed}</p>;
+  if (!items) return <p className={`py-3 text-sm ${MUTED}`}>Reading the accounts…</p>;
+  const saved: Partial<Record<ProviderId, boolean>> = { github: status.github?.tokenSet, azure: status.azure?.tokenSet, aws: aws?.connected };
+  return PROVIDER_ORDER.flatMap((id) => items.filter((item) => item.id === id)).map((item) => (
+    <div key={item.id} id={`connect-${item.id}`}>
+      <ConnectAccount item={item} elsewhere={Boolean(saved[item.id])} testing={item.id === "aws" && scanning} onChange={() => void load()} onTest={() => void (item.id === "aws" ? scan() : probe(item.id).then(load))}>
+        {item.id === "github" && item.state === "none" && status.github?.tokenMask ? <p className={`mt-2 text-xs ${MUTED}`}>Saved token {status.github.tokenMask}</p> : null}
+        {item.id === "azure" && status.azure?.tokenSet ? (
+          <p className={`mt-2 text-xs ${MUTED}`}>
+            Subscription {status.azure.subscriptionMask || "not set"} · service principal {status.azure.tokenMask}
+          </p>
+        ) : null}
+        {item.id === "aws" && aws ? <AwsDetails state={aws} scanning={scanning} /> : null}
+      </ConnectAccount>
+    </div>
+  ));
 }
 
-function PlannedCloud({ name, setup }: { name: string; setup: string }) {
+function AwsDetails({ state, scanning }: { state: AwsStatus; scanning: boolean }) {
   return (
-    <Card className="flex items-start gap-3 p-5">
-      <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-[3px] bg-[color-mix(in_srgb,var(--ink)_4%,transparent)] text-[var(--quiet)]">
-        <Container className="h-5 w-5" />
-      </span>
-      <div className="min-w-0 flex-1">
-        <div className="flex flex-wrap items-center gap-2">
-          <h2 className={`text-sm font-semibold ${INK}`}>{name}</h2>
-          <Pill tone="muted" dot>
-            not connected
-          </Pill>
-        </div>
-        <p className={`mt-1 text-xs leading-5 ${MUTED}`}>{setup}</p>
-      </div>
-    </Card>
+    <>
+      <p className={`mt-2 text-xs leading-5 ${MUTED}`}>
+        {state.connected
+          ? `Working as ${state.identity || "the configured identity"} in account ${state.account || ""}, ${state.region || "all enabled regions"} (${state.source || ""}). Reads run at once; every change waits for an admin's approval.`
+          : `${(state.error || "Not connected").replace(/\.$/, "")}.`}
+      </p>
+      {state.root ? <p className="mt-2 text-xs font-semibold text-[var(--bad)]">These are root account keys. Use an IAM user with the read-only policy instead.</p> : null}
+      {scanning ? <p className={`mt-2 text-xs ${MUTED}`}>Trying one read per service in every enabled region…</p> : state.matrix?.length ? <AwsMatrix state={state} /> : null}
+    </>
   );
 }
 
