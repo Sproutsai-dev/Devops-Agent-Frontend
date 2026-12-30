@@ -2,7 +2,7 @@
 
 import { useState } from "react";
 import { Badge, CARD, Header, Kpi, MUTED, PdfDownload, SECTION, SectionTitle } from "@/components/chat/rich-report";
-import { SEVERITY_NAMES, SOURCE_NAMES, fixOffer, shownFindings, type SecurityAudit, type SecurityFinding, type Severity } from "@/lib/security-audit";
+import { SEVERITY_NAMES, SOURCE_NAMES, coverageLine, fixOffer, shownFindings, type Covered, type Route, type SecurityAudit, type SecurityFinding, type Severity } from "@/lib/security-audit";
 
 const TONE: Record<Severity, string> = { critical: "text-[var(--bad)]", high: "text-[var(--bad)]", medium: "text-[var(--warn)]", low: "text-[var(--ink)]", info: "text-[var(--quiet)]" };
 
@@ -58,6 +58,86 @@ function FindingRow({ finding, isNew, onAsk }: { finding: SecurityFinding; isNew
   );
 }
 
+const STATE: Record<Covered["state"], string> = { checked: "text-[var(--ink)]", partly: "text-[var(--warn)]", "not checked": "text-[var(--bad)]" };
+const CELL = "border-b border-[var(--rule)] py-1.5 pr-3 text-left align-top";
+
+/** Every part of the estate the audit knows of, and how far it got there. The gaps come first. */
+function Coverage({ rows }: { rows: Covered[] }) {
+  const gaps = rows.filter((row) => row.state !== "checked");
+  const [all, setAll] = useState(!gaps.length);
+  return (
+    <section className={SECTION}>
+      <SectionTitle>Coverage</SectionTitle>
+      <p className="pb-2 text-[13px]">{coverageLine(rows)}</p>
+      <div className="overflow-x-auto">
+        <table className="w-full min-w-[520px] text-[13px]">
+          <thead className={MUTED}>
+            <tr>
+              <th className={`${CELL} font-normal`}>What</th>
+              <th className={`${CELL} font-normal`}>Items</th>
+              <th className={`${CELL} font-normal`}>State</th>
+            </tr>
+          </thead>
+          <tbody>
+            {(all ? rows : gaps).map((row, index) => (
+              <tr key={index}>
+                <td className={CELL}>
+                  <span className="font-medium">{row.part}</span>
+                  <span className={`block text-xs ${MUTED}`}>{[SOURCE_NAMES[row.source], row.note].filter(Boolean).join(". ")}</span>
+                </td>
+                <td className={`${CELL} tabular-nums`}>{row.count}</td>
+                <td className={`${CELL} whitespace-nowrap ${STATE[row.state]}`}>{row.state}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      {gaps.length && gaps.length < rows.length ? (
+        <button type="button" className="pt-2 text-[13px] underline underline-offset-4 hover:text-[var(--signal)]" onClick={() => setAll(!all)}>
+          {all ? "Show only the gaps" : `Show all ${rows.length} parts`}
+        </button>
+      ) : null}
+    </section>
+  );
+}
+
+function Traffic({ rows, count }: { rows: Route[]; count: number }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <section className={SECTION}>
+      <SectionTitle right={<Badge className={MUTED}>{count}</Badge>}>Who talks to whom</SectionTitle>
+      <button type="button" aria-expanded={open} className="text-[13px] underline underline-offset-4 hover:text-[var(--signal)]" onClick={() => setOpen(!open)}>
+        {open ? "Hide the connections" : "Show the connections between machines, storage and databases"}
+      </button>
+      {open ? (
+        <div className="mt-2 overflow-x-auto">
+          <table className="w-full min-w-[560px] text-[13px]">
+            <thead className={MUTED}>
+              <tr>
+                {["From", "To", "What", "Way", "Encryption"].map((name) => (
+                  <th key={name} className={`${CELL} font-normal`}>{name}</th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((row, index) => (
+                <tr key={index}>
+                  <td className={CELL}>{row.from}</td>
+                  <td className={CELL}>{row.to}</td>
+                  <td className={CELL}>{row.what} <span className={MUTED}>{row.port}</span></td>
+                  <td className={`${CELL} ${row.path === "internet" ? "text-[var(--bad)]" : ""}`}>{row.path}</td>
+                  <td className={`${CELL} ${row.crypt === "plain" ? "text-[var(--warn)]" : ""}`}>{row.crypt}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          {count > rows.length ? <p className={`pt-2 text-[13px] ${MUTED}`}>{count - rows.length} more are in the PDF.</p> : null}
+        </div>
+      ) : null}
+    </section>
+  );
+}
+
 /** What the security audit found, the worst first, each with its solution. A fix is planned in this chat and waits for an approval. */
 export function SecurityAuditCard({ data, onAsk }: { data: SecurityAudit; onAsk?: (prompt: string) => void }) {
   const [source, setSource] = useState("");
@@ -104,6 +184,8 @@ export function SecurityAuditCard({ data, onAsk }: { data: SecurityAudit; onAsk?
         </section>
       ))}
       {data.more ? <p className={`py-3 text-[13px] ${MUTED}`}>{data.more} more findings are in the PDF.</p> : null}
+      {data.coverage?.length ? <Coverage rows={data.coverage} /> : null}
+      {data.routes?.length ? <Traffic rows={data.routes} count={data.routeCount || data.routes.length} /> : null}
       {data.missing.length ? (
         <section className={SECTION}>
           <SectionTitle>Not checked</SectionTitle>
