@@ -195,7 +195,7 @@ function AwsSignIn({ begun, roles, onRoles, onDone }: { begun: { url: string; co
       <div className="mt-3 border-t border-[var(--rule)] pt-3">
         <label className={`block text-xs font-medium ${MUTED}`}>
           Account and role
-          <select className={`mt-1.5 block h-9 w-full rounded-[3px] border border-[var(--rule)] bg-transparent px-2 text-sm ${INK}`} value={pick} onChange={(e) => setPick(Number(e.target.value))}>
+          <select className={`mt-1.5 block h-9 w-full rounded-[3px] border border-field bg-transparent px-2 text-sm ${INK}`} value={pick} onChange={(e) => setPick(Number(e.target.value))}>
             {roles.map((row, i) => (
               <option key={`${row.account}/${row.role}`} value={i}>
                 {row.name || "Account"} (••••{row.account.slice(-4)}), {row.role}

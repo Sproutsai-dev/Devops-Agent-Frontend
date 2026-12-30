@@ -119,7 +119,7 @@ export default function ProjectsPage() {
         subtitle="Every release stream and investigation, with its conversations filed underneath. Open one to pick up where you left off."
         actions={
           <>
-            <label className="flex items-center gap-2 border-b border-[var(--ink)] pb-1">
+            <label className="flex items-center gap-2 rounded-[3px] border border-field px-2.5 py-1.5 focus-within:border-[var(--ink)]">
               <Search className="h-3.5 w-3.5 text-[var(--quiet)]" strokeWidth={1.6} />
               <input
                 value={query}
@@ -196,7 +196,7 @@ export default function ProjectsPage() {
                             void saveName(p);
                           }}
                         >
-                          <input value={draft} onChange={(e) => setDraft(e.target.value)} autoFocus aria-label="Project name" className="display flex-1 bg-transparent text-2xl outline-none" />
+                          <input value={draft} onChange={(e) => setDraft(e.target.value)} autoFocus aria-label="Project name" className="display min-w-0 flex-1 rounded-[3px] border border-field bg-transparent px-2 py-0.5 text-2xl outline-none focus:border-[var(--ink)]" />
                           <button type="submit" className="ink-link text-sm font-medium" disabled={busy === p.id}>
                             Save
                           </button>

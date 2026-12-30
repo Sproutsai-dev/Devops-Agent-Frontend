@@ -55,7 +55,7 @@ export function NewProjectDialog({ open, onClose, onCreated }: { open: boolean; 
                 maxLength={80}
                 onChange={(event) => setName(event.target.value)}
                 aria-invalid={Boolean(error)}
-                className="display mt-1 w-full border-b border-[var(--ink)] bg-transparent py-1.5 text-xl outline-none"
+                className="display mt-1.5 w-full rounded-[3px] border border-field bg-transparent px-3 py-1.5 text-xl outline-none focus:border-[var(--ink)]"
               />
             </label>
             {error ? <p role="alert" className="mt-2 text-xs text-[var(--bad)]">{error}</p> : null}

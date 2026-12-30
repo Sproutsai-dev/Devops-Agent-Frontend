@@ -62,7 +62,7 @@ export default function PromptsPage() {
         <h2 className="mb-3 text-sm font-semibold">Add a prompt</h2>
         <div className="grid gap-2 md:grid-cols-2">
           <Input placeholder="Title" value={title} onChange={(e) => setTitle(e.target.value)} />
-          <select className="rounded-lg border border-[var(--rule)] px-2 text-sm" value={agent} onChange={(e) => setAgent(e.target.value as "release" | "operations")}>
+          <select className="rounded-lg border border-field px-2 text-sm" value={agent} onChange={(e) => setAgent(e.target.value as "release" | "operations")}>
             <option value="release">Release agent</option>
             <option value="operations">Operations agent</option>
           </select>

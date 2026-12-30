@@ -92,7 +92,7 @@ export function Recents({ activeId, filter }: { activeId?: string; filter: Proje
       <div className="px-3 pb-3">
         {filter.projects.length ? (
           <Select items={options} value={filter.id} onValueChange={(value) => selectProject(value || "")}>
-            <SelectTrigger aria-label="Show chats of" className="mb-3 w-full rounded-[3px] border-[var(--rule)] px-2 hover:border-[var(--ink)]">
+            <SelectTrigger aria-label="Show chats of" className="mb-3 w-full rounded-[3px] px-2 hover:border-[var(--ink)]">
               <SelectValue className="min-w-0 truncate" />
             </SelectTrigger>
             <SelectContent alignItemWithTrigger={false} align="start" className="max-h-80 rounded-[3px]">

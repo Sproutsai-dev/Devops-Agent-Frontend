@@ -77,7 +77,7 @@ export function AnswerFeedback({ runId, feedback }: { runId: string; feedback?: 
             maxLength={2000}
             rows={2}
             onChange={(event) => setNote(event.target.value)}
-            className="w-full border border-[var(--rule)] bg-transparent p-2 text-sm text-[var(--ink)]"
+            className="w-full rounded-[3px] border border-field bg-transparent p-2 text-sm text-[var(--ink)]"
             placeholder="For example: it read the wrong service, use gtm-backend on sprouts-prod"
           />
           <div className="flex gap-3">

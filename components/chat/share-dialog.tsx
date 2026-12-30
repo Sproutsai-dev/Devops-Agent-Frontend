@@ -60,7 +60,7 @@ export function ShareChat({ chatId, share, lastMessageId, onChange }: { chatId: 
                     Anyone who can sign in to this console can read the chat with the link, including its logs and reports. Messages sent later are not included.
                   </p>
                   {share ? (
-                    <div className="mt-4 flex items-center gap-3 border border-[var(--rule)] px-3 py-2">
+                    <div className="mt-4 flex items-center gap-3 rounded-[3px] border border-field px-3 py-2">
                       <input readOnly value={link} aria-label="Link to this chat" onFocus={(event) => event.currentTarget.select()} className="min-w-0 flex-1 bg-transparent font-mono text-xs outline-none" />
                       <CopyAction text={() => link} label="Copy link" title="Copy the link" />
                     </div>
