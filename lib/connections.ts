@@ -43,7 +43,7 @@ export const PROVIDERS: Record<ProviderId, Provider> = {
     setupLink: "Open GitHub developer settings",
     steps: [
       "Create an OAuth app. Create it in the organization that owns the repositories (its Settings, Developer settings), so its repositories are allowed at once.",
-      "Use this page's address as the homepage, and the callback address below.",
+      "Homepage URL: the address of this console. Redirect URI: the address below. Leave wildcard matching and Device Flow off. Expiring tokens may be on or off; the console renews them.",
       "Generate a client secret, then paste the client ID and the secret here.",
     ],
   },
@@ -57,7 +57,7 @@ export const PROVIDERS: Record<ProviderId, Provider> = {
         : "https://portal.azure.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade",
     setupLink: "Open the app in Azure",
     steps: [
-      "In the app registration, open Authentication and add a redirect URI of the type Web with the address below.",
+      "Copy the redirect URI below. Open the app in Azure, choose Authentication, Add Redirect URI, Web, paste it and save.",
       "Under API permissions, the app needs Azure Service Management, user_impersonation (delegated).",
       "The client ID and secret are needed here only to use another app than the one in the environment.",
     ],
@@ -69,9 +69,9 @@ export const PROVIDERS: Record<ProviderId, Provider> = {
     setupUrl: () => "https://console.aws.amazon.com/singlesignon/home",
     setupLink: "Open IAM Identity Center",
     steps: [
-      "AWS signs people in to other tools through IAM Identity Center only. Turn it on in the AWS account if it is off.",
-      "Give your user a permission set (role) on the account.",
-      "Copy the AWS access portal URL and the region from the Identity Center dashboard.",
+      "Open IAM Identity Center. If the page shows an Enable button, it is off, and nobody can sign in this way yet. Enable it for the organization, from the management account; an account instance gives no access to AWS accounts.",
+      "Under Users, add yourself. Under Permission sets, create a role. Under AWS accounts, assign both to the account.",
+      "Copy the AWS access portal URL and the region from the Identity Center dashboard, and save them here.",
     ],
   },
   gcp: {
@@ -87,6 +87,15 @@ export const PROVIDERS: Record<ProviderId, Provider> = {
     ],
   },
 };
+
+/**
+ * What the connect button does. Microsoft shows its own error page when the address is missing on the app and never sends
+ * the person back, so before the first sign-in the steps come first.
+ */
+export function connectStep(item: Connection): "setup" | "confirm" | "go" {
+  if (!item.ready) return "setup";
+  return item.id === "azure" && item.state === "none" ? "confirm" : "go";
+}
 
 /** The text after a browser comes back from a provider. The reason itself is on the card, not in the address. */
 export function resultMessage(id: string | null, result: string | null): { ok: boolean; text: string } | null {

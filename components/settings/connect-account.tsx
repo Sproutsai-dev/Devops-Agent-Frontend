@@ -7,7 +7,7 @@ import { ConfirmDialog } from "@/components/confirm-dialog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Card, INK, MUTED, Pill } from "@/components/ui/page-kit";
-import { connectionPill, PROVIDERS, type AwsRole, type Connection, type ProviderId } from "@/lib/connections";
+import { connectionPill, connectStep, PROVIDERS, type AwsRole, type Connection, type ProviderId } from "@/lib/connections";
 import { api } from "@/lib/core";
 
 const ICON: Record<ProviderId, LucideIcon> = { github: GitBranch, azure: Cloud, aws: Container, gcp: Boxes };
@@ -25,6 +25,7 @@ export function ConnectAccount({ item, elsewhere, testing, onTest, onChange, chi
   const Icon = ICON[item.id];
   const pill = connectionPill(item, elsewhere);
   const on = item.state !== "none";
+  const step = connectStep(item);
   const label = on && !item.pasted ? "Sign in again" : provider.signIn;
   const [setup, setSetup] = useState(false);
   const [leaving, setLeaving] = useState(false);
@@ -33,7 +34,7 @@ export function ConnectAccount({ item, elsewhere, testing, onTest, onChange, chi
   const [busy, setBusy] = useState(false);
 
   async function connect() {
-    if (!item.ready) return setSetup(true);
+    if (step !== "go") return setSetup(true);
     setBusy(true);
     const { ok, data, detail } = await post("connections/aws/start");
     setBusy(false);
@@ -66,7 +67,7 @@ export function ConnectAccount({ item, elsewhere, testing, onTest, onChange, chi
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          {item.ready && item.id !== "aws" ? (
+          {step === "go" && item.id !== "aws" ? (
             // A real address, not a page of this app: the backend sends the browser on to the provider.
             <a href={`/api/v1/oauth/${item.id}/start`} className={`inline-flex h-7 items-center px-2.5 text-[0.8rem] font-medium ${PRIMARY}`}>
               {label}
@@ -94,9 +95,7 @@ export function ConnectAccount({ item, elsewhere, testing, onTest, onChange, chi
         </p>
       ) : null}
       <p className={`mt-2 text-xs leading-5 ${MUTED}`}>{provider.use}</p>
-      {item.id === "azure" && item.ready && !on ? (
-        <p className={`mt-2 text-xs leading-5 ${INK}`}>Before the first sign-in, add this console&apos;s address to the app in Azure: open Sign-in setup below. Without it Microsoft shows AADSTS500113.</p>
-      ) : null}
+      {item.id === "aws" && !on && elsewhere ? <p className={`mt-2 text-xs leading-5 ${INK}`}>AWS already works with the saved keys. Signing in is optional and needs IAM Identity Center.</p> : null}
       {[item.problem, item.warning].filter(Boolean).map((text) => (
         <p key={text} role="alert" className="mt-2 text-xs leading-5 text-[var(--bad)]">
           {text}
@@ -241,8 +240,9 @@ function Setup({ item, onChange }: { item: Connection; onChange: () => void }) {
         {provider.setupLink} <ArrowUpRight className="h-3 w-3" />
       </a>
       {item.callback_url ? (
+        <>
         <label className={`mt-3 block text-xs font-medium ${MUTED}`}>
-          {item.id === "github" ? "Callback address" : "Redirect URI"}
+          Redirect URI
           <span className="mt-1.5 flex gap-2">
             <Input readOnly className="h-9 flex-1 font-mono text-xs" value={item.callback_url} onFocus={(e) => e.target.select()} />
             <Button
@@ -256,6 +256,15 @@ function Setup({ item, onChange }: { item: Connection; onChange: () => void }) {
             </Button>
           </span>
         </label>
+        {connectStep(item) === "confirm" ? (
+          <div className="mt-3">
+            <p className={`text-xs leading-5 ${INK}`}>Without this address Microsoft stops with AADSTS500113 and does not send you back here.</p>
+            <a href={`/api/v1/oauth/${item.id}/start`} className={`mt-2 inline-flex h-7 items-center px-2.5 text-[0.8rem] font-medium ${PRIMARY}`}>
+              I added it, continue to Microsoft
+            </a>
+          </div>
+        ) : null}
+        </>
       ) : null}
       <form
         className="mt-3 grid gap-3 sm:grid-cols-2"
