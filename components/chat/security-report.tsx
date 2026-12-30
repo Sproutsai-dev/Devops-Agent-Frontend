@@ -2,7 +2,7 @@
 
 import { useState } from "react";
 import { Badge, CARD, Header, Kpi, MUTED, PdfDownload, SECTION, SectionTitle } from "@/components/chat/rich-report";
-import { SEVERITY_NAMES, SOURCE_NAMES, coverageLine, fixOffer, shownFindings, type Covered, type Route, type SecurityAudit, type SecurityFinding, type Severity } from "@/lib/security-audit";
+import { SEVERITY_NAMES, SEVERITY_WHEN, SOURCE_NAMES, WHO_FIXES, coverageLine, fixOffer, shownEntries, shownFindings, type AuditEntry, type Covered, type Route, type SecurityAudit, type SecurityFinding, type Severity } from "@/lib/security-audit";
 
 const TONE: Record<Severity, string> = { critical: "text-[var(--bad)]", high: "text-[var(--bad)]", medium: "text-[var(--warn)]", low: "text-[var(--ink)]", info: "text-[var(--quiet)]" };
 
@@ -51,6 +51,67 @@ function FindingRow({ finding, isNew, onAsk }: { finding: SecurityFinding; isNew
             >
               {asked ? "Asked below" : offer.label}
             </button>
+          ) : null}
+        </div>
+      ) : null}
+    </li>
+  );
+}
+
+/** One kind of problem in plain words. Its places open the exact finding, with the evidence and the Fix button. */
+function EntryRow({ entry, findings, fresh, onAsk }: { entry: AuditEntry; findings: Map<string, SecurityFinding>; fresh: Set<string>; onAsk?: (prompt: string) => void }) {
+  const [open, setOpen] = useState(entry.severity === "critical");
+  const [details, setDetails] = useState(false);
+  const places = entry.places;
+  const known = places.flatMap((place) => findings.get(place.id) || []);
+  const facts = [["What is wrong", entry.means], ["What to do", entry.todo], ["Side effects", entry.care], ["Who can fix it", WHO_FIXES[entry.who]]].filter(([, text]) => text);
+  return (
+    <li className="border-b border-[var(--rule)] py-2.5">
+      <button type="button" className="flex w-full items-start gap-2 text-left hover:text-[var(--signal)]" onClick={() => setOpen(!open)} aria-expanded={open}>
+        <span aria-hidden className={`mt-1 text-xs transition-transform ${open ? "rotate-90" : ""} ${MUTED}`}>▶</span>
+        <span className="min-w-0 flex-1">
+          <span className="font-medium break-words">{entry.title}</span>
+          <span className={`mt-0.5 flex flex-wrap gap-x-3 text-xs ${MUTED}`}>
+            <span>{places.length === 1 ? places[0].name : `${places.length} places`}</span>
+            {places.some((place) => fresh.has(place.id)) ? <span className="text-[var(--signal)]">New since the last audit</span> : null}
+            {places.every((place) => !place.sure) ? <span>Check first, it may be harmless</span> : null}
+          </span>
+        </span>
+      </button>
+      {open ? (
+        <div className="mt-2 space-y-2 pl-5 leading-6">
+          <dl className="space-y-1.5">
+            {facts.map(([name, text]) => (
+              <div key={name} className="sm:flex sm:gap-3">
+                <dt className={`shrink-0 text-[13px] sm:w-28 ${MUTED}`}>{name}</dt>
+                <dd className="min-w-0 break-words">{text}</dd>
+              </div>
+            ))}
+            <div className="sm:flex sm:gap-3">
+              <dt className={`shrink-0 text-[13px] sm:w-28 ${MUTED}`}>Where</dt>
+              <dd className="min-w-0 flex-1">
+                <ul>
+                  {places.map((place) => (
+                    <li key={place.id} className="flex flex-wrap justify-between gap-x-3">
+                      <span className="min-w-0 break-words">{[place.name, place.detail].filter(Boolean).join(": ")}</span>
+                      <span className={`text-xs ${MUTED}`}>Ticket {place.id}</span>
+                    </li>
+                  ))}
+                </ul>
+              </dd>
+            </div>
+          </dl>
+          {known.length ? (
+            <button type="button" aria-expanded={details} className="text-[13px] underline underline-offset-4 hover:text-[var(--signal)]" onClick={() => setDetails(!details)}>
+              {details ? "Hide the technical details" : entry.severity === "info" ? "Show the technical details" : "Fix it, or see the technical details"}
+            </button>
+          ) : null}
+          {details ? (
+            <ul className="border-l border-[var(--rule)] pl-3">
+              {known.map((item) => (
+                <FindingRow key={item.id} finding={item} isNew={fresh.has(item.id)} onAsk={onAsk} />
+              ))}
+            </ul>
           ) : null}
         </div>
       ) : null}
@@ -144,6 +205,7 @@ export function SecurityAuditCard({ data, onAsk }: { data: SecurityAudit; onAsk?
   const problems = data.counts.critical + data.counts.high + data.counts.medium + data.counts.low;
   const sources = [...new Set(data.findings.map((item) => item.source))];
   const fresh = new Set(data.before?.new || []);
+  const byId = new Map(data.findings.map((item) => [item.id, item]));
   return (
     <article className={CARD}>
       <Header
@@ -154,9 +216,18 @@ export function SecurityAuditCard({ data, onAsk }: { data: SecurityAudit; onAsk?
       />
       <div className="grid grid-cols-2 gap-y-4 border-t border-[var(--rule)] py-4 sm:grid-cols-4 sm:divide-x sm:divide-[var(--rule)] [&>*]:sm:pl-4 [&>*:first-child]:sm:pl-0">
         {(["critical", "high", "medium", "low"] as Severity[]).map((level) => (
-          <Kpi key={level} label={SEVERITY_NAMES[level]} value={String(data.counts[level])} />
+          <Kpi key={level} label={`${SEVERITY_NAMES[level]}: ${SEVERITY_WHEN[level].toLowerCase()}`} value={String(data.counts[level])} />
         ))}
       </div>
+      {data.entries?.length ? (
+        <div className="flex flex-wrap items-center justify-between gap-3 pb-4 text-[13px] leading-6">
+          <p className="min-w-0 flex-1 basis-72">
+            A ticket number such as {data.entries[0].places[0]?.id} is only the name of one problem in one place. It does not say how serious it is.
+            {data.technical ? " The second PDF has the commands for your technical team." : null}
+          </p>
+          {data.technical ? <PdfDownload path={data.technical} compact label="Technical PDF, with commands" /> : null}
+        </div>
+      ) : null}
       {data.before ? (
         <p className={`pb-4 text-[13px] ${MUTED}`}>
           Since the audit of {data.before.at}: {data.before.new.length} new, {data.before.gone} no longer there.
@@ -171,7 +242,18 @@ export function SecurityAuditCard({ data, onAsk }: { data: SecurityAudit; onAsk?
           ))}
         </div>
       ) : null}
-      {shownFindings(data.findings, source).map(({ severity, rows }) => (
+      {data.entries?.length ? shownEntries(data.entries, data.findings, source).map(({ severity, rows }) => (
+        <section key={severity} className={SECTION}>
+          <SectionTitle right={<Badge className={TONE[severity]}>{rows.reduce((sum, entry) => sum + entry.places.length, 0)}</Badge>}>
+            <span className={TONE[severity]}>{severity === "info" ? SEVERITY_NAMES[severity] : `${SEVERITY_NAMES[severity]}: ${SEVERITY_WHEN[severity].toLowerCase()}`}</span>
+          </SectionTitle>
+          <ul>
+            {rows.map((entry) => (
+              <EntryRow key={`${entry.severity} ${entry.title}`} entry={entry} findings={byId} fresh={fresh} onAsk={onAsk} />
+            ))}
+          </ul>
+        </section>
+      )) : shownFindings(data.findings, source).map(({ severity, rows }) => (
         <section key={severity} className={SECTION}>
           <SectionTitle right={<Badge className={TONE[severity]}>{rows.length}</Badge>}>
             <span className={TONE[severity]}>{SEVERITY_NAMES[severity]}</span>

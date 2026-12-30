@@ -309,7 +309,7 @@ export function Badge({ children, className = "", title }: { children: ReactNode
 }
 
 /** The cost review's PDF. Fetched with the console session, then saved under its own file name. */
-export function PdfDownload({ path, compact = false }: { path: string; compact?: boolean }) {
+export function PdfDownload({ path, compact = false, label = "Download PDF report" }: { path: string; compact?: boolean; label?: string }) {
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState("");
   const clean = path.replace(/^\/?api\/v1\//, "");
@@ -344,7 +344,7 @@ export function PdfDownload({ path, compact = false }: { path: string; compact?:
           <path d="M10 2.5a.75.75 0 0 1 .75.75v7.69l2.47-2.47a.75.75 0 1 1 1.06 1.06l-3.75 3.75a.75.75 0 0 1-1.06 0L5.72 9.53a.75.75 0 1 1 1.06-1.06l2.47 2.47V3.25A.75.75 0 0 1 10 2.5Z" />
           <path d="M3.5 13.25a.75.75 0 0 0-1.5 0v1.5A2.75 2.75 0 0 0 4.75 17.5h10.5A2.75 2.75 0 0 0 18 14.75v-1.5a.75.75 0 0 0-1.5 0v1.5c0 .69-.56 1.25-1.25 1.25H4.75c-.69 0-1.25-.56-1.25-1.25v-1.5Z" />
         </svg>
-        {busy ? "Preparing PDF…" : "Download PDF report"}
+        {busy ? "Preparing PDF…" : label}
       </button>
       {failed ? <span className="text-xs text-[var(--bad)]">{failed}</span> : null}
     </div>

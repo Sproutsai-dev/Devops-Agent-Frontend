@@ -69,6 +69,16 @@ await check("the audit shows the worst first, and offers a fix only where one is
   assert.equal(fixOffer(f("A-000004", "high", "server", { area: "Attack signs" })), null);
 });
 
+await check("the audit groups problems in plain words, and a chosen source keeps only its places", async () => {
+  const { shownEntries } = await import("../lib/security-audit.ts");
+  const place = (id) => ({ id, name: id, detail: "", sure: true });
+  const entry = (severity, ...ids) => ({ severity, title: severity, means: "", todo: "", care: "", who: "plan", places: ids.map(place) });
+  const findings = [{ id: "A-1", source: "aws" }, { id: "A-2", source: "server" }, { id: "A-3", source: "aws" }];
+  const list = [entry("low", "A-3"), entry("high", "A-1", "A-2")];
+  assert.deepEqual(shownEntries(list, findings, "").map((group) => group.severity), ["high", "low"]);
+  assert.deepEqual(shownEntries(list, findings, "server").map((group) => group.rows.map((row) => row.places.map((one) => one.id))), [[["A-2"]]]);
+});
+
 await check("the round button stops what is being worked on, and sends when nothing is", () => {
   const run = (state, ...tiers) => ({ run_id: "R-1", state, plan: { steps: tiers.map((tier) => ({ tier })) } });
   assert.equal(stopTarget({}), null);
