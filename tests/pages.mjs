@@ -112,7 +112,7 @@ await check("a connect card says how the account is connected, and the address b
   assert.equal(resultMessage("evil", "connected"), null);
   const { connectStep } = await import("../lib/connections.ts");
   const steps = [["github", false, false], ["github", false, true], ["azure", true, false], ["aws", false, true], ["aws", false, false], ["aws", true, true]];
-  assert.deepEqual(steps.map(([id, ready, elsewhere]) => connectStep({ id, ready, state: "none" }, elsewhere)), ["setup", "setup", "go", "none", "setup", "go"]);
+  assert.deepEqual(steps.map(([id, ready, elsewhere]) => connectStep({ id, ready, state: "none" }, elsewhere)), ["off", "off", "go", "none", "off", "go"]);
   assert.equal(resultMessage("azure", null), null);
 });
 

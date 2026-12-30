@@ -1,13 +1,12 @@
 "use client";
 
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { ArrowUpRight, Boxes, Cloud, Copy, Container, GitBranch, Radio, type LucideIcon } from "lucide-react";
+import { ArrowUpRight, Boxes, Cloud, Container, GitBranch, Radio, type LucideIcon } from "lucide-react";
 import { toast } from "sonner";
 import { ConfirmDialog } from "@/components/confirm-dialog";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
 import { Card, INK, MUTED, Pill } from "@/components/ui/page-kit";
-import { connectionPill, connectStep, PROVIDERS, type AwsRole, type Connection, type ProviderId } from "@/lib/connections";
+import { azureAppUrl, connectionPill, connectStep, PROVIDERS, type AwsRole, type Connection, type ProviderId } from "@/lib/connections";
 import { api } from "@/lib/core";
 
 const ICON: Record<ProviderId, LucideIcon> = { github: GitBranch, azure: Cloud, aws: Container, gcp: Boxes };
@@ -27,7 +26,7 @@ function leave(id: ProviderId) {
   window.location.assign(`/api/v1/oauth/${id}/start`);
 }
 
-/** One card for GitHub, Azure, AWS and Google Cloud: sign in, test, disconnect, and the one-time setup. */
+/** One card for GitHub, Azure, AWS and Google Cloud: sign in, test and disconnect. The app's ID and secret stay on the server. */
 export function ConnectAccount({ item, elsewhere, testing, onTest, onChange, children }: { item: Connection; elsewhere: boolean; testing?: boolean; onTest: () => void; onChange: () => void; children?: ReactNode }) {
   const provider = PROVIDERS[item.id];
   const Icon = ICON[item.id];
@@ -35,7 +34,6 @@ export function ConnectAccount({ item, elsewhere, testing, onTest, onChange, chi
   const on = item.state !== "none";
   const step = connectStep(item, elsewhere);
   const label = on && !item.pasted ? "Sign in again" : provider.signIn;
-  const [setup, setSetup] = useState(false);
   // Microsoft does not send anybody back when the address is missing on its app, so the card remembers that they left.
   const [left, setLeft] = useState(false);
   useEffect(() => {
@@ -48,7 +46,6 @@ export function ConnectAccount({ item, elsewhere, testing, onTest, onChange, chi
   const [busy, setBusy] = useState(false);
 
   async function connect() {
-    if (step !== "go") return setSetup(true);
     if (item.id !== "aws") return leave(item.id);
     setBusy(true);
     const { ok, data, detail } = await post("connections/aws/start");
@@ -83,7 +80,7 @@ export function ConnectAccount({ item, elsewhere, testing, onTest, onChange, chi
         </div>
         <div className="flex flex-wrap items-center gap-2">
           {step === "none" ? null : (
-            <Button size="sm" className={PRIMARY} disabled={busy} onClick={() => void connect()}>
+            <Button size="sm" className={PRIMARY} disabled={busy || step === "off"} onClick={() => void connect()}>
               {label}
             </Button>
           )}
@@ -106,10 +103,20 @@ export function ConnectAccount({ item, elsewhere, testing, onTest, onChange, chi
       ) : null}
       <p className={`mt-2 text-xs leading-5 ${MUTED}`}>{provider.use}</p>
       {step === "none" ? <p className={`mt-2 text-xs leading-5 ${INK}`}>AWS works with the saved keys. There is nothing to connect.</p> : null}
+      {step === "off" ? (
+        <div className={`mt-2 text-xs leading-5 ${INK}`}>
+          <p role="alert">{item.missing || `${item.name} sign-in is not set up on the server yet.`}</p>
+          {item.callback_url ? <p className={MUTED}>Redirect URI of the app: <span className="font-mono break-all">{item.callback_url}</span></p> : null}
+        </div>
+      ) : null}
       {stuck ? (
-        <p role="alert" className={`mt-2 text-xs leading-5 ${INK}`}>
-          Did Microsoft show AADSTS500113? Then this console&apos;s address is missing on the app in Azure. The address and the steps are under Change the sign-in app.
-        </p>
+        <div role="alert" className={`mt-2 text-xs leading-5 ${INK}`}>
+          <p>Did Microsoft show AADSTS500113? Then the app in Azure does not know this console yet. Add this address there once, under Authentication, as a redirect URI of the type Web:</p>
+          <p className="font-mono break-all">{item.callback_url}</p>
+          <a href={azureAppUrl(item.client_id)} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 underline underline-offset-4">
+            Open the app in Azure <ArrowUpRight className="h-3 w-3" />
+          </a>
+        </div>
       ) : null}
       {[item.problem, item.warning].filter(Boolean).map((text) => (
         <p key={text} role="alert" className="mt-2 text-xs leading-5 text-[var(--bad)]">
@@ -139,10 +146,6 @@ export function ConnectAccount({ item, elsewhere, testing, onTest, onChange, chi
       ) : null}
       {children}
 
-      <button type="button" aria-expanded={setup} className={`mt-3 text-xs underline underline-offset-4 ${MUTED}`} onClick={() => setSetup(!setup)}>
-        {setup ? "Hide setup" : item.ready ? "Change the sign-in app" : step === "none" ? "Sign in with AWS instead" : "Set up sign-in (once)"}
-      </button>
-      {setup ? <Setup item={item} onChange={onChange} /> : null}
       <ConfirmDialog
         open={leaving}
         onCancel={() => setLeaving(false)}
@@ -225,94 +228,6 @@ function AwsSignIn({ begun, roles, onRoles, onDone }: { begun: { url: string; co
       <a href={begun.url} target="_blank" rel="noreferrer" className={`mt-3 inline-flex items-center gap-1 px-3 py-1.5 text-sm font-medium ${PRIMARY}`}>
         Open AWS <ArrowUpRight className="h-3.5 w-3.5" />
       </a>
-    </div>
-  );
-}
-
-function Setup({ item, onChange }: { item: Connection; onChange: () => void }) {
-  const provider = PROVIDERS[item.id];
-  const [form, setForm] = useState<Record<string, string>>(item.id === "aws" ? { start_url: item.app.start_url || "", region: item.app.region || "" } : { client_id: "", client_secret: "", ...(item.id === "azure" ? { tenant: "" } : {}) });
-  const [token, setToken] = useState("");
-  const labels: Record<string, string> = { client_id: "Client ID", client_secret: "Client secret", tenant: "Tenant ID (empty: the one in the environment)", start_url: "AWS access portal URL", region: "Region of IAM Identity Center" };
-  const hints: Record<string, string> = { client_id: item.app.client_id || "", start_url: "https://d-1234567890.awsapps.com/start", region: "us-east-1", tenant: item.app.tenant || "" };
-  async function send(path: string, body: unknown, done: string) {
-    const { ok, detail } = await post(`connections/${item.id}/${path}`, body);
-    if (!ok) return toast.error(detail);
-    if (path === "app" && item.id !== "aws") return leave(item.id);
-    setForm((now) => ({ ...now, ...("client_secret" in now ? { client_secret: "" } : {}) }));
-    setToken("");
-    toast.success(done);
-    onChange();
-  }
-  return (
-    <div className="mt-3 border-t border-[var(--rule)] pt-3">
-      <h3 className={`text-sm font-medium ${INK}`}>{provider.setupTitle}</h3>
-      <ol className={`mt-2 list-decimal space-y-1 pl-5 text-xs leading-5 ${MUTED}`}>
-        {provider.steps.map((step) => (
-          <li key={step}>{step}</li>
-        ))}
-      </ol>
-      <a href={provider.setupUrl(item.app)} target="_blank" rel="noreferrer" className={`mt-2 inline-flex items-center gap-1 text-xs underline underline-offset-4 ${INK}`}>
-        {provider.setupLink} <ArrowUpRight className="h-3 w-3" />
-      </a>
-      {item.callback_url ? (
-        <label className={`mt-3 block text-xs font-medium ${MUTED}`}>
-          Redirect URI
-          <span className="mt-1.5 flex gap-2">
-            <Input readOnly className="h-9 flex-1 font-mono text-xs" value={item.callback_url} onFocus={(e) => e.target.select()} />
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              className="h-9 rounded-lg"
-              onClick={() => navigator.clipboard.writeText(item.callback_url!).then(() => toast.success("Copied."), () => toast.error("Select the address and copy it."))}
-            >
-              <Copy className="mr-1 h-3.5 w-3.5" /> Copy
-            </Button>
-          </span>
-        </label>
-      ) : null}
-      <form
-        className="mt-3 grid gap-3 sm:grid-cols-2"
-        onSubmit={(e) => {
-          e.preventDefault();
-          void send("app", form, "Saved. You can connect now.");
-        }}
-      >
-        {Object.keys(form).map((name) => (
-          <label key={name} className={`block text-xs font-medium ${MUTED}`}>
-            {labels[name]}
-            <Input className="mt-1.5 h-9" type={name === "client_secret" ? "password" : "text"} autoComplete="off" value={form[name]} placeholder={hints[name]} onChange={(e) => setForm({ ...form, [name]: e.target.value })} />
-          </label>
-        ))}
-        <div className="self-end">
-          <Button type="submit" size="sm" variant="outline" className="h-9 rounded-lg" disabled={item.id === "aws" ? !form.start_url || !form.region : !form.client_id || !form.client_secret}>
-            {item.id === "aws" ? "Save setup" : "Save and connect"}
-          </Button>
-        </div>
-      </form>
-      {item.id === "github" ? (
-        <details className={`mt-4 text-xs ${MUTED}`}>
-          <summary className="cursor-pointer">Use a token instead of signing in</summary>
-        <form
-          className="mt-3"
-          onSubmit={(e) => {
-            e.preventDefault();
-            void send("paste", { token }, "GitHub is connected with the token.");
-          }}
-        >
-          <label className={`block text-xs font-medium ${MUTED}`}>
-            Token
-            <span className="mt-1.5 flex gap-2">
-              <Input className="h-9 flex-1" type="password" autoComplete="off" value={token} placeholder="Personal access token with the repo scope" onChange={(e) => setToken(e.target.value)} />
-              <Button type="submit" size="sm" variant="outline" className="h-9 rounded-lg" disabled={!token.trim()}>
-                Save token
-              </Button>
-            </span>
-          </label>
-        </form>
-        </details>
-      ) : null}
     </div>
   );
 }
