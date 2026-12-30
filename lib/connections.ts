@@ -89,12 +89,12 @@ export const PROVIDERS: Record<ProviderId, Provider> = {
 };
 
 /**
- * What the connect button does. Microsoft shows its own error page when the address is missing on the app and never sends
- * the person back, so before the first sign-in the steps come first.
+ * What the connect button does: go to the provider, or first ask for the one-time setup. AWS that already works with saved
+ * keys gets no button, because a sign-in there only works with IAM Identity Center.
  */
-export function connectStep(item: Connection): "setup" | "confirm" | "go" {
-  if (!item.ready) return "setup";
-  return item.id === "azure" && item.state === "none" ? "confirm" : "go";
+export function connectStep(item: Connection, elsewhere: boolean): "go" | "setup" | "none" {
+  if (item.ready) return "go";
+  return item.id === "aws" && elsewhere ? "none" : "setup";
 }
 
 /** The text after a browser comes back from a provider. The reason itself is on the card, not in the address. */

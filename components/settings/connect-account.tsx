@@ -11,6 +11,7 @@ import { connectionPill, connectStep, PROVIDERS, type AwsRole, type Connection, 
 import { api } from "@/lib/core";
 
 const ICON: Record<ProviderId, LucideIcon> = { github: GitBranch, azure: Cloud, aws: Container, gcp: Boxes };
+const LEFT = "connect-left";
 const PRIMARY = "rounded-lg bg-[var(--ink)] text-[var(--paper)] hover:bg-[color-mix(in_srgb,var(--ink)_86%,var(--signal))]";
 
 async function post(path: string, body: unknown = {}) {
@@ -19,15 +20,28 @@ async function post(path: string, body: unknown = {}) {
   return { ok: Boolean(res?.ok), data, detail: typeof data.detail === "string" ? data.detail : "The backend did not answer. Try again in a moment." };
 }
 
+/** A real address, not a page of this app: the backend sends the browser on to the provider, which sends it back here. */
+function leave(id: ProviderId) {
+  sessionStorage.setItem(LEFT, id);
+  // eslint-disable-next-line @next/next/no-location-assign-relative-destination -- the backend answers this, not a page
+  window.location.assign(`/api/v1/oauth/${id}/start`);
+}
+
 /** One card for GitHub, Azure, AWS and Google Cloud: sign in, test, disconnect, and the one-time setup. */
 export function ConnectAccount({ item, elsewhere, testing, onTest, onChange, children }: { item: Connection; elsewhere: boolean; testing?: boolean; onTest: () => void; onChange: () => void; children?: ReactNode }) {
   const provider = PROVIDERS[item.id];
   const Icon = ICON[item.id];
   const pill = connectionPill(item, elsewhere);
   const on = item.state !== "none";
-  const step = connectStep(item);
+  const step = connectStep(item, elsewhere);
   const label = on && !item.pasted ? "Sign in again" : provider.signIn;
   const [setup, setSetup] = useState(false);
+  // Microsoft does not send anybody back when the address is missing on its app, so the card remembers that they left.
+  const [left, setLeft] = useState(false);
+  useEffect(() => {
+    queueMicrotask(() => setLeft(sessionStorage.getItem(LEFT) === item.id));
+  }, [item.id]);
+  const stuck = left && item.id === "azure" && !on && !item.problem;
   const [leaving, setLeaving] = useState(false);
   const [aws, setAws] = useState<{ url: string; code: string; interval: number } | null>(null);
   const [roles, setRoles] = useState<AwsRole[]>([]);
@@ -35,6 +49,7 @@ export function ConnectAccount({ item, elsewhere, testing, onTest, onChange, chi
 
   async function connect() {
     if (step !== "go") return setSetup(true);
+    if (item.id !== "aws") return leave(item.id);
     setBusy(true);
     const { ok, data, detail } = await post("connections/aws/start");
     setBusy(false);
@@ -67,12 +82,7 @@ export function ConnectAccount({ item, elsewhere, testing, onTest, onChange, chi
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          {step === "go" && item.id !== "aws" ? (
-            // A real address, not a page of this app: the backend sends the browser on to the provider.
-            <a href={`/api/v1/oauth/${item.id}/start`} className={`inline-flex h-7 items-center px-2.5 text-[0.8rem] font-medium ${PRIMARY}`}>
-              {label}
-            </a>
-          ) : (
+          {step === "none" ? null : (
             <Button size="sm" className={PRIMARY} disabled={busy} onClick={() => void connect()}>
               {label}
             </Button>
@@ -95,7 +105,12 @@ export function ConnectAccount({ item, elsewhere, testing, onTest, onChange, chi
         </p>
       ) : null}
       <p className={`mt-2 text-xs leading-5 ${MUTED}`}>{provider.use}</p>
-      {item.id === "aws" && !on && elsewhere ? <p className={`mt-2 text-xs leading-5 ${INK}`}>AWS already works with the saved keys. Signing in is optional and needs IAM Identity Center.</p> : null}
+      {step === "none" ? <p className={`mt-2 text-xs leading-5 ${INK}`}>AWS works with the saved keys. There is nothing to connect.</p> : null}
+      {stuck ? (
+        <p role="alert" className={`mt-2 text-xs leading-5 ${INK}`}>
+          Did Microsoft show AADSTS500113? Then this console&apos;s address is missing on the app in Azure. The address and the steps are under Change the sign-in app.
+        </p>
+      ) : null}
       {[item.problem, item.warning].filter(Boolean).map((text) => (
         <p key={text} role="alert" className="mt-2 text-xs leading-5 text-[var(--bad)]">
           {text}
@@ -125,7 +140,7 @@ export function ConnectAccount({ item, elsewhere, testing, onTest, onChange, chi
       {children}
 
       <button type="button" aria-expanded={setup} className={`mt-3 text-xs underline underline-offset-4 ${MUTED}`} onClick={() => setSetup(!setup)}>
-        {setup ? "Hide setup" : item.ready ? "Sign-in setup" : "Set up sign-in (once)"}
+        {setup ? "Hide setup" : item.ready ? "Change the sign-in app" : step === "none" ? "Sign in with AWS instead" : "Set up sign-in (once)"}
       </button>
       {setup ? <Setup item={item} onChange={onChange} /> : null}
       <ConfirmDialog
@@ -223,6 +238,7 @@ function Setup({ item, onChange }: { item: Connection; onChange: () => void }) {
   async function send(path: string, body: unknown, done: string) {
     const { ok, detail } = await post(`connections/${item.id}/${path}`, body);
     if (!ok) return toast.error(detail);
+    if (path === "app" && item.id !== "aws") return leave(item.id);
     setForm((now) => ({ ...now, ...("client_secret" in now ? { client_secret: "" } : {}) }));
     setToken("");
     toast.success(done);
@@ -240,7 +256,6 @@ function Setup({ item, onChange }: { item: Connection; onChange: () => void }) {
         {provider.setupLink} <ArrowUpRight className="h-3 w-3" />
       </a>
       {item.callback_url ? (
-        <>
         <label className={`mt-3 block text-xs font-medium ${MUTED}`}>
           Redirect URI
           <span className="mt-1.5 flex gap-2">
@@ -256,21 +271,12 @@ function Setup({ item, onChange }: { item: Connection; onChange: () => void }) {
             </Button>
           </span>
         </label>
-        {connectStep(item) === "confirm" ? (
-          <div className="mt-3">
-            <p className={`text-xs leading-5 ${INK}`}>Without this address Microsoft stops with AADSTS500113 and does not send you back here.</p>
-            <a href={`/api/v1/oauth/${item.id}/start`} className={`mt-2 inline-flex h-7 items-center px-2.5 text-[0.8rem] font-medium ${PRIMARY}`}>
-              I added it, continue to Microsoft
-            </a>
-          </div>
-        ) : null}
-        </>
       ) : null}
       <form
         className="mt-3 grid gap-3 sm:grid-cols-2"
         onSubmit={(e) => {
           e.preventDefault();
-          void send("app", form, "Saved. You can sign in now.");
+          void send("app", form, "Saved. You can connect now.");
         }}
       >
         {Object.keys(form).map((name) => (
@@ -281,20 +287,22 @@ function Setup({ item, onChange }: { item: Connection; onChange: () => void }) {
         ))}
         <div className="self-end">
           <Button type="submit" size="sm" variant="outline" className="h-9 rounded-lg" disabled={item.id === "aws" ? !form.start_url || !form.region : !form.client_id || !form.client_secret}>
-            Save setup
+            {item.id === "aws" ? "Save setup" : "Save and connect"}
           </Button>
         </div>
       </form>
       {item.id === "github" ? (
+        <details className={`mt-4 text-xs ${MUTED}`}>
+          <summary className="cursor-pointer">Use a token instead of signing in</summary>
         <form
-          className="mt-4 border-t border-[var(--rule)] pt-3"
+          className="mt-3"
           onSubmit={(e) => {
             e.preventDefault();
             void send("paste", { token }, "GitHub is connected with the token.");
           }}
         >
           <label className={`block text-xs font-medium ${MUTED}`}>
-            Or use a token instead of signing in
+            Token
             <span className="mt-1.5 flex gap-2">
               <Input className="h-9 flex-1" type="password" autoComplete="off" value={token} placeholder="Personal access token with the repo scope" onChange={(e) => setToken(e.target.value)} />
               <Button type="submit" size="sm" variant="outline" className="h-9 rounded-lg" disabled={!token.trim()}>
@@ -303,6 +311,7 @@ function Setup({ item, onChange }: { item: Connection; onChange: () => void }) {
             </span>
           </label>
         </form>
+        </details>
       ) : null}
     </div>
   );
