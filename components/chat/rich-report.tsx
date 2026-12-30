@@ -3,6 +3,7 @@
 import { Fragment, useState, type ReactNode } from "react";
 import { api } from "@/lib/core";
 import { stripRichMarker } from "@/lib/report-text";
+import type { SecurityAudit } from "@/lib/security-audit";
 
 // ---------------------------------------------------------------- data
 
@@ -68,7 +69,8 @@ export type AzureInventory = {
 };
 export type RichReport =
   | { kind: "cost_review"; data: CostReview; text: string }
-  | { kind: "azure_inventory"; data: AzureInventory; text: string };
+  | { kind: "azure_inventory"; data: AzureInventory; text: string }
+  | { kind: "security_audit"; data: SecurityAudit; text: string };
 
 const num = (value: string | undefined) => {
   if (value == null) return null;
@@ -202,11 +204,12 @@ function recoverInventory(text: string): AzureInventory | null {
 export function parseRichReport(summary: string | undefined | null): RichReport | null {
   if (!summary) return null;
   const text = stripRichMarker(summary);
-  const marker = summary.match(/<!--report:(cost_review|azure_inventory) ([\s\S]*?)-->/);
+  const marker = summary.match(/<!--report:(cost_review|azure_inventory|security_audit) ([\s\S]*?)-->/);
   if (marker) {
     try {
       const data = JSON.parse(marker[2]);
       if (marker[1] === "cost_review") return { kind: "cost_review", data: data as CostReview, text };
+      if (marker[1] === "security_audit") return { kind: "security_audit", data: data as SecurityAudit, text };
       return { kind: "azure_inventory", data: data as AzureInventory, text };
     } catch {
       // Fall back to the text.
@@ -229,11 +232,11 @@ const fmtMoney = (value: number | null | undefined, currency: string, digits?: n
         minimumFractionDigits: 0,
       })}`;
 
-const CARD = "border-t-[3px] border-double border-[var(--ink)] text-[14px] text-[var(--ink)]";
-const MUTED = "text-[var(--quiet)]";
-const SECTION = "border-t border-[var(--rule)] py-5";
+export const CARD = "border-t-[3px] border-double border-[var(--ink)] text-[14px] text-[var(--ink)]";
+export const MUTED = "text-[var(--quiet)]";
+export const SECTION = "border-t border-[var(--rule)] py-5";
 
-function Header({ eyebrow, title, subtitle, action }: { eyebrow: string; title: string; subtitle?: string; action?: ReactNode }) {
+export function Header({ eyebrow, title, subtitle, action }: { eyebrow: string; title: string; subtitle?: string; action?: ReactNode }) {
   return (
     <div className="relative pb-4 pt-4">
       <div className="relative flex items-start justify-between gap-4">
@@ -248,7 +251,7 @@ function Header({ eyebrow, title, subtitle, action }: { eyebrow: string; title: 
   );
 }
 
-function Kpi({ label, value, hint, tone = "plain" }: { label: string; value: string; hint?: string; tone?: "plain" | "good" }) {
+export function Kpi({ label, value, hint, tone = "plain" }: { label: string; value: string; hint?: string; tone?: "plain" | "good" }) {
   return (
     <div
       className="py-1 pr-4"
@@ -260,7 +263,7 @@ function Kpi({ label, value, hint, tone = "plain" }: { label: string; value: str
   );
 }
 
-function SectionTitle({ children, right }: { children: ReactNode; right?: ReactNode }) {
+export function SectionTitle({ children, right }: { children: ReactNode; right?: ReactNode }) {
   return (
     <div className="mb-3 flex items-center justify-between gap-2">
       <h3 className="display text-lg">{children}</h3>
@@ -297,7 +300,7 @@ const AREA_STYLE: Record<string, string> = {
   Capacity: "text-[var(--bad)]",
 };
 
-function Badge({ children, className = "", title }: { children: ReactNode; className?: string; title?: string }) {
+export function Badge({ children, className = "", title }: { children: ReactNode; className?: string; title?: string }) {
   return (
     <span title={title} className={`inline-flex shrink-0 items-center text-[10.5px] font-semibold tracking-[0.12em] uppercase ${className}`}>
       {children}
@@ -683,7 +686,7 @@ export function AzureInventoryCard({ data, question }: { data: AzureInventory; q
   );
 }
 
-export function RichReportCard({ report, question }: { report: RichReport; question?: string }) {
+export function RichReportCard({ report, question }: { report: Exclude<RichReport, { kind: "security_audit" }>; question?: string }) {
   return report.kind === "cost_review" ? <CostReviewCard data={report.data} question={question} /> : <AzureInventoryCard data={report.data} question={question} />;
 }
 

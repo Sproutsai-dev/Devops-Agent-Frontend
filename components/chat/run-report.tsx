@@ -1,11 +1,12 @@
 import { Markdown } from "@/components/chat/markdown";
 import { RichReportCard, parseRichReport } from "@/components/chat/rich-report";
+import { SecurityAuditCard } from "@/components/chat/security-report";
 import { StepBlocks } from "@/components/chat/step-blocks";
 import { hasReport, reportAsWritten, type TextRun } from "@/lib/chat-text";
 import { investigationWriteup, writeupFromStored, type Writeup } from "@/lib/report-text";
 
-/** The report below an answer. Nothing while the run still works or waits. */
-export function reportFor(run: TextRun) {
+/** The report below an answer. Nothing while the run still works or waits. `onAsk` sends a message in this chat; a shared page has none. */
+export function reportFor(run: TextRun, onAsk?: (prompt: string) => void) {
   if (!hasReport(run) || !run.report) return null;
   if (reportAsWritten(run)) {
     return (
@@ -39,9 +40,13 @@ export function reportFor(run: TextRun) {
       : null;
   return (
     <>
-      {cards.map((report, index) => (
-        <RichReportCard key={`${run.run_id}-${index}`} report={report} question={question} />
-      ))}
+      {cards.map((report, index) =>
+        report.kind === "security_audit" ? (
+          <SecurityAuditCard key={`${run.run_id}-${index}`} data={report.data} onAsk={onAsk} />
+        ) : (
+          <RichReportCard key={`${run.run_id}-${index}`} report={report} question={question} />
+        ),
+      )}
       {fromRun || !cards.length ? <ReportCard writeup={fromRun} fallback={run.report} changed={Boolean(run.plan?.steps.some((step) => step.tier !== "T0"))} /> : null}
     </>
   );

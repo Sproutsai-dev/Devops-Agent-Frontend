@@ -297,7 +297,7 @@ export default function ChatPage() {
                       ) : null}
                       {own?.remediation?.team?.length ? <TeamPanel work={own.remediation} /> : null}
                       {own && ssh ? <InvestigationTrace run={own} /> : null}
-                      {own && !listed && !ssh ? reportFor(own) : null}
+                      {own && !listed && !ssh ? reportFor(own, (text) => void askHere(text)) : null}
                       {own && !ssh && own.workflow !== "reply" && own.plan?.steps.length && RAN.has(own.state) ? <FinishedTrace run={own} /> : null}
                       {(text || own?.report) && !WORKING.has(own?.state || "") ? <CopyAction text={() => answerMarkdown(m, own)} title="Copy this answer" /> : null}
                       </div>

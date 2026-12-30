@@ -57,6 +57,18 @@ await check("copy gives the answer with its report, and the whole chat in order"
   assert.equal(chatMarkdown("Up?", [asked, { ...answer, payload: null }], {}), "# Up?\n\n**You:**\n\nis it up?\n\n**SproutsAI:**\n\n**Yes.**");
 });
 
+await check("the audit shows the worst first, and offers a fix only where one is possible", async () => {
+  const { fixOffer, shownFindings } = await import("../lib/security-audit.ts");
+  const f = (id, severity, source, more = {}) => ({ id, severity, source, area: "Exposure", ready: false, ...more });
+  const list = [f("A-000001", "low", "aws"), f("A-000002", "critical", "azure", { ready: true }), f("A-000003", "critical", "dns")];
+  assert.deepEqual(shownFindings(list, "").map((group) => [group.severity, group.rows.length]), [["critical", 2], ["low", 1]]);
+  assert.deepEqual(shownFindings(list, "dns").flatMap((group) => group.rows.map((row) => row.id)), ["A-000003"]);
+  assert.deepEqual(fixOffer(list[1]), { label: "Fix this", prompt: "Fix finding A-000002" });
+  assert.equal(fixOffer(list[0]).label, "Plan a fix");
+  assert.equal(fixOffer(list[2]), null);
+  assert.equal(fixOffer(f("A-000004", "high", "server", { area: "Attack signs" })), null);
+});
+
 await check("the round button stops what is being worked on, and sends when nothing is", () => {
   const run = (state, ...tiers) => ({ run_id: "R-1", state, plan: { steps: tiers.map((tier) => ({ tier })) } });
   assert.equal(stopTarget({}), null);
