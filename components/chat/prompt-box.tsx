@@ -48,7 +48,7 @@ export function PromptBox({
 
   return (
     <div>
-      <div className="rounded-[3px] border border-[var(--rule)] bg-[color-mix(in_srgb,var(--paper)_55%,white)] p-3 ">
+      <div className="rounded-[3px] border border-field bg-[color-mix(in_srgb,var(--paper)_55%,white)] p-3 ">
         <Textarea
           value={text}
           onChange={(e) => setText(e.target.value)}

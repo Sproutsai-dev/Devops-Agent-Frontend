@@ -103,7 +103,7 @@ export function LoginCard({ onDone }: { onDone?: () => void }) {
               value={username}
               onChange={(event) => setUsername(event.target.value)}
               disabled={busy}
-              className="ops-input mt-1.5 w-full rounded-lg border border-[var(--rule)] bg-[color-mix(in_srgb,var(--paper)_55%,white)] px-3 py-2.5 text-sm text-[var(--ink)] outline-none disabled:opacity-60"
+              className="ops-input mt-1.5 w-full rounded-lg border border-field bg-[color-mix(in_srgb,var(--paper)_55%,white)] px-3 py-2.5 text-sm text-[var(--ink)] outline-none disabled:opacity-60"
               autoComplete="username"
               placeholder="Username"
             />
@@ -115,7 +115,7 @@ export function LoginCard({ onDone }: { onDone?: () => void }) {
               value={password}
               onChange={(event) => setPassword(event.target.value)}
               disabled={busy}
-              className="ops-input mt-1.5 w-full rounded-lg border border-[var(--rule)] bg-[color-mix(in_srgb,var(--paper)_55%,white)] px-3 py-2.5 text-sm text-[var(--ink)] outline-none disabled:opacity-60"
+              className="ops-input mt-1.5 w-full rounded-lg border border-field bg-[color-mix(in_srgb,var(--paper)_55%,white)] px-3 py-2.5 text-sm text-[var(--ink)] outline-none disabled:opacity-60"
               autoComplete="current-password"
               placeholder="Password"
             />

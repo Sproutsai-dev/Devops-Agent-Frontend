@@ -524,7 +524,7 @@ function UsersPanel() {
             </label>
             <label className="grid gap-1 text-xs text-[var(--quiet)]">
               Role
-              <select className="rounded-lg border border-[var(--rule)] px-3 py-2 text-sm text-[var(--ink)]" value={role} onChange={(e) => setRole(e.target.value as "admin" | "member")}>
+              <select className="rounded-lg border border-field px-3 py-2 text-sm text-[var(--ink)]" value={role} onChange={(e) => setRole(e.target.value as "admin" | "member")}>
                 <option value="member">Member</option>
                 <option value="admin">Admin</option>
               </select>
@@ -564,7 +564,7 @@ function UsersPanel() {
               <Input aria-label="Username" value={editing.username || ""} onChange={(e) => setEditing({ ...editing, username: e.target.value })} />
               <Input aria-label="Email" value={editing.email} onChange={(e) => setEditing({ ...editing, email: e.target.value })} />
               <select
-                className="rounded-lg border border-[var(--rule)] px-3 py-2 text-sm"
+                className="rounded-lg border border-field px-3 py-2 text-sm"
                 value={editing.role}
                 onChange={(e) => setEditing({ ...editing, role: e.target.value })}
               >
@@ -1011,12 +1011,12 @@ function StandardsPanel() {
     >
       <label className={`block max-w-md text-xs font-medium ${MUTED}`}>
         Patch release branch
-        <Input className="mt-1.5 h-10 w-full rounded-[3px] border border-[var(--rule)] bg-transparent px-2 font-mono text-sm shadow-none focus-visible:border-[var(--ink,currentColor)]" value={patchBranch} placeholder="release/1.2.3" onChange={(e) => setPatchBranch(e.target.value)} />
+        <Input className="mt-1.5 h-10 w-full rounded-[3px] border border-field bg-transparent px-2 font-mono text-sm shadow-none focus-visible:border-[var(--ink,currentColor)]" value={patchBranch} placeholder="release/1.2.3" onChange={(e) => setPatchBranch(e.target.value)} />
       </label>
       <label className={`mt-5 block max-w-md text-xs font-medium ${MUTED}`}>
         Image a single-service full release promotes to GOLD
         <select
-          className="mt-1.5 h-10 w-full rounded-[3px] border border-[var(--rule)] bg-transparent px-2 text-sm"
+          className="mt-1.5 h-10 w-full rounded-[3px] border border-field bg-transparent px-2 text-sm"
           value={policy}
           onChange={(e) => setPolicy(e.target.value)}
         >

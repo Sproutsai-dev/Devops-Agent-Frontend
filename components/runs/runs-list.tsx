@@ -46,7 +46,7 @@ export function RunsList({
   return (
     <aside className="flex h-full w-full flex-col overflow-hidden border-r border-[var(--rule)] bg-[color-mix(in_srgb,var(--paper)_55%,white)] md:w-80 md:shrink-0">
       <div className="flex items-center gap-2 border-b border-[var(--rule)] p-3">
-        <select className="rounded-md border border-[var(--rule)] px-2 py-1 text-sm" value={filter} onChange={(e) => setFilter(e.target.value)}>
+        <select className="rounded-md border border-field px-2 py-1 text-sm" value={filter} onChange={(e) => setFilter(e.target.value)}>
           <option>All</option>
           <option>Needs approval</option>
           <option>Waiting for you</option>
@@ -54,7 +54,7 @@ export function RunsList({
           <option>Aborted</option>
           <option>Failed</option>
         </select>
-        <input className="min-w-0 flex-1 rounded-md border border-[var(--rule)] px-2 py-1 text-sm" placeholder="Search runs" value={q} onChange={(e) => setQ(e.target.value)} />
+        <input className="min-w-0 flex-1 rounded-md border border-field px-2 py-1 text-sm" placeholder="Search runs" value={q} onChange={(e) => setQ(e.target.value)} />
       </div>
       <div className="flex-1 overflow-auto">
         {shown.length === 0 && <p className="p-4 text-sm text-[var(--quiet)]">No runs yet. Ask from Home.</p>}

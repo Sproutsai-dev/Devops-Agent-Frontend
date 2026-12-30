@@ -188,7 +188,7 @@ export function Composer({
           ))}
         </div>
       ) : null}
-      <div className="border-y border-[var(--ink)] bg-[color-mix(in_srgb,var(--paper)_60%,white)] px-1 py-3 transition-colors duration-200 focus-within:bg-[color-mix(in_srgb,var(--paper)_30%,white)] dark:bg-transparent">
+      <div className="rounded-[3px] border border-field bg-[color-mix(in_srgb,var(--paper)_60%,white)] px-1 py-3 transition-colors duration-200 focus-within:border-[var(--ink)] focus-within:bg-[color-mix(in_srgb,var(--paper)_30%,white)] dark:bg-transparent">
         <textarea
           value={text}
           onChange={(e) => setText(e.target.value)}

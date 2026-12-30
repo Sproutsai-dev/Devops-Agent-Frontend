@@ -34,7 +34,7 @@ export function MoreContextBox({ chatId, onSent, placeholder, autoFocus = false 
   }
   return (
     <form
-      className="mt-3 flex items-end gap-2 border-b border-[var(--ink)] pb-1"
+      className="mt-3 flex items-end gap-2 rounded-[3px] border border-field px-3 py-1.5 focus-within:border-[var(--ink)]"
       onSubmit={(event) => {
         event.preventDefault();
         void send();
