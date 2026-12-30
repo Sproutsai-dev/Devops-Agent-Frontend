@@ -221,7 +221,7 @@ export default function HealthPage() {
         >
           <StatRow>
             <StatTile label="Healthy" value={count("healthy")} tone="green" hint={services.length ? `of ${services.length} services` : "no services yet"} loading={loading} />
-            <StatTile label="Degraded" value={count("degraded")} tone={count("degraded") ? "amber" : "slate"} hint="errors over baseline, restart, limit" loading={loading} />
+            <StatTile label="Degraded" value={count("degraded")} tone={count("degraded") ? "amber" : "slate"} hint="errors over baseline, restart loop, limit" loading={loading} />
             <StatTile label="Down" value={count("down")} tone={count("down") ? "rose" : "slate"} hint={count("down") ? "needs a look" : "nothing down"} loading={loading} />
             <StatTile label="Unmonitored" value={count("unmonitored")} tone="slate" hint={source === "prometheus" ? "no Prometheus target" : "Prometheus did not answer"} loading={loading} />
           </StatRow>
@@ -323,7 +323,7 @@ export default function HealthPage() {
           </ol>
           <p className={`mt-4 max-w-3xl text-[12.5px] leading-relaxed ${MUTED}`}>
             Up or down comes from Prometheus: cAdvisor&apos;s last sighting of each container. Degraded means error lines in Loki at least three times the
-            service&apos;s own last-24-hour rate (and at least 30 in the hour), a restart in the last 30 minutes, an out-of-memory kill, or memory or CPU at 90% of
+            service&apos;s own last-24-hour rate (and at least 30 in the hour), three or more restarts in 30 minutes, an out-of-memory kill, or memory or CPU at 90% of
             its limit. Each row shows both readings: error lines a minute from Loki with their trace per five minutes, and CPU (percent of one core) from cAdvisor with its trace, both over the last hour. A dash means that source has nothing for the container.
           </p>
         </div>
