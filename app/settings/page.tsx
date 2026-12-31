@@ -593,22 +593,85 @@ function UsersPanel() {
   );
 }
 
+type Mutes = { email: { muted: boolean; by: string; at: number | null; can_change: boolean }; app: { muted: boolean } };
+
 function NotificationPrefs() {
+  const [mutes, setMutes] = useState<Mutes | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [busy, setBusy] = useState("");
+
+  useEffect(() => {
+    void api("notifications/mutes")
+      .then(async (res) => {
+        if (!res.ok) throw new Error("not read");
+        setMutes(await res.json());
+      })
+      .catch(() => setFailed(true));
+  }, []);
+
+  async function toggle(channel: "email" | "app") {
+    if (!mutes || busy) return;
+    setBusy(channel);
+    try {
+      const res = await api("notifications/mutes", { method: "POST", body: JSON.stringify({ channel, muted: !mutes[channel].muted }) });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || "This was not saved. Try again.");
+      // The label follows what was saved, not the click.
+      setMutes(data);
+      window.dispatchEvent(new Event("ops-notifications"));
+      const name = channel === "email" ? "Email" : "In-app notifications";
+      toast.success(data[channel].muted ? `${name} muted` : `${name} on`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "This was not saved. Try again.");
+    } finally {
+      setBusy("");
+    }
+  }
+
+  const email = mutes?.email;
+  const rows = [
+    {
+      channel: "email" as const,
+      icon: Mail,
+      title: "Email",
+      body: "Service-down mail to the team address and approval mail to admins. This switch is for everyone.",
+      state: email?.muted ? `Muted${email.by ? ` by ${email.by}` : ""}${email.at ? ` since ${new Date(email.at).toLocaleString()}` : ""}. Nobody gets mail.` : "On",
+      label: email?.muted ? "Unmute all in email" : "Mute all in email",
+      allowed: Boolean(email?.can_change),
+    },
+    {
+      channel: "app" as const,
+      icon: Bell,
+      title: "In app",
+      body: "Your own bell in the left rail. Approvals still wait on the Approvals page.",
+      state: mutes?.app.muted ? "Muted. Your bell stays quiet." : "On",
+      label: mutes?.app.muted ? "Unmute all in app" : "Mute all in app",
+      allowed: true,
+    },
+  ];
   return (
-    <Panel icon={Bell} title="Notifications" description="Approval mail and the in-app note go to admin accounts only. A service going down, and the other alerts, go to every operator.">
+    <Panel icon={Bell} title="Notifications" description="A service that is down is mailed and shown in the app. Degraded or restarting services are shown in the app only. Approvals go to admins, by mail and in the app.">
       <div className="grid gap-3 md:grid-cols-2">
-        {[
-          { icon: Mail, title: "Email", body: "Approvals, service-down alerts and run reports.", action: "Unmute all email" },
-          { icon: Bell, title: "In app", body: "The bell in the left rail and the Approvals page.", action: "Unmute all in app" },
-        ].map((row) => (
-          <div key={row.title} className="flex items-start gap-3 rounded-[3px] border border-[var(--rule)] bg-[#FAFAFC] p-4 dark:border-white/5 dark:bg-white/[0.02]">
+        {rows.map((row) => (
+          <div key={row.channel} className="flex items-start gap-3 rounded-[3px] border border-[var(--rule)] bg-[#FAFAFC] p-4 dark:border-white/5 dark:bg-white/[0.02]">
             <row.icon className="mt-0.5 h-4 w-4 shrink-0 text-[var(--signal)]" />
             <div className="min-w-0 flex-1">
               <p className={`text-sm font-medium ${INK}`}>{row.title}</p>
               <p className={`mt-0.5 text-xs ${MUTED}`}>{row.body}</p>
-              <Button variant="outline" size="sm" className="mt-3 rounded-lg">
-                {row.action}
-              </Button>
+              {mutes ? (
+                <>
+                  <p className={`mt-2 text-xs font-medium ${INK}`} role="status">{row.state}</p>
+                  {row.allowed ? (
+                    <Button variant="outline" size="sm" className="mt-3 rounded-lg" disabled={Boolean(busy)} onClick={() => void toggle(row.channel)}>
+                      {busy === row.channel ? "Saving…" : row.label}
+                    </Button>
+                  ) : (
+                    <p className={`mt-3 text-xs ${MUTED}`}>Only an admin can change this.</p>
+                  )}
+                </>
+              ) : (
+                <p className={`mt-2 text-xs ${MUTED}`}>{failed ? "The setting could not be read. Reload the page to try again." : "Loading…"}</p>
+              )}
             </div>
           </div>
         ))}
