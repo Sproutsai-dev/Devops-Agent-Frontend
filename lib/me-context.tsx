@@ -19,15 +19,18 @@ type MeState = {
   me: Me | null;
   loading: boolean;
   error: string | null;
+  /** The backend refused the session: the week is over, or it was signed out elsewhere. */
+  signedOut: boolean;
   refresh: () => Promise<void>;
 };
 
-const Ctx = createContext<MeState>({ me: null, loading: true, error: null, refresh: async () => {} });
+const Ctx = createContext<MeState>({ me: null, loading: true, error: null, signedOut: false, refresh: async () => {} });
 
 export function MeProvider({ children }: { children: ReactNode }) {
   const [me, setMe] = useState<Me | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [signedOut, setSignedOut] = useState(false);
   const seen = useRef(false);
 
   const refresh = useCallback(async () => {
@@ -35,7 +38,9 @@ export function MeProvider({ children }: { children: ReactNode }) {
     if (!seen.current) setLoading(true);
     try {
       const res = await api("me", { cache: "no-store" });
+      setSignedOut(res.status === 401);
       if (res.status === 401) {
+        window.localStorage.removeItem("ops-login");
         setMe(null);
         setError("Sign in required");
         return;
@@ -48,6 +53,7 @@ export function MeProvider({ children }: { children: ReactNode }) {
       seen.current = true;
       setError(null);
     } catch {
+      setSignedOut(false);
       setError("Could not reach the operations API");
     } finally {
       setLoading(false);
@@ -56,12 +62,12 @@ export function MeProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     queueMicrotask(() => void refresh());
-    // The session is checked once a minute. The chat page does not need this on every answer.
+    // The session is checked once a minute, so an open page returns to the sign-in screen when the week is over. The chat page does not need this on every answer.
     const t = setInterval(() => void refresh(), 60_000);
     return () => clearInterval(t);
   }, [refresh]);
 
-  return <Ctx.Provider value={{ me, loading, error, refresh }}>{children}</Ctx.Provider>;
+  return <Ctx.Provider value={{ me, loading, error, signedOut, refresh }}>{children}</Ctx.Provider>;
 }
 
 export function useMe() {

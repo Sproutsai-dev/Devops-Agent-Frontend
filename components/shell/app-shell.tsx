@@ -44,7 +44,7 @@ export function AppShell({ children }: { children: ReactNode }) {
 
 function ShellFrame({ children }: { children: ReactNode }) {
   const path = usePathname();
-  const { me, loading, error, refresh } = useMe();
+  const { me, loading, error, signedOut, refresh } = useMe();
   const { problems } = useStage();
   const [mobileNav, setMobileNav] = useState(false);
   const [unread, setUnread] = useState(0);
@@ -66,7 +66,7 @@ function ShellFrame({ children }: { children: ReactNode }) {
         setSignedIn(Boolean(data.session));
       })
       .catch(() => {
-        if (!gone) setSignedIn(false);
+        if (!gone) setSignedIn((before) => before ?? false);
       });
     return () => {
       gone = true;
@@ -102,6 +102,8 @@ function ShellFrame({ children }: { children: ReactNode }) {
   const nameParts = (me?.user.name || "S").split(" ").filter(Boolean);
   const initial = (nameParts.length > 1 ? `${nameParts[0][0]}${nameParts[1][0]}` : nameParts[0]?.slice(0, 2) || "S").toUpperCase();
 
+  const signIn = <LoginCard onDone={() => { setSignedIn(true); void refresh(); }} />;
+  if (signedOut) return signIn;
   // A blank frame is the gap between a valid login and the dashboard data.
   if (signedIn && !me && !loading) {
     return (
@@ -121,7 +123,7 @@ function ShellFrame({ children }: { children: ReactNode }) {
       </div>
     );
   }
-  if (!signedIn) return <LoginCard onDone={() => { setSignedIn(true); void refresh(); }} />;
+  if (!signedIn) return signIn;
 
   const today = new Date().toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "long", year: "numeric" });
 

@@ -292,7 +292,7 @@ function AccountPanel() {
             </span>
             <p className={`min-w-0 truncate text-sm ${INK}`}>Signed in as {email || name}</p>
           </div>
-          <p className={`mt-1 pl-5 text-xs ${MUTED}`}>This browser. The session ends when you sign out.</p>
+          <p className={`mt-1 pl-5 text-xs ${MUTED}`}>This browser. You are signed out one week after you sign in.</p>
           <div className="mt-4 space-y-2">
             <Button variant="outline" size="sm" className="w-full justify-start rounded-lg bg-[color-mix(in_srgb,var(--paper)_55%,white)] dark:bg-transparent" onClick={() => router.replace("/settings?tab=password")}>
               <KeyRound className="mr-2 h-3.5 w-3.5" /> Change password
