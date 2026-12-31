@@ -875,7 +875,7 @@ function Accounts({ status, probe }: { status: Record<string, { tokenSet?: boole
     if (!shown) return;
     const message = resultMessage(from, result);
     if (!message) return;
-    sessionStorage.removeItem("connect-left");
+    localStorage.removeItem("connect-left");
     toast[message.ok ? "success" : "error"](message.text);
     document.getElementById(`connect-${from}`)?.scrollIntoView({ block: "center" });
     router.replace("/settings?tab=integration", { scroll: false });

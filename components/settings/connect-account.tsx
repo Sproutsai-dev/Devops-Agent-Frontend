@@ -21,7 +21,7 @@ async function post(path: string, body: unknown = {}) {
 
 /** A real address, not a page of this app: the backend sends the browser on to the provider, which sends it back here. */
 function leave(id: ProviderId) {
-  sessionStorage.setItem(LEFT, id);
+  localStorage.setItem(LEFT, id);
   // eslint-disable-next-line @next/next/no-location-assign-relative-destination -- the backend answers this, not a page
   window.location.assign(`/api/v1/oauth/${id}/start`);
 }
@@ -37,7 +37,7 @@ export function ConnectAccount({ item, elsewhere, testing, onTest, onChange, chi
   // Microsoft does not send anybody back when the address is missing on its app, so the card remembers that they left.
   const [left, setLeft] = useState(false);
   useEffect(() => {
-    queueMicrotask(() => setLeft(sessionStorage.getItem(LEFT) === item.id));
+    queueMicrotask(() => setLeft(localStorage.getItem(LEFT) === item.id));
   }, [item.id]);
   const stuck = left && item.id === "azure" && !on && !item.problem;
   const [leaving, setLeaving] = useState(false);
@@ -110,11 +110,16 @@ export function ConnectAccount({ item, elsewhere, testing, onTest, onChange, chi
         </div>
       ) : null}
       {stuck ? (
-        <div role="alert" className={`mt-2 text-xs leading-5 ${INK}`}>
-          <p>Did Microsoft show AADSTS500113? Then the app in Azure does not know this console yet. Add this address there once, under Authentication, as a redirect URI of the type Web:</p>
-          <p className="font-mono break-all">{item.callback_url}</p>
+        <div role="alert" className={`mt-2 space-y-1 text-xs leading-5 ${INK}`}>
+          <p>Did Microsoft show AADSTS500113? Then no redirect URI is saved on the app that this console signs in with. Another app with the address does not help. It must be this one:</p>
+          <p>
+            <span className={MUTED}>Application (client) ID</span> <span className="font-mono break-all select-all">{item.client_id}</span>
+          </p>
+          <p>
+            <span className={MUTED}>Redirect URI, type Web</span> <span className="font-mono break-all select-all">{item.callback_url}</span>
+          </p>
           <a href={azureAppUrl(item.client_id)} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 underline underline-offset-4">
-            Open the app in Azure <ArrowUpRight className="h-3 w-3" />
+            Open this app&apos;s Authentication page <ArrowUpRight className="h-3 w-3" />
           </a>
         </div>
       ) : null}
