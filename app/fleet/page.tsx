@@ -122,8 +122,6 @@ export default function FleetPage() {
     state?: TailState;
     detail: string;
   } | null>(null);
-  const [note, setNote] = useState("");
-  const [busy, setBusy] = useState("");
   const [filter, setFilter] = useState<
     "all" | "servers" | "devices" | "prod" | "test" | "missing" | "new"
   >("all");
@@ -165,21 +163,6 @@ export default function FleetPage() {
         });
       });
   }, []);
-
-  async function ping(name: string) {
-    setBusy(name);
-    setNote("");
-    const res = await api("fleet/task", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ name, action: "ping" }),
-    });
-    const data = await res.json().catch(() => ({}));
-    setNote(
-      `${name}: ${data.detail || "No answer."}${data.output ? ` ${data.output}` : ""}`,
-    );
-    setBusy("");
-  }
 
   const peers = useMemo(() => machines.filter((m) => !m.self), [machines]);
   const online = peers.filter((m) => m.online).length;
@@ -546,7 +529,6 @@ export default function FleetPage() {
                   <th className="py-2 pr-4 font-semibold">Address</th>
                   <th className="py-2 pr-4 font-semibold">System</th>
                   <th className="py-2 pr-4 font-semibold">State</th>
-                  <th className="py-2 text-right font-semibold" />
                 </tr>
               </thead>
               <tbody>
@@ -595,18 +577,6 @@ export default function FleetPage() {
                         ) : null}
                       </div>
                     </td>
-                    <td className="py-2.5 text-right">
-                      {machine.online ? (
-                        <button
-                          type="button"
-                          className="ink-link text-[13px] font-medium disabled:opacity-50"
-                          disabled={busy === machine.name}
-                          onClick={() => void ping(machine.name)}
-                        >
-                          {busy === machine.name ? "Checking…" : "Check →"}
-                        </button>
-                      ) : null}
-                    </td>
                   </tr>
                 ))}
               </tbody>
@@ -618,11 +588,6 @@ export default function FleetPage() {
             body="When this Mac is connected to Tailscale, every peer appears here with its address and state."
           />
         )}
-        {note ? (
-          <p className="mt-4 border-l-2 border-[var(--signal)] pl-4 text-[14px]">
-            {note}
-          </p>
-        ) : null}
       </section>
     </PageShell>
   );
